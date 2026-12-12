@@ -1,0 +1,46 @@
+import framebuffer
+
+extern fn kaguya_graphics_log(bytes: *u8, length: u64)
+pub fn log(message: str) { unsafe { kaguya_graphics_log(message.ptr, message.len as u64) } }
+
+pub struct Gop {
+    base: u64
+    stride: u64
+    format: u32
+}
+
+fn native(pixel: u32, format: u32) -> u32 {
+    if format == 0 { (pixel & 0xff00ff00) | ((pixel & 0xff) << 16) | ((pixel >> 16) & 0xff) } else { pixel }
+}
+
+// Preserve the boot console before a driver takes over the display.
+pub fn capture(base: u64, stride: u64, format: u32, surface: framebuffer.Framebuffer) -> Option(Gop) {
+    if base == 0 || stride < surface.width || format > 1 || surface.height == 0 { return None }
+    if stride > (0 -% base) / 4 / surface.height { return None }
+    let gop = Gop { base, stride, format }
+    unsafe {
+        for y in 0..surface.height {
+            for x in 0..surface.width {
+                let pixel = read_volatile(gop.base as *u32 + (y * stride + x) as i64)
+                surface.base[(y * surface.stride + x) as i64] = native(pixel, format)
+            }
+        }
+    }
+    Some(gop)
+}
+
+impl Gop {
+    pub fn backend(self) -> str { "gop" }
+
+    pub fn present(self, surface: framebuffer.Framebuffer, area: (u64, u64, u64, u64)) -> Result((), String) {
+        unsafe {
+            for y in area.1..area.3 {
+                for x in area.0..area.2 {
+                    let pixel = surface.base[(y * surface.stride + x) as i64]
+                    write_volatile(self.base as *u32 + (y * self.stride + x) as i64, native(pixel, self.format))
+                }
+            }
+        }
+        Ok(())
+    }
+}

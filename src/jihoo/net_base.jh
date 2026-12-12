@@ -1,4 +1,4 @@
-import e1000
+import net_link
 import net_wire as wire
 import kernel_sync
 
@@ -23,7 +23,7 @@ static POLLING: bool = false
 static REPORTED: bool = false
 
 pub fn clock() -> u64 { unsafe { kaguya_network_clock() } }
-pub fn ready() -> bool { e1000.ready() }
+pub fn ready() -> bool { net_link.ready() }
 pub fn next_hop(ip: u32) -> u32 { if ip & 0x00ffffff == HOST & 0x00ffffff { ip } else { GATEWAY } }
 fn key(ip: u32) -> u64 { 0xfffffffeffffffff + ip as u64 }
 
@@ -48,12 +48,12 @@ fn insert(ip: u32, mac: [u8; 6]) {
 
 fn arp(target: u32, opcode: u16, mac: [u8; 6]) -> bool {
     var bytes: [u8; 42] = [0; 42]
-    let own = e1000.address()
+    let own = net_link.address()
     for i in 0..6 { bytes[i] = mac[i]; bytes[i + 6] = own[i]; bytes[i + 22] = own[i]; bytes[i + 32] = if opcode == 1 { 0 } else { mac[i] } }
     wire.put16(&bytes[0], 12, 0x806); wire.put16(&bytes[0], 14, 1); wire.put16(&bytes[0], 16, 0x800)
     bytes[18] = 6; bytes[19] = 4; wire.put16(&bytes[0], 20, opcode)
     wire.put_ip(&bytes[0], 28, HOST); wire.put_ip(&bytes[0], 38, target)
-    e1000.transmit(bytes)
+    net_link.transmit(bytes)
 }
 
 pub fn resolve(target: u32) -> Option([u8; 6]) {
@@ -69,7 +69,7 @@ pub fn resolve(target: u32) -> Option([u8; 6]) {
 fn send_to(mac: [u8; 6], ip: u32, protocol: u8, payload: [u8]) -> bool {
     if payload.len > 1480 || !ready() { return false }
     var frame: [u8; 1514] = [0; 1514]
-    let own = e1000.address()
+    let own = net_link.address()
     for i in 0..6 { frame[i] = mac[i]; frame[i + 6] = own[i] }
     wire.put16(&frame[0], 12, 0x800)
     frame[14] = 0x45; wire.put16(&frame[0], 16, (20 + payload.len) as u16)
@@ -77,7 +77,7 @@ fn send_to(mac: [u8; 6], ip: u32, protocol: u8, payload: [u8]) -> bool {
     wire.put_ip(&frame[0], 26, HOST); wire.put_ip(&frame[0], 30, ip)
     wire.put16(&frame[0], 24, wire.sum(frame[14..34]))
     unsafe { mem_copy(&frame[34], payload.ptr, payload.len) }
-    e1000.transmit(frame[0..34 + payload.len])
+    net_link.transmit(frame[0..34 + payload.len])
 }
 
 pub fn transmit(ip: u32, protocol: u8, payload: [u8]) -> bool {
@@ -162,21 +162,21 @@ pub fn poll() {
     unsafe {
         if !atomic_cas(&POLLING, false, true) { return }
         kaguya_network_timers()
-        if e1000.interrupts() > 0 && !REPORTED {
+        if net_link.interrupts() > 0 && !REPORTED {
             REPORTED = true
-            let message = "e1000: RX interrupt delivery confirmed (count=" + e1000.interrupts().to_string().as_str() + ")\n"
+            let message = net_link.NAME + ": RX interrupt delivery confirmed (count=" + net_link.interrupts().to_string().as_str() + ")\n"
             kaguya_device_log(message.as_str().ptr, message.len() as u64)
         }
-        if e1000.take_pending() {
+        if net_link.take_pending() {
             var frame: [u8; 1514] = [0; 1514]
             var drained: u64 = 0
             while drained < 8 {
-                let count = e1000.receive(&frame[0], 1514)
+                let count = net_link.receive(&frame[0], 1514)
                 if count == 0 { break }
                 incoming(&frame[0], count)
                 drained += 1
             }
-            if drained == 8 { e1000.rearm() }
+            if drained == 8 { net_link.rearm() }
         }
         atomic_store(&POLLING, false)
     }

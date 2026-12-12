@@ -1,0 +1,13 @@
+// Isolated boots and offline profiles have no NIC, IRQ or DMA resources.
+pub const NAME: str = "none"
+pub fn init() -> bool { false }
+pub fn ready() -> bool { false }
+pub fn address() -> [u8; 6] { [0; 6] }
+pub fn interrupts() -> u64 { 0 }
+pub fn irq_line() -> u8 { 255 }
+pub fn interrupt(_irq: u8) {}
+pub fn take_pending() -> bool { false }
+pub fn rearm() {}
+pub fn transmit(_data: [u8]) -> bool { false }
+pub fn receive(_output: *u8, _capacity: u64) -> u64 { 0 }
+pub fn shutdown() {}

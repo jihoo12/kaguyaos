@@ -7,9 +7,17 @@ if [[ -z "${JIHOO_BIN:-}" ]]; then
 fi
 output="$PWD/target/jihoo-display-test"
 mkdir -p "$output"
-for optimization in 0 2; do
-    "$JIHOO_BIN" emit-obj --lib "-O$optimization" -mno-red-zone -mgeneral-regs-only \
-        -I src/jihoo/runtime -I src/jihoo tools/jihoo-display-root.jh -o "$output/display.o"
-    "${CC:-cc}" -Wall -Wextra -Werror tools/jihoo-display-test.c "$output/display.o" -o "$output/display-test"
-    "$output/display-test"
+for provider in virtio-gpu gop; do
+    flags=()
+    if [[ "$provider" == virtio-gpu ]]; then
+        flags+=(-DTEST_VIRTIO_GPU)
+    fi
+    for optimization in 0 2; do
+        name="$output/$provider-O$optimization"
+        "$JIHOO_BIN" emit-obj --lib "-O$optimization" -mno-red-zone -mgeneral-regs-only \
+            -I "drivers/display/$provider" -I src/jihoo/runtime -I src/jihoo \
+            tools/jihoo-display-root.jh -o "$name.o"
+        "${CC:-cc}" -Wall -Wextra -Werror "${flags[@]}" tools/jihoo-display-test.c "$name.o" -o "$name"
+        "$name"
+    done
 done

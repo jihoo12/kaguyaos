@@ -2,6 +2,8 @@ import pci
 import sync
 import pic
 
+pub const NAME: str = "e1000"
+
 extern fn kaguya_alloc_frame() -> u64
 extern fn kaguya_map_mmio(base: u64, bytes: u64) -> bool
 extern fn kaguya_device_log(bytes: *u8, length: u64)

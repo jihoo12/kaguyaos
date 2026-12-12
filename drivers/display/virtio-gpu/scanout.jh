@@ -1,0 +1,37 @@
+import boot_display
+import framebuffer
+import virtio_gpu
+
+pub enum Device {
+    Virtio(virtio_gpu.Gpu)
+    Gop(boot_display.Gop)
+}
+
+pub fn init(boot: boot_display.Gop, surface: framebuffer.Framebuffer) -> Device {
+    match virtio_gpu.init(surface.base as u64, surface.width as u32, surface.height as u32) {
+        Ok(gpu) => {
+            boot_display.log("display: selected virtio-gpu\n")
+            Device.Virtio(gpu)
+        }
+        Err(error) => {
+            boot_display.log("display: selected gop (virtio-gpu fallback: " + error.as_str() + ")\n")
+            Device.Gop(boot)
+        }
+    }
+}
+
+impl Device {
+    pub fn backend(self) -> str {
+        match self { Virtio(_) => "virtio-gpu", Gop(gop) => gop.backend() }
+    }
+
+    pub fn present(inout self, surface: framebuffer.Framebuffer, area: (u64, u64, u64, u64)) -> Result((), String) {
+        match &self {
+            Virtio(gpu) => match gpu.present() {
+                Ok(()) => Ok(())
+                Err(error) => Err("virtio-gpu: " + error.as_str())
+            }
+            Gop(gop) => gop.present(surface, area)
+        }
+    }
+}

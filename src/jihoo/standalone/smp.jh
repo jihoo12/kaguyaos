@@ -5,7 +5,6 @@ import cpu
 import processor
 import task
 import network
-import e1000
 import io
 import pic
 import runtime
@@ -115,12 +114,13 @@ pub fn start() {
     unsafe {
         if LAPIC == 0 { return }
         enable(true)
-        let irq = e1000.irq_line()
+        let irq = network.irq_line()
         if irq < 16 && route(irq as u32, 32 + irq, true) {
             let port: u16 = if irq < 8 { 0x21 } else { 0xa1 }
             io.jihoo_outb(port, io.jihoo_inb(port) | (1 << (irq & 7)))
             NIC_ROUTED = true
-            runtime.output("e1000: IOAPIC interrupt route installed\n")
+            runtime.output(network.backend())
+            runtime.output(": IOAPIC interrupt route installed\n")
         }
         if DETECTED <= 1 || TRAMPOLINE == 0 || memory.root() > 0xffffffff {
             runtime.output("[SMP] BSP only (no APs or low bootstrap page unavailable)\n"); return
@@ -179,7 +179,7 @@ export fn jihoo_ap_entry(index: u64) -> never {
 fn park(index: u64) -> never { unsafe { atomic_store(&PARKED[index as i64], true); jihoo_halt() } }
 
 export fn kaguya_irq_eoi(irq: u8) {
-    if unsafe { NIC_ROUTED } && irq == e1000.irq_line() { write(0xb0, 0) } else { pic.jihoo_pic_eoi(irq) }
+    if unsafe { NIC_ROUTED } && irq == network.irq_line() { write(0xb0, 0) } else { pic.jihoo_pic_eoi(irq) }
 }
 export fn kaguya_lapic_interrupt(vector: u64, user: bool) -> bool {
     if unsafe { LAPIC } == 0 || (vector != 48 && vector != 49) { return false }

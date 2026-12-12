@@ -14,6 +14,12 @@ case "$mode" in
     *) echo 'Build mode must be hardware-test, cpu-test, ring3-test, filesystem-test, scheduler-test, shell, hardware-shell or nvme-shell' >&2; exit 2 ;;
 esac
 source tools/jihoo-env.sh
+net=none
+display=gop
+if [[ "$mode" == nvme-shell ]]; then
+    net=e1000
+    display=virtio-gpu
+fi
 output="$PWD/target/jihoo-kernel/$mode"
 mkdir -p "$output/esp/EFI/BOOT"
 compiler="${CC:-clang}"
@@ -78,7 +84,7 @@ for source in arch standalone/entry standalone/cpu standalone/task standalone/ap
         -c "src/jihoo/$source.S" -o "$output/$name.obj"
 done
 "$JIHOO_BIN" build -O2 -mno-red-zone -mgeneral-regs-only \
-    -I src/jihoo/runtime -I src/jihoo \
+    -I "drivers/net/$net" -I "drivers/display/$display" -I src/jihoo/runtime -I src/jihoo \
     "src/jihoo/standalone/$entry.jh" "$output/arch.obj" "$output/entry.obj" "$output/cpu.obj" "$output/task.obj" "$output/ap.obj" "$output/probe.obj" -o "$output/os.efi"
 cp "$output/os.efi" "$output/esp/EFI/BOOT/BOOTX64.EFI"
 printf 'Standalone jihoo EFI: %s/os.efi\n' "$output"

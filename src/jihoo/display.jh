@@ -1,43 +1,34 @@
-import virtio_gpu
+import boot_display
 import framebuffer
-import std.mem
+import scanout
 
-extern fn kaguya_graphics_log(bytes: *u8, length: u64)
 static PIXELS: [u32; 2073600] = zeroed([u32; 2073600])
-static GPU: *virtio_gpu.Gpu = null
-static GOP: u64 = 0
-static GOP_STRIDE: u64 = 0
-static FORMAT: u32 = 0
 static SURFACE: framebuffer.Framebuffer = zeroed(framebuffer.Framebuffer)
+static OUTPUT: Option(scanout.Device) = None
 static DIRTY: Option((u64, u64, u64, u64)) = None
 static FAILED: bool = false
 
-fn native(pixel: u32, format: u32) -> u32 {
-    if format == 0 { (pixel & 0xff00ff00) | ((pixel & 0xff) << 16) | ((pixel >> 16) & 0xff) } else { pixel }
+// Direct console modes use the firmware framebuffer without a backbuffer.
+pub fn backend() -> str {
+    unsafe { match OUTPUT { Some(device) => device.backend(), None => "gop" } }
 }
-fn log(message: str) { unsafe { kaguya_graphics_log(message.ptr, message.len as u64) } }
 
 pub fn init(gop: u64, stride: u64, width: u64, height: u64, format: u32) -> Option(framebuffer.Framebuffer) {
-    if width == 0 || height == 0 || width > 2073600 / height || stride < width || format > 1 { return None }
+    if width == 0 || height == 0 || width > 2073600 / height { return None }
     unsafe {
-        let base = &PIXELS[0]
-        for y in 0..height as i64 {
-            for x in 0..width as i64 { base[y * width as i64 + x] = native(read_volatile(gop as *u32 + y * stride as i64 + x), format) }
-        }
-        GOP = gop; GOP_STRIDE = stride; FORMAT = format
-        SURFACE = framebuffer.Framebuffer { base: base, stride: width, width: width, height: height }
-        match virtio_gpu.init(base as u64, width as u32, height as u32) {
-            Ok(gpu) => { GPU = mem.alloc(virtio_gpu.Gpu, 1); write(GPU, gpu) }
-            Err(error) => log("display: GOP backend (" + error.as_str() + ")\n")
-        }
+        let surface = framebuffer.Framebuffer { base: &PIXELS[0], stride: width, width, height }
+        let boot = boot_display.capture(gop, stride, format, surface)?
+        OUTPUT = Some(scanout.init(boot, surface))
+        SURFACE = surface
+        FAILED = false
         DIRTY = Some((0, 0, width, height))
-        Some(SURFACE)
+        Some(surface)
     }
 }
 
 pub fn mark(x: u64, y: u64, width: u64, height: u64) {
     unsafe {
-        if GOP == 0 || x >= SURFACE.width || y >= SURFACE.height { return }
+        if FAILED || OUTPUT.is_none() || x >= SURFACE.width || y >= SURFACE.height { return }
         let right = x + min(width, SURFACE.width - x)
         let bottom = y + min(height, SURFACE.height - y)
         if x >= right || y >= bottom { return }
@@ -50,19 +41,17 @@ pub fn mark(x: u64, y: u64, width: u64, height: u64) {
 
 pub fn present() {
     unsafe {
-        if GOP == 0 || FAILED { return }
         let area = match DIRTY { Some(area) => area, None => return }
         DIRTY = None
-        if GPU != null {
-            match (*GPU).present() {
-                Ok(()) => {}
-                Err(error) => { FAILED = true; log("virtio-gpu: " + error.as_str() + "; screen updates stopped\n") }
-            }
-        } else {
-            for y in area.1..area.3 {
-                for x in area.0..area.2 {
-                    write_volatile(GOP as *u32 + (y * GOP_STRIDE + x) as i64, native(SURFACE.base[(y * SURFACE.width + x) as i64], FORMAT))
-                }
+        let result = match &OUTPUT {
+            Some(device) => device.present(SURFACE, area)
+            None => return
+        }
+        match result {
+            Ok(()) => {}
+            Err(error) => {
+                FAILED = true
+                boot_display.log(error.as_str() + "; screen updates stopped\n")
             }
         }
     }
