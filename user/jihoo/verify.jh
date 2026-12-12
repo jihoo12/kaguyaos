@@ -20,6 +20,12 @@ export fn kaguya_main(arguments: *u8, count: i64) -> never {
     let args = unsafe { make_str(arguments, count) }
     if args == "compat-child" { os.exit(72) }
     if args == "compat" {
+        var provider: [u8; 64] = [0; 64]
+        require(os.active_provider(0, &provider[0], 64) > 0, 78)
+        require(os.active_provider(1, &provider[0], 64) > 0, 79)
+        require(os.active_provider(2, &provider[0], 64) == -2, 80)
+        require(os.active_provider(1, &provider[0], 1) == -2, 81)
+        require(os.active_provider(0, null, 64) == -2, 82)
         let name = "abi-test"
         let data = "legacy"
         require(os.call(13, name.ptr as i64, name.len, data.ptr as i64, data.len, 0) == 0, 60)

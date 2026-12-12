@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+source tools/jihoo-env.sh
+if [[ "${1:-}" == build && $# == 1 ]]; then
+    exec bash build.sh
+fi
+
+# Keep host tools separate from the freestanding kernel and KEFs.
+mkdir -p target/jihoo-tools target/jogak
+tool=target/jihoo-tools/jogak
+if [[ ! -x "$tool" || tools/jogak/main.jh -nt "$tool" || drivers/catalog.jh -nt "$tool" || "$JIHOO_BIN" -nt "$tool" ]]; then
+    tmp="$(mktemp "$tool.XXXXXXXX")"
+    trap 'rm -f -- "$tmp"' EXIT
+    "$JIHOO_BIN" build -O2 -I drivers tools/jogak/main.jh -o "$tmp"
+    chmod +x "$tmp"
+    mv -f "$tmp" "$tool"
+    trap - EXIT
+fi
+exec "$tool" "$@"

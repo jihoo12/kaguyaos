@@ -32,6 +32,10 @@ pub fn println(text: str) {
     print("\n")
 }
 
+pub fn active_provider(service: i64, buffer: *u8, capacity: i64) -> i64 {
+    call(42, service, buffer as i64, capacity, 0, 0)
+}
+
 pub fn print_number(value: u64) {
     var bytes: [u8; 20] = [0; 20]
     var n = value

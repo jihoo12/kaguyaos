@@ -14,6 +14,7 @@ import std.utf8
 import std.uefi
 import usb
 import console
+import display
 import network
 import net_wire
 import net_udp
@@ -62,6 +63,14 @@ pub fn spawn(name: str, arguments: str, files: shared.Shared(file_table.FileTabl
 }
 
 pub fn dispatch(id: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> u64 {
+    if id == 42 {
+        if a > 1 { return (-2 as i64) as u64 }
+        let provider = if a == 0 { network.backend() } else { display.backend() }
+        let length = provider.len as u64
+        if c < length || !user_range(b, length) { return (-2 as i64) as u64 }
+        unsafe { mem_copy(b as *u8, provider.ptr, provider.len) }
+        return length
+    }
     if id == 0 {
         if user_range(a, b) {
             let text = unsafe { make_str(a as *u8, b as i64) }

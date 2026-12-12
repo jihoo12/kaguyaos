@@ -1,0 +1,133 @@
+import std.env
+import std.fs
+import std.os
+import catalog
+
+extern fn rename(from: *u8, to: *u8) -> i32
+extern fn getpid() -> i32
+
+struct Profile {
+    net: catalog.Provider
+    display: catalog.Provider
+    saved: bool
+}
+
+fn defaults() -> Profile {
+    Profile { net: catalog.find("net", "e1000").unwrap(),
+        display: catalog.find("display", "virtio-gpu").unwrap(), saved: false }
+}
+
+fn load(path: str) -> Result(Profile, str) {
+    let text = match fs.read_file(path) {
+        Ok(data) => data
+        Err(error) => {
+            if error == os.Error.NotFound { return Ok(defaults()) }
+            return Err("cannot read profile")
+        }
+    }
+    var net: Option(catalog.Provider) = None
+    var display: Option(catalog.Provider) = None
+    for line in text.lines() {
+        let Some((key, name)) = line.split_once("=") else {
+            return Err("expected service=provider")
+        }
+        let provider = catalog.find(key, name)?
+        if key == "net" && net.is_none() { net = Some(provider) }
+        else if key == "display" && display.is_none() { display = Some(provider) }
+        else { return Err("duplicate service in profile") }
+    }
+    if net.is_none() || display.is_none() { return Err("profile must select both net and display") }
+    Ok(Profile { net: net.unwrap(), display: display.unwrap(), saved: true })
+}
+
+fn serialize(profile: Profile) -> String {
+    "net=" + profile.net.name + "\ndisplay=" + profile.display.name + "\n"
+}
+
+// Publish both choices together. A failed write must leave the last profile usable.
+fn save(path: str, profile: Profile) -> bool {
+    let tmp = path + ".tmp." + (unsafe { getpid() } as i64).to_string().as_str()
+    var file = match os.File.open_with(tmp.as_str(), os.WRITE | os.CREATE | os.EXCLUSIVE, 0o600) {
+        Ok(f) => f
+        Err(_) => return false
+    }
+    let text = serialize(profile)
+    let from = tmp.as_str() + "\0"
+    let to = path + "\0"
+    if file.write_all(text.as_bytes()).is_err() || unsafe {
+        rename(from.as_str().ptr, to.as_str().ptr)
+    } != 0 {
+        fs.remove_file(tmp.as_str())
+        return false
+    }
+    true
+}
+
+fn show(package: catalog.Provider) {
+    println(package.service + "  " + package.name + "  [" + package.implementation + "]  " +
+        package.detail)
+}
+
+fn usage() {
+    println("Jogak | local KaguyaOS driver packages")
+    println("  ./jogak list | status | independence")
+    println("  ./jogak why <net|display>")
+    println("  ./jogak prefer <net|display> <provider>")
+    println("  ./jogak reset | build")
+    println("Changes apply to the next normal kernel build. In the guest, run jogak status.")
+}
+
+fn run() -> Result((), str) {
+    let args = env.args()
+    let cmd = if args.len() == 1 { "status" } else { args[1] }
+    if cmd == "help" || cmd == "--help" { usage(); return Ok(()) }
+    if cmd == "list" && args.len() == 2 {
+        for package in catalog.packages() { show(package) }
+        return Ok(())
+    }
+    let path = env.get("JOGAK_PROFILE").unwrap_or("target/jogak/profile")
+    if path.is_empty() { return Err("empty JOGAK_PROFILE") }
+    var selected = load(path)?
+    if cmd == "prefer" && args.len() == 4 {
+        let provider = catalog.find(args[2], args[3])?
+        if provider.service == "net" {
+            selected.net = provider
+        } else {
+            selected.display = provider
+        }
+        if !save(path, selected) { return Err("could not save profile") }
+        println("Next normal build")
+    } else if cmd == "reset" && args.len() == 2 {
+        selected = defaults()
+        if !save(path, selected) { return Err("could not save profile") }
+        println("Restored defaults for the next normal build")
+    } else if cmd == "resolve" && args.len() == 2 {
+        print(serialize(selected).as_str())
+        return Ok(())
+    } else if cmd == "why" && args.len() == 3 {
+        let package = if args[2] == "net" { selected.net }
+        else if args[2] == "display" { selected.display }
+        else { return Err("expected net or display") }
+        if selected.saved { println("Selected in " + path) } else { println("Built-in default") }
+        show(package)
+        println("Source  drivers/" + package.service + "/" + package.name)
+        return Ok(())
+    } else if cmd == "independence" && args.len() == 2 {
+        println("Selected drivers only. Boot still requires UEFI GOP.")
+        var linux = 0
+        for package in [selected.net, selected.display] {
+            if package.implementation == "Linux" { linux += 1 }
+        }
+        println("Linux providers  " + linux.to_string().as_str())
+    } else if cmd == "status" && args.len() <= 2 {
+        println("Next normal build")
+        if selected.saved { println("Profile  " + path) } else { println("Built-in defaults") }
+    } else { usage(); return Err("invalid arguments") }
+    show(selected.net)
+    show(selected.display)
+    Ok(())
+}
+
+fn main() -> i32 {
+    match run() { Ok(()) => 0, Err(message) => { println("jogak: " + message); 1 } }
+}

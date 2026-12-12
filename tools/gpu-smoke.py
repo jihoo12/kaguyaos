@@ -30,6 +30,7 @@ parser.add_argument('--jihoo-shell', action='store_true', help='Test the standal
 parser.add_argument('--jihoo-nvme', action='store_true', help='Test the standalone Jihoo shell on an existing disposable NVMe image')
 parser.add_argument('--shell-io', action='store_true', help='Check diskless shell pipes, redirection and exec arguments')
 parser.add_argument('--network', action='store_true', help='Check ping and wget against a local HTTP fixture')
+parser.add_argument('--jogak', action='store_true', help='Check the active providers reported by the guest shell')
 parser.add_argument('--disk-image', type=Path, help='Use a prepared NVMe image instead of nvme.img')
 parser.add_argument('--kernel-image', type=Path, help='Use an alternate EFI artifact for this boot mode')
 parser.add_argument('--hardware-test', action='store_true', help='Test the isolated diagnostic EFI without NVMe, USB or network devices')
@@ -37,7 +38,7 @@ parser.add_argument('--cpu-test', action='store_true', help='Test the standalone
 parser.add_argument('--ring3-test', action='store_true', help='Test standalone jihoo KEF execution and syscall round trips without disks')
 parser.add_argument('--filesystem-test', action='store_true', help='Test standalone jihoo RAM filesystem and ring-3 checks without disks')
 parser.add_argument('--scheduler-test', action='store_true', help='Test standalone jihoo scheduling and blocking pipe syscalls without devices')
-parser.add_argument('--backend', choices=['virtio', 'gop'], default='virtio')
+parser.add_argument('--backend', choices=['virtio', 'gop'], help='Override the display hardware in QEMU')
 parser.add_argument('--output', type=Path, default=Path('/tmp/kaguya-gpu-smoke'))
 args = parser.parse_args()
 if args.jihoo_shell or args.jihoo_nvme:
@@ -77,6 +78,8 @@ if args.abi and (args.hardware_test or args.no_keyboard):
     parser.error('--abi requires a shell with a keyboard and verify.kef')
 if args.network and isolated:
     parser.error('--network requires the normal kernel')
+if args.jogak and (args.hardware_test or args.no_keyboard):
+    parser.error('--jogak requires a shell and keyboard')
 if args.disk_image and isolated:
     parser.error('--disk-image requires the normal kernel')
 root = Path(__file__).resolve().parent.parent
@@ -135,10 +138,25 @@ with ExitStack() as resources, tempfile.TemporaryDirectory(prefix='kaguya-qmp-')
         kernel = 'target/jihoo-kernel/shell/os.efi'
     if args.jihoo_nvme:
         kernel = 'target/jihoo-kernel/nvme-shell/os.efi'
-    shutil.copyfile(args.kernel_image.resolve() if args.kernel_image else root / kernel, boot / 'BOOTX64.EFI')
+    image = args.kernel_image.resolve() if args.kernel_image else root / kernel
+    shutil.copyfile(image, boot / 'BOOTX64.EFI')
     qmp = tmp / 'qmp.sock'
+    # Read the plan that travelled with this image, never pending preferences.
+    net, display = 'e1000', 'virtio-gpu'
+    profile = image.with_name('jogak.profile')
     if isolated:
+        net, display = 'none', 'gop'
         args.backend = 'gop'
+    elif profile.is_file():
+        match = re.fullmatch(r'net=(none|e1000)\ndisplay=(gop|virtio-gpu)\n', profile.read_text())
+        if not match:
+            parser.error(f'invalid boot profile in {profile}')
+        net, display = match.groups()
+    if args.network and net == 'none':
+        parser.error('--network requires an image built with an Ethernet provider')
+    if args.backend is None:
+        args.backend = 'virtio' if display == 'virtio-gpu' else 'gop'
+    active_display = display if args.backend == 'virtio' else 'gop'
     gpu = ['-vga', 'none', '-device', 'virtio-vga'] if args.backend == 'virtio' else ['-vga', 'std']
     if args.resolution:
         if args.backend != 'gop' or not re.fullmatch(r'[1-9][0-9]{2,4}x[1-9][0-9]{2,4}', args.resolution):
@@ -154,8 +172,11 @@ with ExitStack() as resources, tempfile.TemporaryDirectory(prefix='kaguya-qmp-')
                '-drive', f'file={args.disk_image.resolve() if args.disk_image else root / "nvme.img"},if=none,id=nvm,format=raw',
                '-device', 'nvme,serial=deadbeef,drive=nvm',
                '-device', 'qemu-xhci,id=xhci,msi=off,msix=off', '-device', 'usb-kbd,bus=xhci.0',
-               '-device', 'e1000,netdev=net0', '-netdev', 'user,id=net0'
         ]
+        if net == 'none':
+            command += ['-nic', 'none']
+        else:
+            command += ['-device', 'e1000,netdev=net0', '-netdev', 'user,id=net0']
     else:
         command += ['-nic', 'none']
         if args.hardware_shell:
@@ -214,7 +235,7 @@ with ExitStack() as resources, tempfile.TemporaryDirectory(prefix='kaguya-qmp-')
                     if time.monotonic() > deadline or process.poll() is not None:
                         raise RuntimeError('Shell did not start; see serial.log')
                     time.sleep(.2)
-                if args.backend == 'virtio' and 'virtio-gpu: scanout' not in serial:
+                if active_display == 'virtio-gpu' and 'virtio-gpu: scanout' not in serial:
                     raise RuntimeError('Shell booted without virtio-gpu')
                 time.sleep(1)
                 execute('screendump', {'filename': str(out / 'desktop.ppm')})
@@ -246,6 +267,16 @@ with ExitStack() as resources, tempfile.TemporaryDirectory(prefix='kaguya-qmp-')
                         raise RuntimeError('Kernel/GPU failure; see serial.log')
                     if (out / 'desktop.ppm').read_bytes() == (out / 'help.ppm').read_bytes():
                         raise RuntimeError('Screen did not change after keyboard input')
+                    if args.jogak:
+                        result = shell_command('jogak status').splitlines()
+                        if f'net={net}' not in result or f'display={active_display}' not in result:
+                            raise RuntimeError(f'Unexpected Jogak guest status: {result}')
+                        if display == 'gop' and 'virtio-gpu:' in serial:
+                            raise RuntimeError('GOP-only kernel probed a VirtIO GPU')
+                        if net == 'none' and 'e1000:' in serial:
+                            raise RuntimeError('Offline kernel probed a NIC')
+                        execute('screendump', {'filename': str(out / 'jogak.ppm')})
+                        print(f'Jogak: guest reports net={net} display={active_display}')
                 elif args.hardware_test:
                     forbidden = ['PCI: Checking', 'NVMe: Init', 'xHCI:', 'Starting scheduler', 'Formatting...']
                     if any(marker in serial for marker in forbidden):
@@ -451,7 +482,7 @@ with ExitStack() as resources, tempfile.TemporaryDirectory(prefix='kaguya-qmp-')
                 else:
                     execute('quit')
                 process.wait(timeout=10)
-                label = 'filesystem-test: RAM filesystem/KEF/syscall checks passed' if args.filesystem_test else ('ring3-test: KEF/syscall checks passed' if args.ring3_test else ('cpu-test: CPU/page-table checks passed' if args.cpu_test else ('hardware-test: diagnostic boot passed' if args.hardware_test else f'{args.backend}: boot, GPU/console and shell help passed')))
+                label = 'filesystem-test: RAM filesystem/KEF/syscall checks passed' if args.filesystem_test else ('ring3-test: KEF/syscall checks passed' if args.ring3_test else ('cpu-test: CPU/page-table checks passed' if args.cpu_test else ('hardware-test: diagnostic boot passed' if args.hardware_test else f'{active_display}: boot, GPU/console and shell help passed')))
                 if args.scheduler_test:
                     label = 'scheduler-test: ring3 scheduling, files and blocking pipe checks passed'
                 if args.hardware_shell:

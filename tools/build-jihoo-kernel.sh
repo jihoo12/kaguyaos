@@ -17,8 +17,15 @@ source tools/jihoo-env.sh
 net=none
 display=gop
 if [[ "$mode" == nvme-shell ]]; then
-    net=e1000
-    display=virtio-gpu
+    # The resolver emits data, never a shell fragment. Other boots stay isolated.
+    if ! plan="$(./jogak resolve)"; then
+        printf '%s\n' "$plan" >&2
+        exit 1
+    fi
+    mapfile -t selection <<< "$plan"
+    net="${selection[0]#net=}"
+    display="${selection[1]#display=}"
+    printf 'Jogak: net=%s display=%s\n' "$net" "$display"
 fi
 output="$PWD/target/jihoo-kernel/$mode"
 mkdir -p "$output/esp/EFI/BOOT"
@@ -87,4 +94,5 @@ done
     -I "drivers/net/$net" -I "drivers/display/$display" -I src/jihoo/runtime -I src/jihoo \
     "src/jihoo/standalone/$entry.jh" "$output/arch.obj" "$output/entry.obj" "$output/cpu.obj" "$output/task.obj" "$output/ap.obj" "$output/probe.obj" -o "$output/os.efi"
 cp "$output/os.efi" "$output/esp/EFI/BOOT/BOOTX64.EFI"
+printf 'net=%s\ndisplay=%s\n' "$net" "$display" > "$output/jogak.profile"
 printf 'Standalone jihoo EFI: %s/os.efi\n' "$output"

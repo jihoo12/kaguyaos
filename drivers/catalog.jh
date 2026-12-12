@@ -1,0 +1,28 @@
+// Only these local packages may supply a kernel include directory.
+// The service is the interface the rest of Kaguya uses.
+pub struct Provider {
+    pub service: str
+    pub name: str
+    pub implementation: str
+    pub detail: str
+}
+
+pub fn packages() -> [Provider; 4] {
+    [
+        Provider { service: "net", name: "e1000", implementation: "Jihoo2",
+            detail: "Intel E1000 Ethernet via PCI and legacy interrupts" },
+        Provider { service: "net", name: "none", implementation: "disabled",
+            detail: "No NIC probe, DMA or network IRQ" },
+        Provider { service: "display", name: "virtio-gpu", implementation: "Jihoo2",
+            detail: "VirtIO GPU 2D with UEFI GOP fallback at startup" },
+        Provider { service: "display", name: "gop", implementation: "Jihoo2",
+            detail: "UEFI framebuffer only, without a VirtIO probe" }
+    ]
+}
+
+pub fn find(service: str, name: str) -> Result(Provider, str) {
+    for package in packages() {
+        if package.service == service && package.name == name { return Ok(package) }
+    }
+    Err("unknown provider for this service (see ./jogak list)")
+}

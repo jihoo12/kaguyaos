@@ -27,6 +27,7 @@ fn empty_stage() -> Stage {
 fn help() {
     os.println("Commands:")
     os.println("  help              Show this help")
+    os.println("  jogak status      Show active network and display drivers")
     os.println("  ls                List files")
     os.println("  cat <file>        Show file contents")
     os.println("  write <file> <msg> Write msg to a file")
@@ -144,9 +145,26 @@ fn close_owned(fd: Option(i64)) {
     }
 }
 
-fn run_builtin(name: str) -> bool {
+fn jogak(stage: Stage) {
+    if stage.word_count > 2 || (stage.word_count == 2 && stage.words[1] != "status") {
+        os.println("Usage: jogak status")
+        return
+    }
+    var buffer: [u8; 64] = [0; 64]
+    for service in 0..2 {
+        let size = os.active_provider(service, &buffer[0], 64)
+        os.print(if service == 0 { "net=" } else { "display=" })
+        if size > 0 && size <= 64 { unsafe { os.println(make_str(&buffer[0], size)) } }
+        else { os.println("unavailable") }
+    }
+}
+
+fn run_builtin(stage: Stage) -> bool {
+    let name = stage.words[0]
     if name == "help" {
         help()
+    } else if name == "jogak" {
+        jogak(stage)
     } else if name == "clear" {
         os.call(9, 0, 0, 0, 0, 0)
     } else if name == "shutdown" {
@@ -181,13 +199,13 @@ fn process_command(line: str) {
         start = end + 1
     }
     let simple = count == 1 && stages[0].input.is_none() && stages[0].output.is_none()
-    if simple && run_builtin(stages[0].words[0]) { return }
+    if simple && run_builtin(stages[0]) { return }
     for i in 0..count {
         let name = stages[i].words[0]
         if resolve(stages[i]).is_none() {
             if name == "exec" {
                 os.println("Usage: exec <file> [args]")
-            } else if name == "help" || name == "clear" || name == "shutdown" {
+            } else if name == "help" || name == "jogak" || name == "clear" || name == "shutdown" {
                 os.print(name)
                 os.println(" cannot be piped or redirected")
             } else {
