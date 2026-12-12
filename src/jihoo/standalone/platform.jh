@@ -38,7 +38,9 @@ struct Gop {
 }
 
 static MEMORY_MAP: [u64; 32768] = zeroed([u64; 32768])
-static HEAP: [u64; 131072] = zeroed([u64; 131072])
+// One quarter of the heap backs large allocations, including task stacks.
+const HEAP_WORDS = 4 * 1024 * 1024 / 8
+static HEAP: [u64; HEAP_WORDS] = zeroed([u64; HEAP_WORDS])
 
 extern fn jihoo_disable_interrupts()
 extern fn jihoo_halt() -> never
@@ -119,7 +121,7 @@ pub fn run(stage: u32) -> i32 {
         }
         jihoo_disable_interrupts()
         if descriptor_size < 40 || map_size % descriptor_size != 0 { panic("invalid memory map") }
-        heap.jihoo_heap_init(&HEAP[0] as u64, 1048576)
+        heap.jihoo_heap_init(&HEAP[0] as u64, size_of([u64; HEAP_WORDS]) as u64)
         runtime.init_console(framebuffer as *u32, stride as u64, width as u64, height as u64, format)
         runtime.output(if stage == 6 { "kaguyaOS - jihoo NVMe boot\n" } else if cpu_test { "kaguyaOS - CPU TEST (storage writes disabled)\n" } else { "kaguyaOS - HARDWARE TEST (storage writes disabled)\n" })
         println("UEFI ExitBootServices: OK")

@@ -13,10 +13,7 @@ case "$mode" in
     hardware-shell) entry=hardware_shell ;;
     *) echo 'Build mode must be hardware-test, cpu-test, ring3-test, filesystem-test, scheduler-test, shell, hardware-shell or nvme-shell' >&2; exit 2 ;;
 esac
-if [[ -z "${JIHOO_BIN:-}" ]]; then
-    compiler_package="$(nix build path:../jihoo#jihoo --no-link --print-out-paths)"
-    JIHOO_BIN="$compiler_package/bin/jihoo"
-fi
+source tools/jihoo-env.sh
 output="$PWD/target/jihoo-kernel/$mode"
 mkdir -p "$output/esp/EFI/BOOT"
 compiler="${CC:-clang}"

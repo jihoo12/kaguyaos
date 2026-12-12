@@ -41,10 +41,9 @@ SECTIONS
         *(.data .data.*)
     }
 
-    /* Everything before .bss, including orphan sections such as .dynamic,
-     * is stored in the file. */
+    /* The raw file ends before the linker aligns the zero-filled .bss. */
+    _init_end = .;
     .bss : {
-        _init_end = .;
         *(.bss .bss.*)
         *(COMMON)
     }

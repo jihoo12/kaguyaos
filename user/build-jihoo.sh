@@ -5,14 +5,7 @@ cd "$(dirname "$0")/.."
 output="${KAGUYA_USER_OUTPUT:-$PWD/target/jihoo-user}"
 mkdir -p "$output"
 
-if [[ -z "${JIHOO_BIN:-}" ]]; then
-    if [[ -d ../jihoo/compiler ]]; then
-        compiler_package="$(nix build path:../jihoo#jihoo --no-link --print-out-paths)"
-        JIHOO_BIN="$compiler_package/bin/jihoo"
-    else
-        JIHOO_BIN=jihoo
-    fi
-fi
+source tools/jihoo-env.sh
 linker="${JIHOO_LD:-ld.lld}"
 compiler="${CC:-cc}"
 build_dir="$output/.jihoo"
@@ -26,3 +19,21 @@ for program in "$@"; do
     "$linker" -T user/linker.ld --oformat=binary --apply-dynamic-relocs \
         -o "$output/$program.kef" "$build_dir/runtime.o" "$build_dir/$program.o"
 done
+
+# A raw binary omits alignment before .bss. Catch an invalid stored length
+# here, while the failing executable is known, before booting the image.
+python3 - "$output" "$@" <<'PY'
+from pathlib import Path
+import struct
+import sys
+
+for program in sys.argv[2:]:
+    path = Path(sys.argv[1]) / f'{program}.kef'
+    size = path.stat().st_size
+    with path.open('rb') as source:
+        magic, entry, start, memory, stored = struct.unpack('<4sIIII', source.read(20))
+    if (magic != b'KEF\x01' or start != 32 or not entry < stored <= memory
+            or start + stored != size):
+        raise SystemExit(f'{path}: invalid KEF layout (entry={entry}, image={memory}, '
+                         f'stored={stored}, offset={start}, file={size})')
+PY
