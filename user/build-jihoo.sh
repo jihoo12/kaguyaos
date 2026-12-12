@@ -7,7 +7,7 @@ mkdir -p "$output"
 
 source tools/jihoo-env.sh
 linker="${JIHOO_LD:-ld.lld}"
-compiler="${CC:-cc}"
+compiler="${CC:-clang}"
 build_dir="$output/.jihoo"
 mkdir -p "$build_dir"
 "$compiler" -c -ffreestanding user/jihoo/runtime.S -o "$build_dir/runtime.o"

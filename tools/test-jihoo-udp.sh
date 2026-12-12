@@ -1,10 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-if [[ -z "${JIHOO_BIN:-}" ]]; then
-    compiler_package="$(nix build path:../jihoo#jihoo --no-link --print-out-paths)"
-    JIHOO_BIN="$compiler_package/bin/jihoo"
-fi
+source tools/jihoo-env.sh
 output="$PWD/target/jihoo-udp-test"
 mkdir -p "$output"
 for optimization in 0 2; do

@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+if (( $# > 1 )) || [[ $# == 1 && "$1" != --tests ]]; then
+    echo 'Usage: bash tools/check-rust-free-build.sh [--tests]' >&2
+    exit 2
+fi
 output="$PWD/target/rust-free-check"
 mkdir -p "$output/guard"
 export RUST_FORBIDDEN_LOG="$output/forbidden.log"
@@ -19,8 +23,12 @@ source tools/jihoo-env.sh
 bash user/build.sh
 KAGUYA_DISK_IMAGE="$output/nvme.img" bash user/insert.sh
 bash build.sh
+target/jihoo-tools/kef-tool insert "$output/nvme.img" target/jihoo-kernel/nvme-shell/user/verify.kef verify.kef
 bash tools/build-hardware-test.sh
 bash tools/build-hardware-shell.sh
+for mode in hardware-test hardware-shell; do
+    printf 'net=none\ndisplay=gop\n' | cmp - "target/jihoo-kernel/$mode/jogak.profile"
+done
 # An existing unrecognized image must fail without changing even one byte.
 printf 'unrecognized image: preserve these bytes\n' > "$output/invalid.img"
 cp "$output/invalid.img" "$output/invalid.before"
@@ -28,5 +36,11 @@ if bash tools/prepare-image.sh "$output/invalid.img" > "$output/invalid.log" 2>&
     echo 'Unrecognized image was unexpectedly accepted' >&2; exit 1
 fi
 cmp "$output/invalid.img" "$output/invalid.before"
+if [[ "${1:-}" == --tests ]]; then
+    for test in tools/test-jihoo-*.sh tools/test-jogak.sh; do
+        printf 'Running %s\n' "$test"
+        CC="${HOST_CC:-cc}" bash "$test"
+    done
+fi
 if [[ -s "$RUST_FORBIDDEN_LOG" ]]; then cat "$RUST_FORBIDDEN_LOG" >&2; exit 1; fi
 printf '%s\n' 'Rust-free build passed: kernel, seven programs, host image tool, both hardware images; no Rust tools invoked.'

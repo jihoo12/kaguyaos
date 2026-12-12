@@ -1,13 +1,13 @@
-# Source from a script after changing to the repository root.
+# Source from the repository root. Prepare the adjacent Jihoo 2 seed with ./dev.
 if [[ -z "${JIHOO_BIN:-}" ]]; then
     if [[ -x ../jihoo2/out/dev-jihoo ]]; then
         export JIHOO_BIN="$PWD/../jihoo2/out/dev-jihoo"
-    elif [[ -d ../jihoo/compiler ]]; then
-        compiler_package="$(nix build path:../jihoo#jihoo --no-link --print-out-paths)"
-        export JIHOO_BIN="$compiler_package/bin/jihoo"
     else
         export JIHOO_BIN=jihoo
     fi
 fi
-export CC="${CC:-clang}"
+if ! command -v "$JIHOO_BIN" >/dev/null; then
+    echo 'Jihoo 2 compiler missing. Run (cd ../jihoo2 && ./dev) or set JIHOO_BIN.' >&2
+    exit 1
+fi
 export JIHOO_LD="${JIHOO_LD:-ld.lld}"

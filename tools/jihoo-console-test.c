@@ -40,7 +40,7 @@ int main(void) {
     for (unsigned y = 0; y < 48; y++) for (unsigned x = 0; x < 32; x++)
         assert(surface.base[y*40+x] == 0x123456);
     guards();
-    // A: the same Basic Latin glyph as the Rust font8x8 reference.
+    // A: the same Basic Latin glyph as the font8x8 reference.
     const uint8_t glyph_a[8] = {0x0c,0x1e,0x33,0x33,0x3f,0x33,0x33,0};
     jihoo_console_cell(&c, 1, 2, 'A', 0x12ab34, 0x567890);
     for (unsigned y = 0; y < 8; y++) for (unsigned x = 0; x < 8; x++)
