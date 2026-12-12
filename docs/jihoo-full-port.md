@@ -1,4 +1,16 @@
-# Complete jihoo migration
+# Jihoo 2 migration
+
+## Current status (2026-12-12)
+
+The kernel, userspace, Jogak and the image tool build with Jihoo 2. Assembly supplies CPU, interrupt and syscall boundaries. The legacy Rust tree, Cargo manifests and prebuilt programs are available in the history at `66cfa0f`. Nine former Rust test harnesses now use Jihoo 2. Some separate device and ABI checks use C.
+
+The file-data tests retain the earlier expected I/O traces, return values and buffer checksums. The memory, PCI, runtime, pipe and RAM disk tests exercise the implementing modules directly. Run `bash tools/check-rust-free-build.sh --tests` to check the builds and host tests with Rust commands blocked. See [Jogak](../README.md#jogak) for driver selection and [verification](../README.md#verification) for QEMU.
+
+With Jihoo 0.6.0 and tinyasm, the linker records the stored KEF length before BSS alignment. Kernel stacks for user tasks are 64 KiB and the static kernel heap is 4 MiB. These settings were exercised with eight-stage pipelines and repeated execution under QEMU. They are not measured worst-case bounds.
+
+## Historical migration notes
+
+The remaining entries document the earlier toolchains and checkpoints, including references to files and build commands that have since been retired.
 
 The target is a kernel, userspace, and ordinary OS build/run workflow that
 do not require Rust. Existing Rust implementations remain comparison
@@ -7,7 +19,7 @@ after its replacement passes the applicable host and QEMU checks. Assembly
 continues to provide CPU entry, interrupt, syscall, and context-switch ABI
 boundaries.
 
-## Current status (2026-10-31)
+## Status on 2026-10-31
 
 The supported kernel, all seven programs, host image tool, ordinary build/run scripts and both hardware images now use Jihoo and assembly without Rust tools. Four-CPU NVMe/virtio/network and polled diskless QEMU checks pass. The final checkpoint at the end of this document records verification and remaining hardware limits. Earlier checkpoints below are historical; their statements about unfinished components describe the state at that time.
 

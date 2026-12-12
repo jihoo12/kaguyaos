@@ -1,73 +1,44 @@
-# Walkthrough - KEF Host Insertion Tools and Linker Script
+# KaguyaOS host tools
 
-We have implemented a complete toolchain and host tool to compile and insert KEF (Kaguya Executable Format) user space binaries directly into the custom FAT16 `nvme.img` virtual disk image from the host.
+Run these commands from the checkout root. See the [build instructions](README.md#build-and-run) for the Jihoo 2 compiler and assembly tools.
 
-## What Was Built
+## Jogak
 
-### 1. Custom KEF Linker Script
-- **File**: [user/linker.ld](file:///home/jihoo/kaguyaos/user/linker.ld)
-- Automatically structures the output binary to have a valid 16-byte `KefHeader` at the very beginning (offset 0).
-- Computes `entry_offset`, `code_offset`, and `code_size` using linker symbol arithmetic at build-time.
-- Merges the `.bss` section directly into `.data` so that uninitialized global variables are correctly zero-filled inside the binary (since the kernel's KEF loader does not zero-initialize unallocated memory).
+`./jogak` builds [the manager](tools/jogak/main.jh) as a host program. It reads the [local package catalog](drivers/catalog.jh) and a profile containing one name per service. The profile is data. The kernel builder uses only names returned by the catalog and never evaluates the file as shell commands.
 
-### 2. User Space Rust App & Build Script
-- **App**: [user/init.rs](file:///home/jihoo/kaguyaos/user/init.rs)
-  - A clean `#![no_std]`, `#![no_main]` Rust program that enters user mode, prints a banner using a wrapper around the `sys_print` syscall (Syscall 1), polls the keyboard status, yields, and shuts down QEMU.
-  - Implements complete clobber registers for `asm!` calls to prevent the Rust compiler from placing variables in caller-saved registers that get modified by the kernel.
-- **Build Script**: [user/build.sh](file:///home/jihoo/kaguyaos/user/build.sh)
-  - Automatically installs the `x86_64-unknown-none` target if needed and compiles `init.rs` into a flat `init.kef` binary using the `linker.ld` script and `rust-lld`.
-
-### 3. Host Disk Management Tool
-- **Tool Directory**: [tools/kef-tool](file:///home/jihoo/kaguyaos/tools/kef-tool)
-  - Formats, lists, and inserts files into a `nvme.img` image.
-  - Mirrored the exact custom FAT16 layout parameters from [src/fs.rs](file:///home/jihoo/kaguyaos/src/fs.rs) using alignment-safe, little-endian serialization/deserialization.
-  - Supports:
-    - `format <img_path>`: formats the image with a new KAGFAT16 layout.
-    - `list <img_path>`: prints all active files and their size/cluster info.
-    - `insert <img_path> <src_path> <dest_name>`: inserts/overwrites the file.
-
----
-
-## Verification & Execution Log
-
-### 1. Building and Inserting `init.kef`
-We compiled the user space application and inserted it using our tool:
-```bash
-$ ./user/build.sh
-🔨 Installing target x86_64-unknown-none...
-🔨 Compiling user/init.rs to user/init.kef...
-✅ Successfully built user/init.kef!
--rwxr-xr-x 1 jihoo users 640 Jun 12 22:37 user/init.kef
-
-$ cargo run --manifest-path tools/kef-tool/Cargo.toml -- insert nvme.img user/init.kef init.kef
-Successfully inserted 'user/init.kef' into disk image as 'init.kef' (640 bytes)
+```sh
+./jogak status
+./jogak prefer net none
+./jogak why net
+./jogak build
+cat target/kaguya/jogak.profile
+./jogak reset
 ```
 
-Listing files in `nvme.img` on the host:
-```bash
-$ cargo run --manifest-path tools/kef-tool/Cargo.toml -- list nvme.img
-Filename               Size (bytes) First Cluster
-------------------------------------------------
-init.kef               640          2
+The final reset applies to future builds. To check a running kernel, type `jogak status` in the guest. A previously prepared NVMe image needs the updated `init.kef` from `./user/build.sh` and `./user/insert.sh` to recognize this command.
 
-Total files: 1
+A network package exports the Ethernet frame, IRQ and lifecycle functions in [net_link.jh](drivers/net/e1000/net_link.jh). A display package provides [scanout.jh](drivers/display/virtio-gpu/scanout.jh) with initialization, presentation and an active backend name. The kernel retains its own network protocols and software surface. The compiler receives one directory per service through `-I`. Run `bash tools/test-jogak.sh` to check the dependency graph.
+
+## KEF user binaries
+
+[The linker script](user/linker.ld) places a 32-byte header before the code. Its first four bytes are `KEF` followed by version 1. The following four little-endian 32-bit fields describe the entry offset, file offset, in-memory size and stored size. The remaining header bytes are reserved. The stored payload ends before alignment of the zero-filled BSS. The build checks the file size before insertion. [The loader](src/jihoo/kef.jh) maps private pages and copies only the stored part.
+
+## Disk image tool
+
+[The host program](tools/kef-tool/main.jh) uses the same Jihoo filesystem modules as the kernel. The following example creates a disposable image under `target/`, inserts the seven KEFs and verifies a round trip.
+
+```sh
+mkdir -p target
+work="$(mktemp -d target/kef-check.XXXXXXXX)"
+export KAGUYA_DISK_IMAGE="$work/nvme.img"
+export KAGUYA_USER_OUTPUT="$work/user"
+./user/build.sh
+./user/insert.sh
+tool=target/jihoo-tools/kef-tool
+"$tool" check "$KAGUYA_DISK_IMAGE"
+"$tool" list "$KAGUYA_DISK_IMAGE"
+"$tool" extract "$KAGUYA_DISK_IMAGE" init.kef "$work/init.kef"
+cmp "$work/init.kef" "$KAGUYA_USER_OUTPUT/init.kef"
 ```
 
-### 2. Booting in QEMU
-We booted `kaguyaos` in QEMU. The kernel successfully mounted the NVMe disk, located the new `init.kef`, mapped it to dynamic physical memory, and executed it in user mode (Ring 3) successfully:
-```text
-[SMP] AP APIC ID=1 came online
-[SMP] All APs started. Online AP count: 1
-Online APs: 1
-Loader: Successfully loaded init.kef. Entry=0x1b5000, RSP=0x1ba000
-Kernel stack base=0x62d8200 top=0x62dc200
-TSS rsp0=0x62e0200
-Starting scheduler loop on BSP...
-
-=========================================
-🦀 Hello from Rust User Mode (Ring 3)! 🦀
-=========================================
-init.kef loaded and executed successfully.
-Press any key to trigger shutdown...
-```
-No unknown syscalls or registration crashes occurred.
+The tool also accepts `insert IMAGE SOURCE NAME` and `delete IMAGE NAME`. The explicit `format IMAGE` operation destroys the previous filesystem. The preparation script initializes only a newly created regular file and rejects an unrecognized existing volume. Use disposable files for testing.

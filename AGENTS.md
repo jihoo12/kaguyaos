@@ -15,7 +15,7 @@ export OVMF_BIOS="/usr/share/ovmf/OVMF.fd"
 export JIHOO_BIN="/path/to/jihoo"
 ```
 
-Required: Jihoo (adjacent checkout `../jihoo` or `JIHOO_BIN`), Clang, LLVM `ld.lld`, Python 3, `qemu-system-x86_64`, and OVMF. The supported build must not invoke Rust tools.
+Required: Jihoo 2 (`JIHOO_BIN`, `../jihoo2/out/dev-jihoo` or PATH), Clang, LLVM `ld.lld`, Python 3, `qemu-system-x86_64`, and OVMF. The supported build must not invoke Rust tools.
 
 ## Build Commands
 
@@ -84,13 +84,11 @@ Never restore automatic formatting of unrecognized disks during boot.
 ## Code Style
 
 - Normal source: Jihoo under `src/jihoo/` and `user/jihoo/`; keep README.md in English.
-- Rust sources and harnesses are optional comparison references (edition 2024, `no_std`).
-- `#![allow(dead_code, unused_unsafe)]` — dead code and unused unsafe are permitted
 - No `unsafe` blocks where avoidable, but heavy use is expected (this is an OS kernel)
-- Prefer `core::arch::asm!` / `naked_asm!` for inline assembly
+- Assembly entry points and ABI boundaries live in the existing `.S` files.
 - Interrupt-safe spinlocks: all locks disable interrupts (`cli`) on acquire
 - Each user task has its own PML4: slots 128–255 (`0x4000_0000_0000`–`0x8000_0000_0000`) are private, all other slots are copied from the kernel PML4 when the space is created, so add new kernel top-level mappings during boot only
-- User pointers must be mapped with `PAGE_USER` in the current address space (`memory::is_user_range_mapped`) before kernel access; the identity map is below `0x8000_0000_0000` but kernel-only
+- User pointers must be mapped with `PAGE_USER` in the current address space (`paging.jihoo_range_mapped`) before kernel access; the identity map is below `0x8000_0000_0000` but kernel-only
 - Normal builds use the Jihoo standard library with the kernel adapter and the embedded font; no Cargo/font-crate dependency.
 - Comments are sparse — code is self-documenting where possible
 
@@ -102,13 +100,13 @@ Never restore automatic formatting of unrecognized disks during boot.
 | Memory | `heap.jh`, `frame.jh`, `paging.jh`, `space.jh`, `standalone/memory.jh` | Kernel heap/frame pool and owned per-process page tables |
 | CPUs | `acpi.jh`, `standalone/{cpu,processor,smp}.jh`, `standalone/ap.S` | GDT/TSS/IDT, GS state, LAPIC/IOAPIC, AP startup |
 | Tasks | `task.jh`, `standalone/task.S` | Per-CPU queues, cooperative/preemptive scheduling, retirement acknowledgement |
-| Syscalls | `standalone/{ring3,scheduler}.jh`, `standalone/entry.S` | IDs 0..41 via syscall/sysret |
-| Drivers | `pci.jh`, `nvme.jh`, `xhci.jh`, `e1000.jh`, `virtio_gpu.jh` | PCI devices and DMA |
+| Syscalls | `standalone/{ring3,scheduler}.jh`, `standalone/entry.S` | IDs 0..42 via syscall/sysret |
+| Drivers | `pci.jh`, `nvme.jh`, `xhci.jh`, `drivers/net/`, `drivers/display/` | PCI devices and DMA |
 | Network | `net_{base,wire,udp,dns,tcp}.jh` | IRQ receive, IPv4, ICMP, UDP/DNS and client TCP |
 | Files | `filesystem.jh`, `fat.jh`, `file_table.jh`, `pipe_owner.jh` | KAGFAT16, descriptor/shared ownership, blocking pipes |
 | Console | `console.jh`, `font/basic.jh`, `display.jh` | GOP/virtio desktop and text |
 | Userspace | `user/jihoo/` | Seven programs, syscall wrappers, `runtime.S` |
-| Host tool | `tools/kef-tool/main.jh` | Jihoo image manipulation, excluded Rust reference in same directory |
+| Host tools | `tools/kef-tool/main.jh`, `tools/jogak/main.jh` | Jihoo image manipulation and driver selection |
 
 ## Common Tasks
 
@@ -116,7 +114,7 @@ Never restore automatic formatting of unrecognized disks during boot.
 
 **Add a program:** create `user/jihoo/name.jh` with `#![freestanding]` and exported `kaguya_main`, then add it to the build/insertion lists. Programs are linked by `user/linker.ld` at `0x4000_0000_0000` with `--apply-dynamic-relocs`.
 
-**Validate changes:** use relevant native C/Jihoo harnesses under `tools/test-jihoo-*.sh`, `tools/check-rust-free-build.sh`, and disposable QEMU snapshots. Older Rust differential harnesses are optional references. Keep diagnostic/hardware shell restrictions intact; new kernel top-level mappings must exist before user spaces are created.
+**Validate changes:** use relevant native C/Jihoo harnesses under `tools/test-jihoo-*.sh`, `tools/check-rust-free-build.sh`, and disposable QEMU snapshots. Use `bash tools/test-jogak.sh` for provider selection and `--jogak` on a shell smoke test to verify the active providers. Keep diagnostic/hardware shell restrictions intact; new kernel top-level mappings must exist before user spaces are created.
 
 ## QEMU Debug
 

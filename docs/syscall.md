@@ -1,6 +1,6 @@
 # System Calls
 
-kaguyaOS uses the AMD64 fast `syscall`/`sysret` interface. Syscall number is passed in `RAX`, arguments in `RDI`–`R8`. Return value in `RAX`. Unknown syscalls return `usize::MAX`.
+kaguyaOS uses the AMD64 fast `syscall`/`sysret` interface. Syscall number is passed in `RAX`, arguments in `RDI`–`R8`. Return value in `RAX`. Unknown syscalls return `0xffffffffffffffff`.
 
 Every process has its own address space. All pointer arguments must be mapped user-accessible in the caller's address space; kernel identity-mapped memory is rejected.
 
@@ -20,7 +20,7 @@ Every process has its own address space. All pointer arguments must be mapped us
 | # | Name | Arguments | Return | Description |
 |---|------|-----------|--------|-------------|
 | 28 | `heap_grow` | `RDI=bytes` | `old_end` | Map `bytes` (rounded up to pages) of zeroed memory at the end of the process heap (`0x7000_0000_0000`, up to 256 MiB). Returns the previous end, or 0 on failure. `heap_grow(0)` returns the current end. |
-| 1, 2, 10 | *(retired)* | — | `0` | Former kernel-side `alloc`/`free`/`realloc`. `alloc`, `free` and `realloc` in `user/src/std.rs` are now a userspace allocator built on `heap_grow`; the kernel never reads heap contents. |
+| 1, 2, 10 | *(retired)* | — | `0` | Former kernel-side `alloc`/`free`/`realloc`. Applications can manage allocations in userspace with `heap_grow`. |
 
 ## Tasks
 
@@ -29,15 +29,15 @@ Every process has its own address space. All pointer arguments must be mapped us
 | 3 | `add_task` | `RDI=entry, RSI=user_rsp` | `task_id` | Spawn a user-mode thread sharing the caller's address space |
 | 4 | `yield` | — | — | Yield (cooperative context switch) |
 | 5 | `terminate` | `RDI=exit_code` | — | Terminate current task |
-| 16 | `get_task_status` | `RDI=task_id` | `usize` | Query task state (0=Ready, 1=Running, 2=Terminated) |
-| 17 | `get_task_exit_code` | `RDI=task_id` | `usize` | Get terminated task's exit code |
+| 16 | `get_task_status` | `RDI=task_id` | `u64` | Query task state (0=Ready, 1=Running, 2=Terminated) |
+| 17 | `get_task_exit_code` | `RDI=task_id` | `u64` | Get terminated task's exit code |
 | 21 | `exec` | `RDI=name_ptr, RSI=name_len` | `task_id` | Execute a KEF binary (no arguments) |
 | 22 | `exec2` | `RDI=name_ptr, RSI=name_len, RDX=args_ptr, R10=args_len` | `task_id` | Execute a KEF binary with arguments (≤ 2 KiB, copied to the top of the child's stack) |
 | 26 | `wait_task` | `RDI=task_id` | `exit_code` | Block current task until the target task exits |
 
 ## File descriptors
 
-Each process has up to 32 descriptors. fds 0, 1 and 2 start as the console; `exec`/`exec2` give the child a fresh table, `spawn` copies three chosen descriptors into the child's fds 0–2, and `add_task` threads share their creator's table. A process's descriptors are closed as soon as it terminates. `print` in `user/src/std.rs` writes to fd 1, so program output follows redirection. Errors are negative codes: `-2` invalid argument, `-5` disk or 4 GiB size limit reached, `-6` file not found (including a descriptor whose file was deleted or replaced), `-7` bad descriptor or wrong access mode, `-8` table full, `-9` broken pipe, `-10` address in use, `-11` timed out, `-12` network unreachable (no NIC, no address, or ARP failed), `-13` not connected/bound, `-14` connection refused, `-15` connection reset.
+Each process has up to 32 descriptors. fds 0, 1 and 2 start as the console; `exec`/`exec2` give the child a fresh table, `spawn` copies three chosen descriptors into the child's fds 0–2, and `add_task` threads share their creator's table. A process's descriptors are closed as soon as it terminates. `print` in `user/jihoo/kaguya.jh` writes to fd 1, so program output follows redirection. Errors are negative codes: `-2` invalid argument, `-5` disk or 4 GiB size limit reached, `-6` file not found (including a descriptor whose file was deleted or replaced), `-7` bad descriptor or wrong access mode, `-8` table full, `-9` broken pipe, `-10` address in use, `-11` timed out, `-12` network unreachable (no NIC, no address, or ARP failed), `-13` not connected/bound, `-14` connection refused, `-15` connection reset.
 
 | # | Name | Arguments | Return | Description |
 |---|------|-----------|--------|-------------|
@@ -47,7 +47,7 @@ Each process has up to 32 descriptors. fds 0, 1 and 2 start as the console; `exe
 | 32 | `close` | `RDI=fd` | `0` | Release a descriptor |
 | 33 | `seek` | `RDI=fd, RSI=offset (signed), RDX=whence` | `offset` | Set the offset relative to `0`=start, `1`=current, `2`=end. Only valid on files |
 | 34 | `pipe` | `RDI=fds_ptr` (`[usize; 2]`, 8-byte aligned) | `0` | Create a 4 KiB pipe; stores the read end, then the write end. Reads block while it is empty and return 0 once every write end is closed; writes block while it is full and return `-9` once every read end is closed |
-| 35 | `spawn` | `RDI=name_ptr, RSI=name_len, RDX=args_ptr, R10=args_len, R8=stdio_ptr` (`[usize; 3]`, 8-byte aligned) | `task_id` | Like `exec2`, but the child's fds 0, 1 and 2 copy the caller's descriptors listed at `stdio_ptr`. Returns `usize::MAX` on failure. A copied file keeps its own offset |
+| 35 | `spawn` | `RDI=name_ptr, RSI=name_len, RDX=args_ptr, R10=args_len, R8=stdio_ptr` (`[usize; 3]`, 8-byte aligned) | `task_id` | Like `exec2`, but the child's fds 0, 1 and 2 copy the caller's descriptors listed at `stdio_ptr`. Returns `0xffffffffffffffff` on failure. A copied file keeps its own offset |
 | 36 | `fd_kind` | `RDI=fd` | `kind` | `0` console, `1` file, `2` pipe, `3` socket, or `-7` if unused |
 
 ## Filesystem (FAT16 on NVMe)

@@ -1,23 +1,20 @@
 # kaguyaOS
 
-A hobby x86_64 UEFI operating system written in [Jihoo](https://github.com/jihoolang/jihoo), with assembly at CPU and syscall boundaries.
-
-The supported kernel, all seven userspace programs, and disk-image tool build without `rustc`, Cargo, `rustup`, or `rust-lld`. The former Rust implementation remains in the repository for comparison and is excluded from the normal build.
+A hobby x86_64 UEFI operating system written in [Jihoo 2](https://github.com/jihoo-language/jihoo2). The kernel, seven user programs, [disk tool](tools.md), and Jogak driver manager use Jihoo. Assembly handles CPU and syscall boundaries. Native tests use Jihoo and small C harnesses.
 
 ## Build and run
 
-Keep the Jihoo checkout at `../jihoo`, then enter the development environment:
+From this checkout, prepare the adjacent compiler once and start QEMU.
 
 ```sh
+(cd ../jihoo2 && ./dev)
 nix develop
 ./build_insert_run.sh
 ```
 
-The scripts build the adjacent compiler with Nix. Set `JIHOO_BIN=/path/to/jihoo` to use an existing compiler instead. The port is verified with Jihoo commit `ea3c2e0b87f8177058b4a8dcfa97588960cf6d96`, including the fixes for issues #23 and #24.
+The scripts honor `JIHOO_BIN`, then look for `../jihoo2/out/dev-jihoo`, then `jihoo` on PATH. The tested toolchain is Jihoo 0.6.0 with tinyasm. The Nix shell supplies Clang for assembly, LLVM `ld.lld` for user binaries, Python 3, binutils, QEMU and OVMF. For a manual setup, set `OVMF_BIOS` to the firmware file. `CC` and `JIHOO_LD` select the assembler driver and userspace linker.
 
-Manual builds need Jihoo, Clang, LLVM `ld.lld`, Python 3, Bash, QEMU and OVMF. Set `OVMF_BIOS` to the firmware file; `CC` and `JIHOO_LD` can select the assembler and userspace linker. The Nix shell supplies these tools and does not install or initialize Rust.
-
-Individual steps:
+Build steps can also be run separately.
 
 ```sh
 ./user/build.sh       # target/jihoo-user/{init,ls,cat,write,rm,ping,wget}.kef
@@ -26,7 +23,7 @@ Individual steps:
 ./run.sh             # rebuild kernel and boot QEMU
 ```
 
-`KAGUYA_USER_OUTPUT` changes the userspace output directory. `KAGUYA_DISK_IMAGE` changes the image used by insertion and QEMU. `GPU=gop` selects GOP graphics, and `KAGUYA_CPUS=4` changes the virtual CPU count.
+`KAGUYA_USER_OUTPUT` changes the userspace output directory. `KAGUYA_DISK_IMAGE` changes the image used by insertion and QEMU. `GPU=gop` makes QEMU expose a standard VGA adapter for GOP, and `KAGUYA_CPUS=4` changes the virtual CPU count.
 
 A missing host image is created as a sparse 1 GiB regular file and explicitly initialized by the Jihoo image tool. An existing image must already contain the custom KAGFAT16 layout; an unrecognized image fails without formatting. The kernel also refuses to format unrecognized NVMe volumes during boot. These scripts never install onto physical disks.
 
@@ -34,10 +31,35 @@ The host tool builds with `bash tools/build-kef-tool.sh`. Its executable is `tar
 
 The default QEMU machine has two CPUs, virtio-vga, NVMe, an xHCI USB keyboard, and an Intel E1000 NIC with user-mode networking.
 
+## Jogak
+
+Jogak selects one local package for each driver interface at build time. The kernel owns the interface. Changing an implementation only affects the next normal build and boot. The running system keeps its devices until shutdown.
+
+| Service | Default | Alternative |
+|---|---|---|
+| `net` | `e1000` for Intel Ethernet | `none` disables NIC probing, DMA and network interrupts |
+| `display` | `virtio-gpu` for 2D output with firmware fallback | `gop` uses the UEFI framebuffer only |
+
+```sh
+./jogak list
+./jogak status
+./jogak prefer display gop
+./jogak prefer net none
+./jogak why display
+./jogak independence
+./jogak build
+```
+
+Run `./build_insert_run.sh` to update the guest programs and boot this profile. In the guest, `jogak status` queries the active devices through [syscall 42](docs/syscall.md#system). For example, if no VirtIO GPU was found, the guest reports `display=gop` even when the host selected `virtio-gpu`. Use `./jogak reset` on the host to restore defaults for the next build.
+
+The local preference file is `target/jogak/profile`. Set `JOGAK_PROFILE` to use a separate file. The normal EFI carries its resolved plan alongside it at `target/kaguya/jogak.profile`. The build accepts one `net=...` and one `display=...` entry from [the catalog](drivers/catalog.jh). Each package supplies a `net_link.jh` or `scanout.jh` module. Unselected package directories stay off the compiler search path. Isolated builds always use `none` and `gop`.
+
+`independence` describes only these two services. The current drivers use Jihoo 2 and firmware. There are no Linux drivers, Wi-Fi packages, live driver changes, or remote repositories in this version.
+
 ## Features
 
 - UEFI handoff, GOP output, memory-map validation and runtime shutdown.
-- GDT, per-CPU TSS and fault stacks, IDT, ring-3 isolation and syscall IDs `0..41`.
+- GDT, per-CPU TSS and fault stacks, IDT, ring-3 isolation and syscall IDs `0..42`.
 - ACPI RSDP/XSDT/RSDT/MADT parsing, LAPIC/IOAPIC setup and INIT-SIPI-SIPI AP startup.
 - Per-CPU run queues, work stealing, timer preemption, wake IPIs, blocking sleep/wait and safe stack retirement.
 - Interrupt-safe locks, shared/weak ownership and generation-based event waits.
@@ -49,9 +71,12 @@ The default QEMU machine has two CPUs, virtio-vga, NVMe, an xHCI USB keyboard, a
 - E1000 IRQ receive, ARP, IPv4, ICMP, UDP sockets, DNS A resolution and client TCP sockets.
 - HTTP downloads with streaming, redirects, file output and bounded-pipe backpressure.
 
-The shell supports `help`, `clear`, `shutdown`, `ls`, `cat`, `write`, `rm`, `exec`, `ping`, and `wget`, plus pipelines of up to eight commands and `<`, `>`, `>>` redirection:
+The shell supports `help`, `jogak status`, `clear`, `shutdown`, `ls`, `cat`, `write`, `rm`, `exec`, `ping`, and `wget`, plus pipelines of up to eight commands and `<`, `>`, `>>` redirection:
 
 ```text
+kaguya> jogak status
+net=e1000
+display=virtio-gpu
 kaguya> write note hello
 kaguya> cat note | cat
 kaguya> ls > listing
@@ -63,48 +88,22 @@ kaguya> shutdown
 
 ## Verification
 
-To verify all supported build paths while trapping any Rust tool invocation:
+Build the standard images, seven programs, verification probe and host tools with Rust commands blocked. The optional `--tests` flag also runs the native tests and checks all four Jogak combinations. Use `HOST_CC` to change the host C compiler for those tests.
 
 ```sh
-bash tools/check-rust-free-build.sh
+bash tools/check-rust-free-build.sh --tests
 ```
 
-This builds the kernel, seven programs, Jihoo host tool and both hardware images, prepares an image under `target/rust-free-check/`, and verifies that an existing invalid image remains byte-for-byte unchanged.
-
-Boot the ordinary kernel with a disposable QEMU snapshot and a local HTTP fixture:
+The check uses a test disk in `target/rust-free-check/` and verifies byte-for-byte preservation of an unrecognized image. For a normal boot with a local HTTP fixture, select the default drivers and use a disposable QEMU snapshot.
 
 ```sh
-python3 tools/gpu-smoke.py --network --cpus 4 --require-smp --shutdown
-python3 tools/gpu-smoke.py --backend gop --shutdown
+python3 tools/gpu-smoke.py --disk-image target/rust-free-check/nvme.img --jogak --abi --network --cpus 4 --require-smp --shutdown
+python3 tools/gpu-smoke.py --disk-image target/rust-free-check/nvme.img --jogak --backend gop --shutdown
 ```
 
-Use `--disk-image PATH` to select another prepared image. Smoke tests save screenshots and serial logs under `--output PATH` (default `/tmp/kaguya-gpu-smoke`) and do not persist guest writes.
+The second boot exercises GOP fallback on a machine without a VirtIO GPU. Smoke tests save screenshots and serial logs under `--output PATH` (default `/tmp/kaguya-gpu-smoke`). Guest writes are discarded.
 
-Additional syscall/thread/preemption checks use an optional verification program:
-
-```sh
-./user/build.sh verify
-target/jihoo-tools/kef-tool insert target/rust-free-check/nvme.img target/jihoo-user/verify.kef verify.kef
-python3 tools/gpu-smoke.py --disk-image target/rust-free-check/nvme.img --abi --network --cpus 4 --require-smp --shutdown
-```
-
-Native C/Jihoo tests cover collections/ownership, address spaces, filesystem failures and stale handles, descriptor lifetimes, concurrent pipes, task switching, device rings, graphics, ACPI and network parsing/state. Representative commands:
-
-```sh
-bash tools/test-jihoo-shared.sh
-bash tools/test-jihoo-space.sh
-bash tools/test-jihoo-filesystem.sh
-bash tools/test-jihoo-file-table.sh
-bash tools/test-jihoo-pipe-owner.sh
-bash tools/test-jihoo-task.sh
-bash tools/test-jihoo-usb.sh
-bash tools/test-jihoo-nvme.sh
-bash tools/test-jihoo-display.sh
-bash tools/test-jihoo-acpi.sh
-bash tools/test-jihoo-udp.sh
-```
-
-Older Rust differential harnesses are optional reference checks. They are not required to build or validate the supported Jihoo OS. The migration history and recorded checkpoints are in [docs/jihoo-full-port.md](docs/jihoo-full-port.md).
+For focused checks run `bash tools/test-jogak.sh` or any `bash tools/test-jihoo-*.sh` script by its individual name. The Jihoo tests cover allocation, page tables, PCI, file data, FAT metadata, RAM disk bounds, runtime behavior and concurrent pipes. The [migration record](docs/jihoo-full-port.md) explains the older comparison harnesses.
 
 ## Physical hardware milestones
 
@@ -143,7 +142,8 @@ The former Rust diskless shell was physically tested at 2560×1440 in September 
 | Scheduler and ownership | `task.jh`, `shared.jh`, `kernel_sync.jh` |
 | Memory and executable loading | `heap.jh`, `frame.jh`, `paging.jh`, `space.jh`, `kef.jh` |
 | Files, descriptors and pipes | `filesystem.jh`, `fat.jh`, `file_table.jh`, `pipe_owner.jh` |
-| Hardware | `pci.jh`, `nvme.jh`, `xhci.jh`, `virtio_gpu.jh`, `e1000.jh`, `acpi.jh` |
+| Hardware | `pci.jh`, `nvme.jh`, `xhci.jh`, `acpi.jh` |
+| Jogak and driver packages | `tools/jogak/main.jh`, `drivers/catalog.jh`, `drivers/display/`, `drivers/net/` |
 | Graphics and console | `display.jh`, `console.jh`, `font/basic.jh` |
 | Network protocols | `net_base.jh`, `net_wire.jh`, `net_udp.jh`, `net_dns.jh`, `net_tcp.jh` |
 | Kernel standard-library adapter | `src/jihoo/runtime/std/sys.jh` |

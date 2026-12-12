@@ -1,6 +1,6 @@
 # Jihoo userspace
 
-All seven normal programs are Jihoo: `init`, `ls`, `cat`, `write`, `rm`, `ping`, and `wget`. They use the KEF executable format and syscall IDs `0..41`. `kaguya.jh` supplies syscall wrappers and panic handling; `runtime.S` supplies entry, syscall, timestamp and memory helpers.
+All seven normal programs are Jihoo: `init`, `ls`, `cat`, `write`, `rm`, `ping`, and `wget`. They use the KEF executable format and syscall IDs `0..42`. `kaguya.jh` supplies syscall wrappers and panic handling; `runtime.S` supplies entry, syscall, timestamp and memory helpers.
 
 ```sh
 ./user/build.sh
@@ -8,9 +8,9 @@ All seven normal programs are Jihoo: `init`, `ls`, `cat`, `write`, `rm`, `ping`,
 ./run.sh
 ```
 
-The compiler comes from `../jihoo` through Nix, or `JIHOO_BIN`. Manual builds need Clang and LLVM `ld.lld`; `CC` and `JIHOO_LD` select them. Outputs are in `target/jihoo-user/` by default, overridable with `KAGUYA_USER_OUTPUT`. `KAGUYA_DISK_IMAGE` selects the image used by insertion and QEMU. Existing images must pass recognition; only a new host image is automatically initialized.
+The build checks `JIHOO_BIN`, `../jihoo2/out/dev-jihoo` and PATH in that order. Manual builds need Clang and LLVM `ld.lld`; `CC` and `JIHOO_LD` select them. Outputs are in `target/jihoo-user/` by default, overridable with `KAGUYA_USER_OUTPUT`. `KAGUYA_DISK_IMAGE` selects the image used by insertion and QEMU. Existing images must pass recognition; only a new host image is automatically initialized.
 
-`./user/build.sh verify` builds the optional syscall/thread/preemption probe. `bash user/build-jihoo.sh PROGRAM...` remains available for direct program selection. Code uses `-mno-red-zone -mgeneral-regs-only`, since the kernel does not save task SIMD state. The old `user/src/*.rs` and checked-in `user/*.kef` are reference artifacts and are excluded from normal builds and image insertion.
+`./user/build.sh verify` builds the optional syscall/thread/preemption probe. `bash user/build-jihoo.sh PROGRAM...` remains available for direct program selection. Code uses `-mno-red-zone -mgeneral-regs-only`, since the kernel does not save task SIMD state. The shell command `jogak status` queries the active network and display providers through syscall 42.
 
 The shell supports eight-stage pipelines, input/output/append redirection, inherited standard descriptors, explicit `exec` arguments and syntax-error handling. Native tests cover descriptor and pipe ownership. QEMU verifies file creation/read/overwrite/delete, constant frame use across 40 executions, shared-address-space threads, legacy ABI calls, timer preemption, gateway ping and local HTTP fixtures. HTTP tests include relative redirects, streaming a 10,200-byte body through bounded pipes, file output, errors and truncated responses. HTTPS is rejected explicitly.
 
