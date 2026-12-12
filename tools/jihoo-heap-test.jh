@@ -1,0 +1,195 @@
+import heap
+
+const GUARD: u64 = 4096
+const MAX_SIZE: u64 = 1024 * 1024
+const MAX_U64: u64 = 0xffffffffffffffff
+static BACKING: [u8; 1024 * 1024 + 3 * 4096] = zeroed([u8; 1024 * 1024 + 3 * 4096])
+
+struct Arena { start: u64, size: u64 }
+struct Allocation { p: *u8, size: u64, alignment: u64, value: u8 }
+
+impl Arena {
+    fn new(size: u64) -> Arena {
+        assert(size <= MAX_SIZE, "test heap too large")
+        let base = unsafe { (&BACKING[0] as u64 + GUARD - 1) & !(GUARD - 1) }
+        unsafe { mem_fill(base as *u8, 0xa5, (size + GUARD * 2) as i64) }
+        heap.jihoo_heap_init(base + GUARD, size)
+        Arena { start: base + GUARD, size }
+    }
+
+    fn check(self, p: *u8, size: u64, alignment: u64) {
+        assert(p != null, "allocation failed")
+        assert(
+            p as u64 >= self.start && p as u64 + size <= self.start + self.size,
+            "allocation outside heap"
+        )
+        assert(p as u64 % alignment == 0, "misaligned allocation")
+    }
+
+    fn record(self, p: *u8, size: u64, alignment: u64, value: u8) -> Allocation {
+        self.check(p, size, alignment)
+        unsafe { mem_fill(p, value, size as i64) }
+        Allocation { p, size, alignment, value }
+    }
+
+    fn guards(self) {
+        bytes((self.start - GUARD) as *u8, GUARD, 0xa5)
+        bytes((self.start + self.size) as *u8, GUARD, 0xa5)
+    }
+}
+
+// Check every byte of every live allocation, including the tail after full words.
+fn bytes(p: *u8, size: u64, value: u8) {
+    unsafe {
+        let word = 0x0101010101010101 * value as u64
+        let words = if p as u64 & 7 == 0 { size as i64 / 8 } else { 0 }
+        for i in 0..words {
+            if (p as *u64)[i] != word { panic("heap contents corrupted") }
+        }
+        for i in words * 8..size as i64 {
+            if p[i] != value { panic("heap contents corrupted") }
+        }
+    }
+}
+
+fn boundaries() {
+    let arena = Arena.new(MAX_SIZE)
+    var live = Vec(Allocation).new()
+    let sizes: [u64; 23] = [
+        0, 1, 8, 9, 16, 17, 32, 33, 64, 65, 128, 129, 256, 257, 512, 513,
+        1024, 1025, 2048, 2049, 4096, 4097, 8192
+    ]
+    for size in sizes {
+        for align in [1, 2, 4, 8, 16, 64, 256, 4096] {
+            let p = heap.jihoo_heap_alloc(size, align as u64)
+            let entry = arena.record(p, size, align as u64, live.len() as u8)
+            live.push(entry)
+        }
+    }
+    for entry in live { bytes(entry.p, entry.size, entry.value) }
+    for i in 0..live.len() { heap.jihoo_heap_free(live[live.len() - 1 - i].p) }
+    for size in [8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096] {
+        let p = heap.jihoo_heap_alloc(size as u64, 8)
+        arena.check(p, size as u64, 8)
+        heap.jihoo_heap_free(p)
+        assert(heap.jihoo_heap_alloc(size as u64, 8) == p, "bucket missed its freed block")
+        heap.jihoo_heap_free(p)
+    }
+    heap.jihoo_heap_free(null)
+    let invalid: [u64; 4] = [0, 3, 6, MAX_U64]
+    for align in invalid {
+        assert(heap.jihoo_heap_alloc(32, align) == null, "invalid alignment accepted")
+    }
+    assert(heap.jihoo_heap_alloc(MAX_U64, 8) == null, "size overflow accepted")
+    assert(heap.jihoo_heap_alloc(MAX_U64 - 32, 16) == null, "rounding overflow accepted")
+    assert(heap.jihoo_heap_alloc(1, 1 << 63) == null, "unavailable alignment accepted")
+    arena.guards()
+}
+
+fn slabs() {
+    let arena = Arena.new(65536)
+    var live = Vec(*u8).new()
+    loop {
+        let p = heap.jihoo_heap_alloc(32, 8)
+        if p == null { break }
+        arena.check(p, 32, 8)
+        for existing in live { assert(p != existing, "live block returned twice") }
+        unsafe { mem_fill(p, 0x36, 32) }
+        live.push(p)
+        assert(live.len() < 65536 / 32, "small allocation never exhausted")
+    }
+    assert(live.len() > (65536 / 4 * 3) / 40, "fallback slabs unused")
+    for p in live {
+        bytes(p, 32, 0x36)
+        heap.jihoo_heap_free(p)
+    }
+    for _ in 0..live.len() { arena.check(heap.jihoo_heap_alloc(32, 8), 32, 8) }
+    assert(heap.jihoo_heap_alloc(32, 8) == null, "slab capacity changed after reuse")
+    arena.guards()
+}
+
+fn coalescing() {
+    for order in [[0, 1, 2], [2, 0, 1], [1, 2, 0]] {
+        let arena = Arena.new(65536)
+        var blocks: [*u8; 3] = [null; 3]
+        for i in 0..3 {
+            blocks[i] = heap.jihoo_heap_alloc(4100, 8)
+            arena.check(blocks[i], 4100, 8)
+        }
+        assert(heap.jihoo_heap_alloc(4100, 8) == null, "large region overcommitted")
+        for i in order { heap.jihoo_heap_free(blocks[i]) }
+        let p = heap.jihoo_heap_alloc(16000, 8)
+        arena.check(p, 16000, 8)
+        heap.jihoo_heap_free(p)
+        arena.guards()
+    }
+}
+
+fn reallocations() {
+    let arena = Arena.new(MAX_SIZE)
+    for align in [8, 16, 4096] {
+        let first = heap.jihoo_heap_realloc(null, 17, align as u64)
+        var old = arena.record(first, 17, align as u64, 0x5a)
+        for size in [1024, 9000, 7, 32000, 1] {
+            let p = heap.jihoo_heap_realloc(old.p, size as u64, old.alignment)
+            arena.check(p, size as u64, old.alignment)
+            bytes(p, min(size as u64, old.size), old.value)
+            old = arena.record(p, size as u64, align as u64, 0x5a)
+        }
+        assert(
+            heap.jihoo_heap_realloc(old.p, MAX_SIZE, old.alignment) == null,
+            "oversized realloc succeeded"
+        )
+        bytes(old.p, old.size, old.value)
+        heap.jihoo_heap_free(old.p)
+    }
+    arena.guards()
+}
+
+fn stress() {
+    let arena = Arena.new(MAX_SIZE)
+    var live = Vec(Allocation).new()
+    var rng: u64 = 0x123456789abcdef
+    for step in 0..20000 {
+        rng ^= rng << 13
+        rng ^= rng >> 7
+        rng ^= rng << 17
+        for entry in live { bytes(entry.p, entry.size, entry.value) }
+        let size = (rng >> 16) % 12000 + 1
+        if live.len() != 0 && (rng % 3 == 0 || live.len() >= 100) {
+            let index = (rng % live.len() as u64) as i64
+            if rng & 8 == 0 {
+                heap.jihoo_heap_free(live.swap_remove(index).p)
+            } else {
+                let old = live[index]
+                let p = heap.jihoo_heap_realloc(old.p, size, old.alignment)
+                if p == null {
+                    bytes(old.p, old.size, old.value)
+                } else {
+                    arena.check(p, size, old.alignment)
+                    bytes(p, min(old.size, size), old.value)
+                    let entry = arena.record(p, size, old.alignment, old.value)
+                    live[index] = entry
+                }
+            }
+        } else {
+            let alignment = 1 as u64 << (rng % 13)
+            let p = heap.jihoo_heap_alloc(size, alignment)
+            if p != null { live.push(arena.record(p, size, alignment, step as u8)) }
+        }
+    }
+    for entry in live {
+        bytes(entry.p, entry.size, entry.value)
+        heap.jihoo_heap_free(entry.p)
+    }
+    arena.guards()
+}
+
+fn main() {
+    boundaries()
+    slabs()
+    coalescing()
+    reallocations()
+    stress()
+    println("Jihoo heap passed alignment, reuse, slabs, coalescing, realloc, OOM and 20,000 mixed operations")
+}

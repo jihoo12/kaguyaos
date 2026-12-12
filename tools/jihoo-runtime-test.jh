@@ -1,0 +1,66 @@
+import std.mem
+import std.sys
+
+extern fn jihoo_runtime_check() -> u64
+
+// Only allocations from the separately compiled kernel runtime go through here.
+static LIVE: *Map(u64, i64) = null
+static RESIZES: i64 = 0
+
+fn track(pointer: *u8, size: i64) -> *u8 {
+    unsafe {
+        assert(pointer != null && pointer as u64 % 16 == 0, "unaligned runtime allocation")
+        assert((*LIVE).insert(pointer as u64, size).is_none(), "duplicate live allocation")
+    }
+    pointer
+}
+
+export fn kaguya_runtime_alloc(size: u64, alignment: u64) -> *u8 {
+    assert(alignment == 16, "unexpected allocation alignment")
+    let count = max(1, size as i64)
+    unsafe { track(mem.alloc(u8, count), count) }
+}
+
+export fn kaguya_runtime_realloc(pointer: *u8, size: u64, alignment: u64) -> *u8 {
+    if pointer == null { return kaguya_runtime_alloc(size, alignment) }
+    assert(alignment == 16, "reallocation alignment changed")
+    let count = max(1, size as i64)
+    unsafe {
+        let old = (*LIVE).remove(pointer as u64).unwrap()
+        RESIZES += 1
+        track(mem.realloc(u8, pointer, old, count), count)
+    }
+}
+
+export fn kaguya_runtime_free(pointer: *u8) {
+    unsafe {
+        let size = (*LIVE).remove(pointer as u64).unwrap()
+        mem.dealloc(u8, pointer, size)
+    }
+}
+
+export fn kaguya_runtime_write(fd: i32, bytes: *u8, length: u64) -> i64 {
+    assert(fd == 1 || fd == 2, "unexpected console descriptor")
+    unsafe { sys.write_fd(fd, make_str(bytes, length as i64)) }
+}
+
+export fn kaguya_kernel_panic(bytes: *u8, length: u64) -> never {
+    unsafe { panic(make_str(bytes, length as i64)) }
+}
+
+fn main() {
+    var allocations = Map(u64, i64).new()
+    unsafe {
+        LIVE = &allocations
+        for _ in 0..20 {
+            RESIZES = 0
+            assert(jihoo_runtime_check() == 8128, "kernel std.sys check failed")
+            assert(
+                RESIZES > 0 && allocations.is_empty(),
+                "missing reallocation or leaked runtime memory"
+            )
+        }
+        LIVE = null
+    }
+    println("kernel std.sys: Vec growth/clone/sort, Map<String, Box>, String reallocation and complete cleanup passed")
+}

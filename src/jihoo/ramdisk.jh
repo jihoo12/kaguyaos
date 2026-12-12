@@ -1,0 +1,35 @@
+import fat
+
+pub const RAM_BYTES: u64 = 8388608
+
+pub struct RamDisk {
+    pub base: *u8
+    pub sectors: u64
+}
+
+// The descriptor and its backing memory must outlive every use of the volume.
+pub unsafe fn io(disk: *RamDisk) -> fat.DataIo {
+    let sectors = if disk.sectors >= 81 { disk.sectors - 81 } else { 0 }
+    fat.DataIo { context: disk as *u8, read: ram_read, write: ram_write,
+                 clusters: min(sectors / 8, 16382) as u32 }
+}
+
+pub export fn ram_read(context: *u8, lba: u64, count: u32, output: *u8) -> i32 {
+    unsafe {
+        let disk = context as *RamDisk
+        if disk.base == null { return -1 }
+        if output == null || count == 0 || lba > disk.sectors || count as u64 > disk.sectors - lba { return -2 }
+        mem_copy(output, disk.base + (lba * 512) as i64, count as i64 * 512)
+        0
+    }
+}
+
+pub export fn ram_write(context: *u8, lba: u64, count: u32, input: *u8) -> i32 {
+    unsafe {
+        let disk = context as *RamDisk
+        if disk.base == null { return -1 }
+        if input == null || count == 0 || lba > disk.sectors || count as u64 > disk.sectors - lba { return -2 }
+        mem_copy(disk.base + (lba * 512) as i64, input, count as i64 * 512)
+        0
+    }
+}

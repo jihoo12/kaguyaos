@@ -1,0 +1,217 @@
+import paging
+
+const BASE: u64 = 0x4000_0000_0000
+const NX: u64 = 1 << 63
+const MAX_U64: u64 = 0xffffffffffffffff
+const FRAME_MASK: u64 = 0x000f_ffff_ffff_f000
+static BACKING: [u8; 66 * 4096] = zeroed([u8; 66 * 4096])
+
+// Reserve one aligned root and up to 64 pages for the allocation callback.
+struct Source { root: *u64, count: i64, limit: i64 }
+
+impl Source {
+    fn new(limit: i64) -> Source {
+        assert(limit <= 64, "test frame budget too large")
+        let root = unsafe { ((&BACKING[0] as u64 + 4095) & !4095) as *u64 }
+        unsafe { mem_fill(root as *u8, 0xff, 4096) }
+        paging.jihoo_page_zero(root)
+        for i in 0..512 { assert(unsafe { root[i] } == 0, "root not zeroed") }
+        Source { root, count: 0, limit }
+    }
+
+    fn table(self, index: i64) -> *u64 {
+        assert(index >= 0 && index < self.count, "missing table")
+        unsafe { self.root + (index + 1) * 512 }
+    }
+
+    fn map(inout self, address: u64, physical: u64, flags: u64) -> bool {
+        paging.jihoo_page_map(self.root, address, physical, flags, &self as *u8, allocate)
+    }
+
+    fn boot(inout self, descriptors: *u8) -> u64 {
+        paging.jihoo_paging_init(descriptors, 16 * 48, 48, 0xfe000000, 4097, &self as *u8, allocate)
+    }
+}
+
+export fn allocate(context: *u8) -> u64 {
+    unsafe {
+        let source = context as *Source
+        if source.count == source.limit { return 0 }
+        source.count += 1
+        let page = source.root + source.count * 512
+        mem_fill(page as *u8, 0xff, 4096)
+        page as u64
+    }
+}
+
+fn check(root: *u64, start: u64, length: u64, present: bool, user: bool) {
+    assert(
+        paging.jihoo_range_mapped(root, start, length, false) == present,
+        "kernel range result incorrect"
+    )
+    assert(
+        paging.jihoo_range_mapped(root, start, length, true) == user,
+        "user range result incorrect"
+    )
+}
+
+fn single_entry(table: *u64, index: i64, value: u64) {
+    for i in 0..512 {
+        let expected: u64 = if i == index { value } else { 0 }
+        assert(unsafe { table[i] } == expected, "wrong entry or uncleared table")
+    }
+}
+
+fn mapping_and_permissions() {
+    var source = Source.new(32)
+    let root = source.root as *u64
+    let address = BASE + 0x1234_5000
+    check(root, address, 1, false, false)
+    assert(source.map(address, 0x123000, 6), "first mapping failed")
+    assert(source.count == 3, "first mapping needs three tables")
+    single_entry(root, 128, source.table(0) as u64 | 7)
+    single_entry(source.table(0), 0, source.table(1) as u64 | 7)
+    single_entry(source.table(1), 0x91, source.table(2) as u64 | 7)
+    single_entry(source.table(2), 0x145, 0x123007)
+    check(root, address + 123, 4096 - 123, true, true)
+    check(root, address + 4095, 2, false, false)
+    assert(source.map(address + 4096, 0x124000, 6), "adjacent mapping failed")
+    assert(source.count == 3, "adjacent mapping allocated tables")
+    check(root, address + 4095, 2, true, true)
+
+    unsafe {
+        for slot in [root + 128, source.table(0), source.table(1) + 0x91, source.table(2) + 0x145] {
+            var saved = *slot
+            *slot = saved & !4
+            check(root, address, 1, true, false)
+            *slot = saved & !1
+            check(root, address, 1, false, false)
+            *slot = saved | NX
+            check(root, address, 1, true, true)
+            *slot = saved
+        }
+    }
+    // At the leaf, bit 7 selects PAT.
+    assert(source.map(address, 0x456000, NX | 2 | 128), "remap failed")
+    check(root, address, 1, true, false)
+    assert(unsafe { source.table(2)[0x145] } == (0x456083 | NX), "PAT or NX lost")
+    assert(source.map(address, 0x123000, 6), "restore failed")
+
+    let cases: [(u64, i64); 4] = [
+        (BASE + 0x1240_0000, 4), (BASE + 0x4000_0000, 6),
+        (BASE + (1 << 39), 9), (0xffff_9000_1234_5000, 12)
+    ]
+    for item in cases {
+        assert(source.map(item.0, 0x800000, 2), "mapping across table boundary failed")
+        assert(source.count == item.1, "unexpected table count")
+        check(root, item.0, 4096, true, false)
+    }
+    check(root, address | (1 << 48), 1, false, false)
+    check(root, 0x0000_8000_0000_0000, 1, false, false)
+    check(root, 0x0000_7fff_ffff_f000, 8192, false, false)
+    check(root, MAX_U64 - 3, 8, false, false)
+    check(root, MAX_U64, 0, true, true)
+    check(root, 123, 0, true, true)
+    assert(source.map(0xffff_ffff_ffff_f000, 0x900000, 6), "last page mapping failed")
+    check(root, MAX_U64 - 100, 99, true, true)
+}
+
+// Compare every contiguous slice of a sparse 1 GiB boundary with a flat page model.
+fn sparse_ranges() {
+    var source = Source.new(8)
+    let start = BASE + (1 << 30) - 4 * 4096
+    let flags: [u64; 9] = [6, 2, 0, 6, 6, 2, 6, 0, 6]
+    for i, permissions in flags {
+        if permissions != 0 {
+            assert(
+                source.map(start + i as u64 * 4096, 0x100000, permissions),
+                "sparse mapping failed"
+            )
+        }
+    }
+    for first in 0..flags.len {
+        var present = true
+        var user = true
+        for last in first..flags.len {
+            present = present && flags[last] != 0
+            user = user && flags[last] == 6
+            let address = start + first as u64 * 4096 + 4095
+            check(source.root, address, (last - first) as u64 * 4096 + 1, present, user)
+        }
+    }
+}
+
+fn huge_pages() {
+    var source = Source.new(10)
+    let root = source.root as *u64
+    assert(source.map(BASE, 0x100000, 6), "base mapping failed")
+    let gigabyte = BASE + (1 << 30)
+    unsafe { source.table(0)[1] = 0x8000_0000 | 0x85 }
+    check(root, gigabyte, 12345, true, true)
+    assert(!source.map(gigabyte, 0x100000, 6), "replaced 1 GiB page")
+    assert(source.count == 3, "allocated below a huge page")
+
+    let large = BASE + (16 << 21)
+    unsafe { source.table(1)[16] = 0x200_0000 | 0x85 }
+    check(root, large, 2 << 20, true, true)
+    check(root, large, (2 << 20) + 1, false, false)
+    assert(!source.map(large, 0x100000, 6), "replaced 2 MiB page")
+    unsafe { source.table(1)[16] &= !4 }
+    check(root, large, 1, true, false)
+    unsafe { root[128] |= 128 }
+    check(root, BASE, 1, false, false)
+    assert(!source.map(BASE, 0x100000, 6), "accepted huge PML4 entry")
+}
+
+fn allocation_failure() {
+    for limit in 0..3 {
+        var source = Source.new(limit)
+        assert(!source.map(BASE, 0x100000, 6), "mapping succeeded without frames")
+        assert(source.count == limit, "frame budget ignored")
+        check(source.root, BASE, 1, false, false)
+        source.limit = 3
+        assert(source.map(BASE, 0x100000, 6), "mapping retry failed")
+        assert(source.count == 3, "retry did not reuse existing prefix")
+        check(source.root, BASE, 1, true, true)
+    }
+}
+
+fn boot_identity_map() {
+    var words: [u64; 16 * 6] = [0; 16 * 6]
+    for kind in 0..16 {
+        words[kind * 6] = kind as u64
+        words[kind * 6 + 1] = kind as u64 * 0x20000
+        words[kind * 6 + 3] = if kind == 6 { 0 } else { 1 }
+    }
+    let saved = words.clone()
+    let map = &words[0] as *u8
+    var source = Source.new(64)
+    let root = source.boot(map) as *u64
+    assert(root != null && root == source.table(0), "wrong identity map root")
+    for kind in 0..16 {
+        let expected = (kind >= 1 && kind <= 5) || kind == 7 || (kind >= 9 && kind <= 12)
+        let address = kind as u64 * 0x20000
+        check(root, address, 4096, expected, false)
+        if expected {
+            let leaf = unsafe { source.table(3)[kind * 32] }
+            assert(leaf & FRAME_MASK == address, "boot mapping is not an identity mapping")
+        }
+    }
+    check(root, 0xfe000000, 8192, true, false)
+    check(root, 0xfe002000, 1, false, false)
+    for limit in 0..4 {
+        var limited = Source.new(limit)
+        assert(limited.boot(map) == 0, "identity mapping survived frame exhaustion")
+        assert(limited.count == limit, "identity mapping ignored frame budget")
+    }
+    assert(words == saved, "firmware map overwritten")
+}
+
+fn main() {
+    mapping_and_permissions()
+    sparse_ranges()
+    huge_pages()
+    allocation_failure()
+    boot_identity_map()
+    println("Jihoo paging passed identity map, permissions, huge pages, canonical boundaries, overflow and OOM checks")
+}

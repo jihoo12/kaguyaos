@@ -1,0 +1,129 @@
+import pci
+
+struct Function {
+    address: u32
+    words: [u32; 64]
+}
+
+static DEVICES: [Function; 7] = zeroed([Function; 7])
+static SELECTED: u32 = 0
+static WRITES: i64 = 0
+static VISITS: i64 = 0
+
+fn fixture(index: i64, address: u32, id: u32, class: u32, multi: bool) {
+    var words: [u32; 64] = [0; 64]
+    words[0] = id
+    words[2] = class
+    if multi { words[3] = 0x0080_0000 }
+    words[4] = 0xfe00_0004
+    words[5] = 1
+    words[15] = 0x10b
+    words[63] = 0x1234_5678
+    unsafe { DEVICES[index] = Function { address, words } }
+}
+
+export fn jihoo_outl(port: u16, value: u32) {
+    unsafe {
+        if port == 0xcf8 {
+            assert(value & 0x8000_0003 == 0x8000_0000, "misaligned PCI config address")
+            SELECTED = value
+            return
+        }
+        assert(port == 0xcfc, "unexpected output port")
+        assert(SELECTED == 0x80ff_fffc && value == 0xdead_beef, "unexpected config write")
+        WRITES += 1
+        for i in 0..DEVICES.len {
+            if DEVICES[i].address == SELECTED & !0xff {
+                DEVICES[i].words[(SELECTED & 0xfc) as i64 / 4] = value
+                return
+            }
+        }
+        panic("write to absent device")
+    }
+}
+
+export fn jihoo_inl(port: u16) -> u32 {
+    assert(port == 0xcfc, "unexpected input port")
+    unsafe {
+        for device in DEVICES {
+            if device.address == SELECTED & !0xff {
+                return device.words[(SELECTED & 0xfc) as i64 / 4]
+            }
+        }
+    }
+    0xffff_ffff
+}
+
+fn visit(bus: u8, device: u8, function: u8) {
+    let expected: [(u8, u8, u8); 6] = [
+        (0, 2, 0), (0, 3, 0), (0, 4, 0), (0, 4, 1), (255, 31, 0), (255, 31, 7)
+    ]
+    unsafe {
+        assert((bus, device, function) == expected[VISITS], "multifunction scan order")
+        VISITS += 1
+    }
+}
+
+fn config_io() {
+    assert(pci.jihoo_pci_read32(255, 31, 7, 0xff) == 0x1234_5678, "config dword")
+    unsafe { assert(SELECTED == 0x80ff_fffc, "last config register") }
+    assert(pci.jihoo_pci_read16(255, 31, 7, 0xfc) == 0x5678, "low config word")
+    assert(pci.jihoo_pci_read16(255, 31, 7, 0xff) == 0x1234, "high config word")
+    let bytes: [u8; 4] = [0x78, 0x56, 0x34, 0x12]
+    for i in 0..4 {
+        assert(pci.jihoo_pci_read8(255, 31, 7, 0xfc + i as u8) == bytes[i], "config byte order")
+    }
+    assert(pci.jihoo_pci_read16(0, 0, 0, 0) == 0xffff, "absent function")
+    pci.jihoo_pci_write32(255, 31, 7, 0xff, 0xdead_beef)
+    unsafe { assert(SELECTED == 0x80ff_fffc && WRITES == 1, "config write count or address") }
+    assert(pci.jihoo_pci_read32(255, 31, 7, 0xfc) == 0xdead_beef, "config readback")
+    assert(pci.jihoo_pci_bar0(0xfedc_ba08, 0xffff_ffff) == 0xfedc_ba00, "32-bit BAR")
+    assert(pci.jihoo_pci_bar0(0x89ab_cd04, 0x0123_4567) == 0x0123_4567_89ab_cd00, "64-bit BAR")
+}
+
+fn check_device(found: pci.Device, bus: u8, device: u8, function: u8, vendor: u16, id: u16) {
+    assert(
+        (found.bus, found.device, found.function) == (bus, device, function),
+        "wrong PCI function"
+    )
+    assert(found.vendor_id == vendor && found.device_id == id, "wrong PCI identifier")
+    assert(found.bar0 == 0xfe00_0004 && found.bar1 == 1, "wrong xHCI BARs")
+    assert(found.interrupt_line == 11 && found.interrupt_pin == 1, "wrong xHCI interrupt")
+}
+
+fn discovery() {
+    pci.jihoo_pci_scan(visit)
+    unsafe { assert(VISITS == 6, "incomplete PCI scan") }
+    var output = unsafe { zeroed(pci.Device) }
+    assert(size_of(pci.Device) == 20, "PCI device ABI size")
+    unsafe {
+        let base = &output as u64
+        assert(&output.vendor_id as u64 == base + 4, "vendor offset")
+        assert(&output.bar0 as u64 == base + 8, "BAR offset")
+        assert(&output.interrupt_line as u64 == base + 16, "interrupt offset")
+    }
+    assert(pci.jihoo_pci_find_xhci(0, &output), "first xHCI")
+    check_device(output, 0, 2, 0, 0x1b36, 0xd)
+    assert(pci.jihoo_pci_find_xhci(1, &output), "last xHCI")
+    check_device(output, 255, 31, 7, 0x1234, 0x5678)
+    let indices: [u64; 2] = [2, 0xffff_ffff_ffff_ffff]
+    for index in indices {
+        assert(!pci.jihoo_pci_find_xhci(index, &output), "unexpected xHCI")
+        check_device(output, 255, 31, 7, 0x1234, 0x5678)
+    }
+    unsafe { assert(WRITES == 1, "discovery changed config registers") }
+}
+
+fn main() {
+    // Literal config addresses keep the fixtures independent of pci.config_address.
+    fixture(0, 0x8000_1000, 0x000d_1b36, 0x0c03_3000, false)
+    fixture(1, 0x8000_1800, 0x0001_1000, 0, false)
+    fixture(2, 0x8000_1900, 0x0002_1000, 0x0200_0000, false) // hidden by single-function header
+    fixture(3, 0x8000_2000, 0x0003_1000, 0, true)
+    fixture(4, 0x8000_2100, 0x0004_1000, 0x0200_0000, false)
+    fixture(5, 0x80ff_f800, 0x0005_1000, 0, true)
+    fixture(6, 0x80ff_ff00, 0x5678_1234, 0x0c03_3000, false)
+    config_io()
+    discovery()
+    println("jihoo PCI: config widths/addressing, writes, BARs, multifunction scan and indexed xHCI discovery passed")
+}

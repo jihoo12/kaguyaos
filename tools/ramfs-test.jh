@@ -1,0 +1,42 @@
+import filesystem
+import ramdisk
+
+fn main() {
+    let sectors = ramdisk.RAM_BYTES / 512
+    var disk = ramdisk.RamDisk { base: null, sectors: sectors }
+    let context = unsafe { &disk as *u8 }
+    let block: [u8; 512] = [0x36; 512]
+    var read: [u8; 512] = [0; 512]
+    assert(ramdisk.ram_read(context, 0, 1, &read[0]) == -1, "unmounted read")
+    assert(ramdisk.ram_write(context, 0, 1, &block[0]) == -1, "unmounted write")
+
+    var bytes = Vec(u8).filled(ramdisk.RAM_BYTES as i64, 0)
+    disk.base = &bytes[0]
+    let last = sectors - 1
+    assert(ramdisk.ram_write(context, last, 1, &block[0]) == 0, "last sector write")
+    assert(ramdisk.ram_read(context, last, 1, &read[0]) == 0 && read == block, "last sector read")
+    for (lba, count) in [(last, 2 as u32), (sectors, 1), (0xffffffffffffffff, 2), (0, 0)] {
+        assert(ramdisk.ram_write(context, lba, count, &block[0]) == -2, "out-of-range write")
+        assert(ramdisk.ram_read(context, lba, count, &read[0]) == -2, "out-of-range read")
+    }
+    assert(ramdisk.ram_read(context, 0, 1, null) == -2, "null read buffer")
+    assert(ramdisk.ram_write(context, 0, 1, null) == -2, "null write buffer")
+    {
+        var volume = unsafe { filesystem.Volume.new(ramdisk.io(&disk)) }
+        volume.format().unwrap()
+        let data = Vec(u8).filled(9000, 0x5a)
+        volume.create("test", &data[0], 9000).unwrap()
+        assert(volume.read_file("test").unwrap() == data, "multi-cluster file")
+        volume.create("test", "short".ptr, 5).unwrap()
+        assert(volume.read_file("test").unwrap().as_slice() == "short".as_bytes(), "shorter replacement")
+        volume.delete("test").unwrap()
+        assert(volume.read_file("test").unwrap_err() == -6, "deleted file")
+        volume.create("session", "temporary".ptr, 9).unwrap()
+        assert(volume.list().unwrap().len() == 1, "session file")
+    }
+    unsafe { mem_fill(&bytes[0], 0, bytes.len()) }
+    var fresh = unsafe { filesystem.Volume.new(ramdisk.io(&disk)) }
+    fresh.format().unwrap()
+    assert(fresh.list().unwrap().is_empty(), "new RAM session must start empty")
+    println("RAM filesystem passed block bounds, replacement, deletion and session reset")
+}

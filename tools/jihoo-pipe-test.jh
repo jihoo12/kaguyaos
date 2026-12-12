@@ -1,0 +1,242 @@
+import pipe
+import pipe_owner
+import std.futex
+import std.thread
+
+// Each test owns one pipe. Its scheduler callbacks share one event generation.
+static KEY: u64 = 0
+static GENERATION: u32 = 0
+static WAITERS: u32 = 0
+static CLOSE_BEFORE_WAIT: *Option(pipe_owner.Writer) = null
+
+export fn jihoo_irq_save() -> u64 { 0 }
+export fn jihoo_irq_enable() { panic("interrupts were never enabled") }
+export fn jihoo_pause() {}
+
+fn check_key(key: u64) {
+    unsafe {
+        assert(
+            key != 0 && (atomic_cas(&KEY, 0, key) || atomic_load(&KEY) == key),
+            "unexpected wait key"
+        )
+    }
+}
+
+export fn kaguya_event_generation(key: u64) -> u64 {
+    check_key(key)
+    unsafe { atomic_load(&GENERATION) as u64 }
+}
+
+export fn kaguya_wake_event(key: u64) {
+    check_key(key)
+    unsafe {
+        atomic_add(&GENERATION, 1)
+        futex.wake(&GENERATION, 2147483647)
+    }
+}
+
+export fn kaguya_wait_event(key: u64, deadline: u64, generation: u64) {
+    check_key(key)
+    assert(deadline == 0, "pipe wait must have no deadline")
+    unsafe {
+        if CLOSE_BEFORE_WAIT != null {
+            let end = CLOSE_BEFORE_WAIT
+            drop((*end).take())
+            CLOSE_BEFORE_WAIT = null
+        }
+        atomic_add(&WAITERS, 1)
+        futex.wake(&WAITERS, 1)
+        while atomic_load(&GENERATION) == generation as u32 {
+            futex.wait(&GENERATION, generation as u32)
+        }
+        atomic_sub(&WAITERS, 1)
+    }
+}
+
+export fn kaguya_forget_event(key: u64) {
+    unsafe {
+        assert(atomic_load(&WAITERS) == 0, "retired a live wait queue")
+        assert(key != 0 && atomic_cas(&KEY, key, 0), "forgot wrong key")
+        atomic_store(&GENERATION, 0)
+    }
+}
+
+fn wait_for_block() {
+    unsafe {
+        while atomic_load(&WAITERS) == 0 { futex.wait(&WAITERS, 0) }
+    }
+}
+
+fn clean() {
+    unsafe { assert(atomic_load(&KEY) == 0, "last endpoint did not retire the wait key") }
+}
+
+fn buffered_eof() {
+    let (reader, writer) = pipe_owner.new()
+    assert(reader.read(null, 0) == 0 && writer.write(null, 0) == 0, "empty read or write")
+    assert(writer.write("abc".ptr, 3) == 3, "buffered write")
+    var data: [u8; 2] = [0xa5; 2]
+    assert(reader.read(&data[0], 2) == 2 && data[0] == 'a' && data[1] == 'b', "buffered read")
+    drop(writer)
+    assert(
+        reader.read(&data[0], 2) == 1 && data[0] == 'c' && data[1] == 'b',
+        "short read after close"
+    )
+    assert(reader.read(&data[0], 2) == 0, "EOF after drain")
+}
+
+fn wake_reader() {
+    let (reader, writer) = pipe_owner.new()
+    let other = writer.clone()
+    drop(writer)
+    var data: [u8; 8] = [0; 8]
+    let (received, written) = thread.join(fn() { reader.read(&data[0], 8) }, fn() {
+        wait_for_block()
+        other.write("wake".ptr, 4)
+    })
+    assert(received == 4 && written == 4 && data[0..4] == "wake".as_bytes(), "reader wakeup")
+    drop(other)
+    assert(reader.read(&data[0], 1) == 0, "last writer closed")
+}
+
+fn close_reader() {
+    let (reader, writer) = pipe_owner.new()
+    let other = reader.clone()
+    drop(reader)
+    assert(writer.write("still open".ptr, 10) == 10, "reader clone still live")
+    drop(other)
+    assert(writer.write("closed".ptr, 6) == -9, "broken pipe")
+    assert(writer.write(null, 0) == 0, "empty write on broken pipe")
+}
+
+fn close_while_blocked(full: bool) {
+    let (reader, writer) = pipe_owner.new()
+    var receiver = Some(reader)
+    let input: [u8; 5000] = [0x5a; 5000]
+    if full { assert(writer.write(&input[0], 4096) == 4096, "pre-fill pipe") }
+    let (written, _) = thread.join(fn() { writer.write(&input[0], 5000) }, fn() {
+        wait_for_block()
+        drop(receiver.take())
+    })
+    assert(
+        written == if full { -9 } else { 4096 },
+        "blocked writer lost partial count or broken pipe"
+    )
+}
+
+fn send(sink writer: pipe_owner.Writer, data: [u8]) -> i64 {
+    writer.write(data.ptr, data.len as u64)
+}
+
+fn stream() {
+    let (reader, writer) = pipe_owner.new()
+    var sender = Some(writer)
+    var input: [u8; 50000] = [0; 50000]
+    for i in 0..input.len { input[i] = (i * 31 + i / 127) as u8 }
+    let (written, received) = thread.join(fn() { send(sender.take().unwrap(), input) }, fn() {
+        var data: [u8; 777] = [0xa5; 777]
+        var total = 0
+        loop {
+            let n = reader.read(&data[0], 777)
+            if n == 0 { break }
+            assert(n > 0 && data[0..n] == input[total..total + n], "stream byte order")
+            total += n
+        }
+        total
+    })
+    assert(written == input.len && received == input.len, "short stream")
+}
+
+fn two_writers() {
+    let (reader, writer) = pipe_owner.new()
+    var first = Some(writer.clone())
+    var second = Some(writer)
+    let ((a, b), counts) = thread.join(fn() {
+        thread.join(fn() { send(first.take().unwrap(), ['a'; 10000]) },
+            fn() { send(second.take().unwrap(), ['b'; 7000]) })
+    }, fn() {
+        var data: [u8; 321] = [0; 321]
+        var counts: [i64; 2] = [0; 2]
+        loop {
+            let n = reader.read(&data[0], 321)
+            if n == 0 { break }
+            assert(n > 0, "read from two writers")
+            for byte in data[0..n] {
+                assert(byte == 'a' || byte == 'b', "unknown writer")
+                counts[(byte - 'a') as i64] += 1
+            }
+        }
+        counts
+    })
+    assert(a == 10000 && b == 7000 && counts[0] == a && counts[1] == b, "writer byte counts")
+}
+
+fn close_race() {
+    let (reader, writer) = pipe_owner.new()
+    var pending = Some(writer)
+    var data: u8 = 0
+    unsafe { CLOSE_BEFORE_WAIT = &pending }
+    assert(reader.read(&data, 1) == 0 && pending.is_none(), "close between check and sleep")
+}
+
+// Compare the actual wrapping ring with a linear FIFO shifted after each read.
+fn ring_boundaries() {
+    var backing: [u8; 4098] = [0xa5; 4098]
+    var state = unsafe { zeroed(pipe.State) }
+    pipe.jihoo_pipe_init(&state, &backing[1])
+    assert(size_of(pipe.State) == 40, "pipe ABI size")
+    var model: [u8; 4096] = [0; 4096]
+    var data: [u8; 5002] = [0; 5002]
+    var used = 0
+    var seed: u64 = 0x123456789abcdef
+    for _ in 0..20000 {
+        seed ^= seed << 13
+        seed ^= seed >> 7
+        seed ^= seed << 17
+        let length = ((seed >> 8) % 5000) as i64
+        if seed & 1 == 0 {
+            for i in 0..length { data[i] = seed as u8 +% i as u8 }
+            let count = min(length, model.len - used)
+            let expected = if length > 0 && count == 0 { -1 } else { count }
+            assert(pipe.jihoo_pipe_write(&state, &data[0], length as u64) == expected, "ring write")
+            for i in 0..count { model[used + i] = data[i] }
+            used += count
+        } else {
+            unsafe { mem_fill(&data[0], 0xa5, length + 2) }
+            let count = min(length, used)
+            let expected = if length > 0 && count == 0 { -1 } else { count }
+            assert(pipe.jihoo_pipe_read(&state, &data[1], length as u64) == expected, "ring read")
+            assert(data[1..1 + count] == model[0..count], "FIFO mismatch")
+            assert(data[0] == 0xa5, "read underrun")
+            for i in 1 + count..length + 2 { assert(data[i] == 0xa5, "read overrun") }
+            used -= count
+            for i in 0..used { model[i] = model[i + count] }
+        }
+        unsafe {
+            let fields = &state as *u64
+            assert(fields[1] < 4096 && fields[2] == used as u64, "invalid ring head or length")
+        }
+        assert(backing[0] == 0xa5 && backing[4097] == 0xa5, "ring guard overwritten")
+    }
+}
+
+fn main() {
+    buffered_eof()
+    clean()
+    wake_reader()
+    clean()
+    close_reader()
+    clean()
+    for full in [false, true] {
+        close_while_blocked(full)
+        clean()
+    }
+    stream()
+    clean()
+    two_writers()
+    clean()
+    close_race()
+    clean()
+    ring_boundaries()
+    println("jihoo pipe: wrap/full/empty, clones, EOF, broken pipe, partial writes, blocking, wakeups and 20000 model operations passed")
+}
