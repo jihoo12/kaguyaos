@@ -2,6 +2,9 @@
 import re
 
 
+NATIVE = ('ls', 'cat', 'write', 'rm', 'edit', 'ping', 'wget', 'init', 'rebuild')
+
+
 def program(command, line, *, status=0, timeout=120):
     output = command(line, timeout=timeout)
     if output.count('[elf] loaded ') != 1 or re.findall(r'\[elf\] exit (\d+)', output) != [str(status)]:
@@ -17,6 +20,10 @@ def enter(command):
 
 def compare(command):
     output = program(command, './compare jihoo2 jihoo3')
+    return proof_of_comparison(output)
+
+
+def proof_of_comparison(output):
     match = re.search(r'\nIdentical files \(([1-9]\d*) bytes\)\nSHA-256 ([0-9a-f]{64})\n', output)
     if not match:
         raise RuntimeError(f'Missing compiler comparison\n{output}')
@@ -26,16 +33,19 @@ def compare(command):
 def native_programs(command):
     print('Building native programs with the guest-built compiler', flush=True)
     output = command('rebuild user ./jihoo3', timeout=600)
-    names = ['ls', 'cat', 'write', 'rm', 'edit', 'ping', 'wget', 'init', 'rebuild']
     if ('Build complete in /build' not in output or 'Task terminated with exit code 0' not in output or
-            re.findall(r'\[elf\] exit (\d+)', output) != ['0'] * len(names)):
+            re.findall(r'\[elf\] exit (\d+)', output) != ['0'] * len(NATIVE)):
         raise RuntimeError(f'Guest failed to build its native programs. Prepare a fresh selfhost image.\n{output}')
+    check_native(command)
+
+
+def check_native(command):
     listing = command('/build/ls.kef -1 /build')
-    if any(f'{name}.kef' not in listing.splitlines() for name in names):
+    if any(f'{name}.kef' not in listing.splitlines() for name in NATIVE):
         raise RuntimeError(f'Rebuilt ls did not find all the KEFs\n{listing}')
     # USB ships the offline set. Its new ping and wget stay in /build.
     installed = command('ls -1 /').splitlines()
-    for name in names:
+    for name in NATIVE:
         if name in ('ping', 'wget') and f'{name}.kef' not in installed:
             continue
         if 'Identical files' not in program(command, f'./compare /{name}.kef /build/{name}.kef'):
@@ -45,6 +55,26 @@ def native_programs(command):
         raise RuntimeError(f'Could not start the rebuilt shell\n{shell}')
     if 'Task terminated with exit code 0' not in command('exit'):
         raise RuntimeError('Could not return to the original shell')
+
+
+def build_system(command):
+    print('Building Jihoo twice, kas, native programs and the edited kernel inside kaguyaOS', flush=True)
+    result = command('rebuild all', timeout=2400)
+    if ('Build complete in /build' not in result or 'Task terminated with exit code 0' not in result or
+            'Assembling /user/runtime.S' not in result or 'Linking /build/os.efi' not in result or
+            any(code != '0' for code in re.findall(r'\[elf\] exit (\d+)', result))):
+        raise RuntimeError(f'Full system build failed\n{result}')
+    size, digest = proof_of_comparison(result)
+    print(f'Guest compilers matched ({size} bytes), SHA-256 {digest}. Rebooting...', flush=True)
+    return size, digest
+
+
+def after_system_boot(command, proof):
+    command('cd /build')
+    if compare(command) != proof:
+        raise RuntimeError('The guest-built compilers changed after reboot')
+    check_native(command)
+    command('cd /')
 
 
 def build(command):

@@ -28,6 +28,7 @@ parser.add_argument('--command', action='append', default=[], help='Run a shell 
 parser.add_argument('--editor', action='store_true', help='Edit a note, save, discard a change and read back after a guest reset')
 parser.add_argument('--jihoo', action='store_true', help='Edit, build and run a Jihoo program with the guest compiler')
 parser.add_argument('--selfhost', action='store_true', help='Rebuild Jihoo twice on a disk prepared with KAGUYA_JIHOO=selfhost')
+parser.add_argument('--system', action='store_true', help='Edit, rebuild and boot the guest kernel on a KAGUYA_JIHOO=system snapshot')
 parser.add_argument('--busybox', action='store_true', help='Exercise a static busybox ELF and mixed KEF/ELF pipelines')
 parser.add_argument('--linux', action='store_true', help='Run the Jihoo Linux ELF probe installed by tools/prepare-linux-test.sh')
 parser.add_argument('--keyboard-stress', action='store_true', help='Exercise Shift, Backspace and more than one USB ring wrap')
@@ -95,10 +96,13 @@ if args.jogak and (args.hardware_test or args.no_keyboard):
     parser.error('--jogak requires a shell and keyboard')
 if args.disk_image and isolated:
     parser.error('--disk-image requires the normal kernel')
+if args.system and (args.hardware_test or args.hardware_shell or args.selfhost or args.jihoo or args.editor):
+    parser.error('--system requires its own NVMe boot and reboot test')
 root = Path(__file__).resolve().parent.parent
-disk = args.disk_image or root / ('target/selfhost/nvme.img' if args.selfhost else 'nvme.img')
-if args.selfhost and not disk.is_file():
-    parser.error(f'Missing {disk}. Prepare the image with KAGUYA_JIHOO=selfhost ./user/insert.sh')
+development = 'system' if args.system else 'selfhost' if args.selfhost else None
+disk = args.disk_image or root / (f'target/{development}/nvme.img' if development else 'nvme.img')
+if development and not disk.is_file():
+    parser.error(f'Missing {disk}. Prepare the image with KAGUYA_JIHOO={development} ./user/insert.sh')
 out = args.output.resolve()
 out.mkdir(parents=True, exist_ok=True)
 with ExitStack() as resources, tempfile.TemporaryDirectory(prefix='kaguya-qmp-') as tmp:
@@ -155,7 +159,15 @@ with ExitStack() as resources, tempfile.TemporaryDirectory(prefix='kaguya-qmp-')
     if args.jihoo_nvme:
         kernel = 'target/jihoo-kernel/nvme-shell/os.efi'
     image = args.kernel_image.resolve() if args.kernel_image else root / kernel
-    shutil.copyfile(image, boot / 'BOOTX64.EFI')
+    if args.system:
+        menu = root / 'target/system-menu/BOOTX64.EFI'
+        if not menu.is_file():
+            parser.error('Build the firmware menu with bash tools/build-system-menu.sh')
+        (boot.parent / 'KAGUYA').mkdir()
+        shutil.copyfile(image, boot.parent / 'KAGUYA/SEED.EFI')
+        shutil.copyfile(menu, boot / 'BOOTX64.EFI')
+    else:
+        shutil.copyfile(image, boot / 'BOOTX64.EFI')
     qmp = tmp / 'qmp.sock'
     # Read the plan that travelled with this image, never pending preferences.
     net, display = 'e1000', 'virtio-gpu'
@@ -179,12 +191,12 @@ with ExitStack() as resources, tempfile.TemporaryDirectory(prefix='kaguya-qmp-')
             parser.error('--resolution requires GOP and WIDTHxHEIGHT')
         width, height = map(int, args.resolution.split('x'))
         gpu = ['-vga', 'none', '-device', f'VGA,xres={width},yres={height},vgamem_mb=64']
-    memory = os.environ.get('KAGUYA_MEMORY', '1024' if args.selfhost else '256')
+    memory = os.environ.get('KAGUYA_MEMORY', '1024' if development else '256')
     command = ['qemu-system-x86_64', '-smp', str(args.cpus), '-m', memory, '-bios', os.environ['OVMF_BIOS'],
                '-drive', f'format=raw,file=fat:ro:{tmp / "esp"}',
                '-snapshot', '-display', 'none', '-serial', f'file:{out / "serial.log"}',
                '-qmp', f'unix:{qmp},server=on,wait=off', *gpu]
-    if not (args.editor or args.jihoo or args.selfhost):
+    if not (args.editor or args.jihoo or development):
         command.append('-no-reboot')
     if args.kvm:
         command += ['-accel', 'kvm', '-cpu', 'host']
@@ -192,7 +204,7 @@ with ExitStack() as resources, tempfile.TemporaryDirectory(prefix='kaguya-qmp-')
         command += ['-cpu', os.environ.get('KAGUYA_CPU', 'qemu64,+rdrand')]
     if not isolated:
         command += [
-               '-drive', f'file={disk.resolve()},if=none,id=nvm,format=raw',
+               '-drive', f'file={str(disk.resolve()).replace(",", ",,")},if=none,id=nvm,format=raw',
                '-device', 'nvme,serial=deadbeef,drive=nvm',
                '-device', 'qemu-xhci,id=xhci,msi=off,msix=off', '-device', 'usb-kbd,bus=xhci.0',
         ]
@@ -282,6 +294,11 @@ with ExitStack() as resources, tempfile.TemporaryDirectory(prefix='kaguya-qmp-')
                     execute('system_reset')
                     wait_output(start, 'NVMe reboot', timeout=60)
                 execute('qmp_capabilities')
+                menu_prompt = 'Choose 1 or 2. Press Esc to return to firmware.'
+                if args.system:
+                    wait_output(0, 'system menu', timeout=60, marker=menu_prompt)
+                    send_key('1')
+                    wait_output(0, 'seed selection', marker=r'Loading \EFI\KAGUYA\SEED.EFI')
                 while True:
                     serial = (out / 'serial.log').read_text(errors='replace') if (out / 'serial.log').exists() else ''
                     marker = 'FILESYSTEM TEST READY' if args.filesystem_test else ('RING3 TEST READY' if args.ring3_test else ('CPU TEST READY' if args.cpu_test else ('HARDWARE TEST READY' if args.hardware_test else 'kaguya>')))
@@ -497,6 +514,43 @@ with ExitStack() as resources, tempfile.TemporaryDirectory(prefix='kaguya-qmp-')
                     if 'println("revised")' not in shell_command('cat qa-src/test.jh'):
                         raise RuntimeError('Source change did not persist across reset')
                     print('Jihoo guest editor, argv, KEF, rebuild, failed build cleanup and persistent ELF passed')
+                if args.system:
+                    banner = 'Kernel built inside kaguyaOS'
+                    if banner in serial:
+                        raise RuntimeError('Unexpected test banner in the seed kernel')
+                    source = 'standalone/platform.jh'
+                    lines = (root / 'src/jihoo' / source).read_text().splitlines()
+                    line = next(i for i, text in enumerate(lines, 1) if 'jihoo kernel runtime:' in text)
+                    open_editor('/src/' + source)
+                    send_key('ctrl-g')
+                    send_text(str(line))
+                    send_key('ret')
+                    send_text(f'        runtime.output("{banner}\\n")')
+                    send_key('ret')
+                    save_editor('system-edit.ppm')
+                    proof = guest_selfhost.build_system(shell_command)
+                    execute('screendump', {'filename': str(out / 'system-build.png'), 'format': 'png'})
+                    start = len(serial_text())
+                    send_text('reboot')
+                    send_key('ret')
+                    reset = wait_output(start, 'guest cold reset', timeout=90, marker=menu_prompt)
+                    if 'Reboot: requesting UEFI cold reset' not in reset:
+                        raise RuntimeError('The seed did not request a cold reset')
+                    execute('screendump', {'filename': str(out / 'system-menu.png'), 'format': 'png'})
+                    start = len(serial_text())
+                    send_key('2')
+                    booted = wait_output(start, 'rebuilt kernel', timeout=120)
+                    for required in ['Loading /build/os.efi from NVMe', banner,
+                                     'NVMe filesystem: existing volume mounted; no automatic formatting']:
+                        if required not in booted:
+                            raise RuntimeError(f'Missing guest boot marker {required!r}\n{booted}')
+                    execute('screendump', {'filename': str(out / 'system-boot.png'), 'format': 'png'})
+                    guest_selfhost.after_system_boot(shell_command, proof)
+                    if args.jogak:
+                        providers = shell_command('jogak status').splitlines()
+                        if f'net={net}' not in providers or f'display={active_display}' not in providers:
+                            raise RuntimeError(f'Unexpected providers after guest rebuild: {providers}')
+                    print('Guest-built EFI booted with the edited banner and launched the rebuilt shell', flush=True)
                 if args.selfhost:
                     proof = guest_selfhost.build(shell_command)
                     execute('screendump', {'filename': str(out / 'selfhost.png'), 'format': 'png'})
@@ -602,6 +656,8 @@ with ExitStack() as resources, tempfile.TemporaryDirectory(prefix='kaguya-qmp-')
                 if args.command:
                     execute('screendump', {'filename': str(out / 'commands.ppm')})
                 if args.abi:
+                    if args.system:
+                        shell_command('cd /build')
                     result = shell_command('exec verify.kef compat', timeout=30)
                     if 'Compatibility: legacy files, exec and shared-address-space threads passed' not in result or 'Task terminated with exit code 0' not in result:
                         raise RuntimeError('Syscall compatibility or shared-thread test failed')
@@ -622,6 +678,8 @@ with ExitStack() as resources, tempfile.TemporaryDirectory(prefix='kaguya-qmp-')
                     result = shell_command('exec verify.kef preemption', timeout=30)
                     if result.count('Task terminated with exit code 0') != 3:
                         raise RuntimeError('Concurrent user timer preemption failed')
+                    if args.system:
+                        shell_command('cd /')
                     print('ABI: legacy files, exec, shared threads, terminal region and concurrent timer preemption passed')
                 if args.network:
                     ping = shell_command('ping 10.0.2.2', timeout=30)
@@ -712,6 +770,8 @@ with ExitStack() as resources, tempfile.TemporaryDirectory(prefix='kaguya-qmp-')
                     if not shutdown_event or process.returncode != 0 or 'Shutdown: requesting UEFI power off' not in final:
                         raise RuntimeError('Guest did not complete UEFI shutdown; see serial.log')
                     if args.require_smp:
+                        if args.system:
+                            final = final.rsplit('Loading /build/os.efi from NVMe', 1)[-1]
                         if f'[SMP] online CPUs: {args.cpus}' not in final:
                             raise RuntimeError('Expected CPU count did not come online')
                         switches = re.findall(r'\[SMP\] CPU (\d+) context switches: (\d+)', final)

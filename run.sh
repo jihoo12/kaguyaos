@@ -7,6 +7,18 @@ image="${KAGUYA_DISK_IMAGE:-nvme.img}"
 if [[ ! -e "$image" ]]; then
     KAGUYA_USER_OUTPUT="$PWD/target/jihoo-kernel/nvme-shell/user" bash user/insert.sh
 fi
+esp=esp
+reboot_args=(-no-reboot)
+if [[ "${KAGUYA_JIHOO:-}" == system ]]; then
+    bash tools/build-kef-tool.sh
+    target/jihoo-tools/kef-tool check-large "$image"
+    bash tools/build-system-menu.sh
+    esp=target/system/esp
+    mkdir -p "$esp/EFI/BOOT" "$esp/EFI/KAGUYA"
+    cp target/system-menu/BOOTX64.EFI "$esp/EFI/BOOT/BOOTX64.EFI"
+    cp target/kaguya/os.efi "$esp/EFI/KAGUYA/SEED.EFI"
+    reboot_args=()
+fi
 
 mapfile -t profile < target/kaguya/jogak.profile
 case "${profile[0]}" in
@@ -36,13 +48,13 @@ exec qemu-system-x86_64 \
     -m "${KAGUYA_MEMORY:-256}" \
     "${gpu_args[@]}" \
     -bios "${OVMF_BIOS}" \
-    -drive format=raw,file=fat:ro:esp,snapshot=on \
-    -drive "file=$image,if=none,id=nvm,format=raw" \
+    -drive "format=raw,file=fat:ro:$esp,snapshot=on" \
+    -drive "file=${image//,/,,},if=none,id=nvm,format=raw" \
     -device nvme,serial=deadbeef,drive=nvm \
     -device qemu-xhci,id=xhci,msi=off,msix=off \
     -device usb-kbd,bus=xhci.0 \
     "${net_args[@]}" \
     -serial "${KAGUYA_SERIAL:-stdio}" \
     "${trace_args[@]}" \
-    -no-reboot \
+    "${reboot_args[@]}" \
     "$@"
