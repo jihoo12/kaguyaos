@@ -3,7 +3,6 @@ import std.uefi
 import uefi_image
 import fat
 import filesystem
-import usb_fs_check
 
 const SEED = "\\EFI\\KAGUYA\\SEED.EFI"
 const GUEST = "/build/os.efi"
@@ -157,9 +156,12 @@ fn application(data: [u8]) -> bool {
 }
 
 fn load_guest(sink io: fat.DataIo, sink sectors: u64) -> Result(uefi.Handle, str) {
-    let Ok(volume) = unsafe { filesystem.Volume.mount_disk(io, sectors) } else { return Err("Invalid KAGFATLG volume.") }
+    let volume = match unsafe { filesystem.Volume.mount_disk(io, sectors) } {
+        Ok(value) => value
+        Err(-3) => return Err("Invalid KAGFATLG metadata.")
+        Err(_) => return Err("Invalid KAGFATLG volume.")
+    }
     if !volume.large() { return Err("Expected a KAGFATLG volume.") }
-    if usb_fs_check.verify_large(io).is_err() { return Err("Invalid KAGFATLG metadata.") }
     let Ok((_, size)) = volume.lookup(GUEST) else { return Err("Missing /build/os.efi.") }
     if size == 0 || size > FILE_LIMIT { return Err("Invalid /build/os.efi size.") }
     unsafe {

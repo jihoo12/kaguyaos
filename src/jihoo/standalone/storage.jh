@@ -10,7 +10,7 @@ import nvme
 import usb
 import usb_volume
 import usb_cache
-import usb_fs_check
+import fat_check
 import loader
 import elf_header
 
@@ -57,7 +57,7 @@ pub fn init_usb(boot: Option([u8; 16])) -> Result((), str) {
     unsafe {
         PARTITION = partition
         let io = usb_cache.attach(&CACHE, usb_volume.io(&PARTITION))
-        match usb_fs_check.verify(io) {
+        match fat_check.verify(io) {
             Ok(()) => {}
             Err(reason) => {
                 runtime.output("USB: " + reason + "\n")

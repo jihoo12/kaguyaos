@@ -1,6 +1,6 @@
 import std.env
 import std.os
-import usb_fs_check
+import fat_check
 import usb_cache
 import filesystem
 import ramdisk
@@ -34,10 +34,10 @@ fn valid(clusters: u32) -> bool {
         let raw = fat.DataIo { context: null, read: read, write: write, clusters: clusters }
         let cached = usb_cache.attach(&CACHE, raw)
         READS = 0
-        let ok = usb_fs_check.verify(cached).is_ok()
+        let ok = fat_check.verify(cached).is_ok()
         if ok {
             assert(READS == 81, "incomplete pass")
-            assert(usb_fs_check.verify(cached).is_ok(), "cached pass")
+            assert(fat_check.verify(cached).is_ok(), "cached pass")
         }
         assert(READS <= 81, "unbounded disk reads")
         ok
@@ -177,7 +177,7 @@ fn image(path: str) {
 
 fn main() {
     let bad = unsafe { zeroed(fat.DataIo) }
-    assert(usb_fs_check.verify(bad).is_err(), "missing disk")
+    assert(fat_check.verify(bad).is_err(), "missing disk")
     sample()
     assert(valid(COUNT), "fresh filesystem")
     assert(!valid(0) && !valid(16383) && !valid(11), "invalid geometry")

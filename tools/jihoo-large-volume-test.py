@@ -98,6 +98,17 @@ with tempfile.TemporaryDirectory() as directory:
     patch(image, 516, b'\xff' * (65276 * 2))
     run('mkdir', image, 'src')
     run('insert', image, source, 'src/program')
+    # Refuse to replace a file whose storage is also referenced by another name.
+    directory = 256 * 512
+    before = header(image)
+    record = before[directory + 32:directory + 64]
+    patch(image, directory + 64, b'sibling' + record[7:])
+    shared = header(image)
+    for operation in [('check', image), ('check-large', image), ('insert', image, source, 'src/program'),
+                      ('delete', image, 'src/program')]:
+        assert 'metadata' in run(*operation, fail=True)
+        assert header(image) == shared
+    patch(image, 0, before)
     run('extract', image, 'src/program', saved)
     assert saved.read_bytes() == source.read_bytes()
     assert run('list', image, 'src') == 'program 5120\n'

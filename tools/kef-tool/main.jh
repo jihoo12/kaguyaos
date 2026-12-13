@@ -5,7 +5,7 @@ import filesystem
 import elf_header
 import fat
 import usb_volume
-import usb_fs_check
+import fat_check
 
 extern fn pread(fd: i32, buffer: *u8, count: u64, offset: i64) -> i64
 extern fn pwrite(fd: i32, buffer: *u8, count: u64, offset: i64) -> i64
@@ -138,7 +138,7 @@ fn operation() -> Result((), str) {
         let data = unsafe { usb_volume.io(&partition) }
         if command == "check-usb" {
             if args.len() != 3 { return Err("expected one image") }
-            match usb_fs_check.verify(data) {
+            match fat_check.verify(data) {
                 Err(reason) => { println(reason); return Err("USB filesystem check failed") }
                 Ok(()) => {}
             }
@@ -172,6 +172,7 @@ fn operation() -> Result((), str) {
     } else {
         var volume = match unsafe { filesystem.Volume.mount_disk(io, sectors) } {
             Ok(volume) => volume
+            Err(-3) => return Err("damaged or unreadable filesystem metadata")
             Err(_) => return Err("unrecognized image; use the explicit format command to initialize it")
         }
         if read_only { return inspect(args, volume, source) }
