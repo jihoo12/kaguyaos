@@ -4,11 +4,24 @@ import std.fs
 import filesystem
 import elf_header
 import fat
+import usb_volume
+import usb_fs_check
 
 extern fn pread(fd: i32, buffer: *u8, count: u64, offset: i64) -> i64
 extern fn pwrite(fd: i32, buffer: *u8, count: u64, offset: i64) -> i64
 extern fn lseek(fd: i32, offset: i64, origin: i32) -> i64
 extern fn fsync(fd: i32) -> i32
+extern fn ftruncate(fd: i32, bytes: i64) -> i32
+extern fn fstat(fd: i32, info: *HostStat) -> i32
+
+// Linux x86_64 struct stat. Compare the opened descriptors before replacing a file.
+struct HostStat { device: u64, inode: u64, links: u64, mode: u32, rest: [u32; 29] }
+
+fn file_info(fd: i32) -> Result(HostStat, str) {
+    var info = unsafe { zeroed(HostStat) }
+    if unsafe { fstat(fd, &info) } != 0 { return Err("cannot inspect file") }
+    Ok(info)
+}
 
 struct Disk { fd: i32, sectors: u64 }
 
@@ -42,33 +55,103 @@ export fn image_write(context: *u8, lba: u64, count: u32, input: *u8) -> i32 {
     }
 }
 
+fn extract(source: HostStat, path: str, data: [u8], exclusive: bool) -> Result((), str) {
+    let flags = os.WRITE | os.CREATE | os.NONBLOCK | (if exclusive { os.EXCLUSIVE } else { 0 })
+    var output = match os.File.open_with(path, flags, if exclusive { 0o600 } else { 0o644 }) {
+        Ok(file) => file
+        Err(os.Error.AlreadyExists) => return Err("destination already exists")
+        Err(_) => return Err("cannot open destination")
+    }
+    let dest = file_info(output.fd())?
+    if dest.mode & 0o170000 != 0o100000 { return Err("destination must be a regular file") }
+    if dest.device == source.device && dest.inode == source.inode { return Err("destination is the input image") }
+    if !exclusive && unsafe { ftruncate(output.fd(), 0) } != 0 { return Err("cannot truncate destination") }
+    if output.write_all(data).is_err() { return Err("cannot write destination") }
+    Ok(())
+}
+
+fn inspect(args: [str], sink io: fat.DataIo, sink source: HostStat) -> Result((), str) {
+    let volume = unsafe { filesystem.Volume.new(io) }
+    if volume.check().is_err() { return Err("unrecognized image") }
+    let command = args[1]
+    if command == "check" || command == "check-usb" {
+        if args.len != 3 { return Err("expected one image") }
+        if command == "check-usb" {
+            match usb_fs_check.verify(io) {
+                Err(reason) => { println(reason); return Err("USB filesystem check failed") }
+                Ok(()) => {}
+            }
+            println("USB GPT and KAGFAT16 metadata verified")
+        } else { println("KAGFAT16 image recognized") }
+    } else if command == "list" || command == "list-usb" {
+        if args.len > 4 { return Err("expected IMAGE [PATH]") }
+        let path = if args.len == 4 { args[3] } else { "/" }
+        let entries = match volume.list_dir(path) { Ok(entries) => entries, Err(_) => return Err("list failed") }
+        for entry in entries {
+            if entry.first_cluster == 0xffff { println(entry.name.as_str() + "/") }
+            else { println(entry.name.as_str() + " " + entry.size.to_string().as_str()) }
+        }
+    } else {
+        if args.len != 5 { return Err("expected IMAGE NAME DESTINATION") }
+        let Ok((_, size, directory)) = volume.stat(args[3]) else { return Err("file not found") }
+        if directory || size > io.clusters as u64 * 4096 { return Err("invalid file or size") }
+        var data = Vec(u8).filled(size as i64, 0)
+        if size > 0 {
+            let Ok(count) = volume.read_into(args[3], &data[0], size) else { return Err("read failed") }
+            if count != size { return Err("incomplete file") }
+        }
+        extract(source, args[4], data, command == "extract-usb")?
+    }
+    Ok(())
+}
+
 fn operation() -> Result((), str) {
     let args = env.args()
-    if args.len() < 3 { return Err("usage: kef-tool format|check|list|mkdir|rmdir|insert|insert-linux|extract|delete IMAGE [SOURCE NAME]") }
+    if args.len() < 3 { return Err("usage: kef-tool format|check|list|mkdir|rmdir|insert|insert-linux|extract|delete|check-usb|list-usb|extract-usb IMAGE [ARGS]") }
     let command = args[1]
-    let file = match os.File.open_with(args[2], 2, 0) { Ok(file) => file, Err(_) => return Err("cannot open image") }
+    let usb = command == "check-usb" || command == "list-usb" || command == "extract-usb"
+    let read_only = usb || command == "check" || command == "list" || command == "extract"
+    let flags = if read_only { os.READ } else { os.READ_WRITE }
+    let file = match os.File.open_with(args[2], flags | os.NONBLOCK, 0) { Ok(file) => file, Err(_) => return Err("cannot open image") }
+    let source = file_info(file.fd())?
+    let kind = source.mode & 0o170000
+    if kind != 0o100000 && !(read_only && kind == 0o060000) {
+        return Err(if read_only { "expected an image file or block device" } else { "writes require a regular image file" })
+    }
     let bytes = unsafe { lseek(file.fd(), 0, 2) }
     if bytes < 89 * 512 || bytes % 512 != 0 { return Err("image must contain whole sectors and at least one data cluster") }
     let sectors = bytes as u64 / 512
     var disk = Disk { fd: file.fd(), sectors: sectors }
-    var volume = unsafe { filesystem.Volume.new(fat.DataIo { context: &disk as *u8,
-        read: image_read, write: image_write, clusters: min((sectors - 81) / 8, 16382) as u32 }) }
+    let io = fat.DataIo { context: &disk as *u8, read: image_read, write: image_write,
+                          clusters: min((sectors - 81) / 8, 16382) as u32 }
+    var sector: [u8; 512] = [0; 512]
+    if usb {
+        // The host has no loaded image path. Use the first partition GUID
+        // only for read-only inspection of this explicitly selected image.
+        if image_read(io.context, 2, 1, &sector[0]) != 0 { return Err("cannot read GPT entries") }
+        var partition = match usb_volume.open(io, sectors, &sector[16]) {
+            Some(partition) => partition
+            None => return Err("invalid kaguyaOS USB partition layout or filesystem")
+        }
+        return inspect(args, unsafe { usb_volume.io(&partition) }, source)
+    }
+    if command != "format" {
+        if image_read(io.context, 0, 1, &sector[0]) != 0 { return Err("cannot read image") }
+        let protective = sector[450] == 0xee && sector[510] == 0x55 && sector[511] == 0xaa
+        if image_read(io.context, 1, 1, &sector[0]) != 0 { return Err("cannot read image") }
+        if protective || sector[0..8] == "EFI PART".as_bytes() {
+            return Err("GPT disk detected, use check-usb, list-usb or extract-usb")
+        }
+    }
+    if read_only { return inspect(args, io, source) }
+    var volume = unsafe { filesystem.Volume.new(io) }
     if command == "format" {
         if args.len() != 3 { return Err("usage: kef-tool format IMAGE") }
         if volume.format().is_err() { return Err("format failed") }
         println("Disk formatted with KAGFAT16 layout.")
     } else {
         if volume.check().is_err() { return Err("unrecognized image; use the explicit format command to initialize it") }
-        if command == "check" { println("KAGFAT16 image recognized") }
-        else if command == "list" {
-            if args.len() > 4 { return Err("usage: kef-tool list IMAGE [PATH]") }
-            let path = if args.len() == 4 { args[3] } else { "/" }
-            let entries = match volume.list_dir(path) { Ok(entries) => entries, Err(_) => return Err("list failed") }
-            for entry in entries {
-                if entry.first_cluster == 0xffff { println(entry.name.as_str() + "/") }
-                else { println(entry.name.as_str() + " " + entry.size.to_string().as_str()) }
-            }
-        } else if command == "mkdir" {
+        if command == "mkdir" {
             if args.len() != 4 { return Err("usage: kef-tool mkdir IMAGE PATH") }
             match volume.mkdir(args[3]) {
                 Ok(()) => {}
@@ -93,10 +176,6 @@ fn operation() -> Result((), str) {
             let pointer: *u8 = if data.len() == 0 { null } else { unsafe { &data[0] } }
             if volume.create(args[4], pointer, data.len() as u64).is_err() { return Err("insert failed") }
             println("Inserted " + args[4] + " (" + (data.len() as u64).to_string().as_str() + " bytes)")
-        } else if command == "extract" {
-            if args.len() != 5 { return Err("usage: kef-tool extract IMAGE NAME DESTINATION") }
-            let data = match volume.read_file(args[3]) { Ok(bytes) => bytes, Err(_) => return Err("read failed") }
-            if fs.write_bytes(args[4], data).is_err() { return Err("cannot write destination") }
         } else if command == "delete" {
             if args.len() != 4 { return Err("usage: kef-tool delete IMAGE NAME") }
             if volume.delete(args[3]).is_err() { return Err("delete failed") }

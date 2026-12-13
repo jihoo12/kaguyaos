@@ -69,6 +69,81 @@ def fixture(path, expect, layer=None, offset=0, value=None, length=LENGTH):
         raise SystemExit(f"USB fixture failed for {expect=} {layer=} {offset=} {value=}")
 
 
+def check_tool(usb):
+    def tool(*args, fail=False):
+        result = subprocess.run([sys.argv[2], *args], text=True, capture_output=True)
+        if result.returncode != int(fail):
+            raise SystemExit(f"Unexpected kef-tool result for {args}: {result}")
+        return result.stdout
+
+    fixture(usb, "accept")
+    raw = usb.with_name("data.img")
+    source = usb.with_name("example.bin")
+    dest = usb.with_name("saved.bin")
+    source.write_bytes(bytes(range(256)) * 40)
+    with raw.open("xb") as file:
+        file.truncate(LENGTH * 512)
+    tool("format", raw)
+    tool("mkdir", raw, "work")
+    tool("insert", raw, source, "work/file")
+    empty = usb.with_name("empty")
+    empty.touch()
+    tool("insert", raw, empty, "work/empty")
+    tool("check", raw)
+    tool("check-usb", raw, fail=True)
+    dest.write_bytes(bytes(16384))
+    tool("extract", raw, "work/file", dest)
+    assert dest.read_bytes() == source.read_bytes()
+    link = usb.with_name("alias")
+    link.hardlink_to(raw)
+    tool("extract", raw, "work/file", link, fail=True)
+    assert raw.stat().st_size == LENGTH * 512
+    with raw.open("rb") as file, usb.open("r+b") as image:
+        image.seek(FIRST * 512)
+        image.write(file.read(1024 * 1024))
+    usb.chmod(0o400)
+    before = usb.stat().st_mtime_ns
+    assert "KAGFAT16" in tool("check-usb", usb)
+    assert tool("list-usb", usb) == "work/\n"
+    assert tool("list-usb", usb, "/work") == "file 10240\nempty 0\n"
+    result = usb.with_name("copy")
+    saved_empty = usb.with_name("saved-empty")
+    tool("extract-usb", usb, "work/empty", saved_empty)
+    assert saved_empty.read_bytes() == b""
+    tool("extract-usb", usb, "/work/file", result)
+    assert result.read_bytes() == source.read_bytes()
+    tool("extract-usb", usb, "/work/file", usb, fail=True)
+    tool("extract-usb", usb, "/work/file", dest, fail=True)
+    symlink = usb.with_name("symlink")
+    symlink.symlink_to(usb)
+    tool("extract-usb", usb, "/work/file", symlink, fail=True)
+    tool("check-usb", usb, "extra", fail=True)
+    tool("list-usb", usb, "missing", fail=True)
+    missing = usb.with_name("not-created")
+    tool("extract-usb", usb, "work", missing, fail=True)
+    tool("extract-usb", usb, "missing", missing, fail=True)
+    assert not missing.exists() and usb.stat().st_mtime_ns == before
+
+    # Even a stray KAGFAT signature in the MBR cannot enable flat image writes.
+    usb.chmod(0o600)
+    with usb.open("r+b") as image:
+        image.write(pack("<Q", 0x4b41474641543136))
+    before = usb.stat().st_mtime_ns
+    for args in [("check",), ("delete", "work/file"), ("mkdir", "dir"), ("insert", source, "new")]:
+        assert "GPT" in tool(args[0], usb, *args[1:], fail=True)
+    assert usb.stat().st_mtime_ns == before
+    with usb.open("r+b") as image:
+        image.seek((FIRST + 1) * 512 + 4)
+        image.write(b"\xff\xff")  # Shorten the FAT chain without changing the recorded size.
+    tool("check-usb", usb, fail=True)
+    tool("extract-usb", usb, "work/file", missing, fail=True)
+    assert not missing.exists()
+    fixture(usb, "reject", "backup-raw", 16)
+    tool("check-usb", usb, fail=True)
+    tool("list-usb", usb, fail=True)
+    print("kef-tool passed read-only USB checks, nested extraction and overwrite protection")
+
+
 with tempfile.TemporaryDirectory() as tmp:
     path = Path(tmp) / "usb.img"
     fixture(path, "accept")
@@ -99,3 +174,4 @@ with tempfile.TemporaryDirectory() as tmp:
         fixture(path, "reject", "entries", offset, pack("<Q", value))
     fixture(path, "reject", length=131071)
     print("Jihoo USB volume passed GPT, boot GUID, KAGFAT16, read faults and partition bounds")
+    check_tool(path)
