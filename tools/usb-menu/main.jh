@@ -1,0 +1,109 @@
+#![uefi]
+import std.uefi
+import uefi_image
+
+const PATH_LIMIT = 4096
+
+// Replace the end of this ESP's device path with a File Path node and a new end.
+fn file_path(device: uefi.Handle, file: str, path: *u8) -> bool {
+    let source = uefi_image.path(device)
+    if source == null { return false }
+    unsafe {
+        var pos = 0
+        loop {
+            if pos + 4 > PATH_LIMIT { return false }
+            let length = source[pos + 2] as i64 | (source[pos + 3] as i64 << 8)
+            if length < 4 || pos + length > PATH_LIMIT { return false }
+            if source[pos] == 0x7f {
+                if pos == 0 || source[pos + 1] != 0xff || length != 4 { return false }
+                break
+            }
+            pos += length
+        }
+        let size = 4 + 2 * (file.len + 1)
+        if pos + size + 4 > PATH_LIMIT { return false }
+        mem_copy(path, source, pos)
+        path[pos] = 4
+        path[pos + 1] = 4
+        path[pos + 2] = size as u8
+        path[pos + 3] = (size >> 8) as u8
+        // The output is initially zero, including high bytes and the terminator.
+        for i in 0..file.len { path[pos + 4 + 2 * i] = file[i] }
+        mem_copy(path + pos + size, source + pos, 4)
+    }
+    true
+}
+
+fn launch(file: str) -> uefi.Status {
+    let device = uefi_image.device(uefi.image())
+    var path: [u8; PATH_LIMIT] = [0; PATH_LIMIT]
+    if device == null || !file_path(device, file, &path[0]) { return uefi.UNSUPPORTED }
+    unsafe {
+        let services = uefi.boot_services()
+        let load = services.load_image as fnptr(bool, uefi.Handle, *u8, *u8, u64, *uefi.Handle) -> uefi.Status
+        let start = services.start_image as fnptr(uefi.Handle, *u64, **u16) -> uefi.Status
+        let unload = services.unload_image as fnptr(uefi.Handle) -> uefi.Status
+        var child: uefi.Handle = null
+        let status = load(false, uefi.image(), &path[0], null, 0, &child)
+        if status != 0 || child == null || uefi_image.device(child) != device {
+            if child != null { unload(child) }
+            return if status != 0 { status } else { uefi.LOAD_ERROR }
+        }
+        var size: u64 = 0
+        start(child, &size, null)
+    }
+}
+
+fn show_menu(out: *uefi.TextOutput) {
+    unsafe {
+        out.set_attribute(out, 7)
+        out.clear_screen(out)
+        out.set_attribute(out, 11)
+        println("\n  kaguyaOS    USB boot menu\n")
+        out.set_attribute(out, 15)
+        println("  1   Firmware diagnostics    [Enter]")
+        out.set_attribute(out, 7)
+        println("      Run this first. Reset after HARDWARE TEST READY.\n")
+        out.set_attribute(out, 15)
+        println("  2   Temporary shell")
+        out.set_attribute(out, 7)
+        println("      Test the USB keyboard. Files disappear on reboot.\n")
+        out.set_attribute(out, 15)
+        println("  3   USB workspace")
+        out.set_attribute(out, 7)
+        println("      Save files on this USB drive. Use shutdown before unplugging.\n")
+        println("  Choose 1, 2 or 3. Press Esc to return to firmware.")
+    }
+}
+
+fn main() -> i32 {
+    let table = uefi.system_table()
+    let input = unsafe { table.con_in }
+    let out = unsafe { table.con_out }
+    if input == null || out == null { return 3 }
+    uefi.disable_watchdog()
+    show_menu(out)
+    loop {
+        let key = uefi.read_key()
+        if key.scan_code == 0x17 || key.unicode_char == 27 {
+            println("\n  Returning to firmware.")
+            return 0
+        }
+        let file = match key.unicode_char {
+            13 | '1' => "\\EFI\\KAGUYA\\TEST.EFI"
+            '2' => "\\EFI\\KAGUYA\\SHELL.EFI"
+            '3' => "\\EFI\\KAGUYA\\WORK.EFI"
+            _ => continue
+        }
+        println("\n  Loading " + file)
+        let status = launch(file)
+        show_menu(out)
+        unsafe { out.set_attribute(out, 14) }
+        if status == uefi.NOT_FOUND {
+            println("\n  Missing file " + file)
+        } else {
+            println("\n  " + file + " returned UEFI status " + (status & !uefi.ERROR).to_string().as_str())
+        }
+        unsafe { out.set_attribute(out, 7) }
+    }
+}
