@@ -84,7 +84,15 @@ The loader uses the [UEFI loaded image's device handle](https://uefi.org/specs/U
 
 ## Extract files on the host
 
-After shutting down the guest, use a whole USB image or a readable, inactive whole device as the source. The custom filesystem needs the Jihoo host tool. Use a new destination for extraction.
+After shutting down the guest, return to Linux and unmount any automatically mounted USB partitions. To read current files, use the same whole-disk link as before. These two actions open the drive read-only and can request access through UDisks. They do not require the original image.
+
+```sh
+bash tools/build-kef-tool.sh
+python3 tools/install-usb.py "$drive" --list work
+python3 tools/install-usb.py "$drive" --extract work/notes.txt recovered-notes.txt
+```
+
+For a saved image or a readable, inactive whole device, the custom filesystem can also be inspected with the Jihoo host tool directly. Use a new destination for extraction.
 
 ```sh
 bash tools/build-kef-tool.sh

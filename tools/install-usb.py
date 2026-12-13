@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Preflight, install or verify a built kaguyaOS USB workspace on Linux."""
+"""Install, verify or read a kaguyaOS USB workspace on Linux."""
 import argparse
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
@@ -34,9 +34,10 @@ class Medium:
     model: str
 
 
-def validate_drive(drive):
-    require(drive['type'] == 'disk' and drive['tran'] == 'usb' and drive['rm'] and not drive['ro'],
-            'Select a writable, removable, whole USB disk')
+def validate_drive(drive, writing=True):
+    require(drive['type'] == 'disk' and drive['tran'] == 'usb' and drive['rm'],
+            'Select a removable, whole USB disk')
+    require(not writing or not drive['ro'], 'Selected USB device is read-only')
     require(drive['log-sec'] == SECTOR, 'The USB driver requires 512-byte logical sectors')
     for entry in [drive, *drive.get('children', [])]:
         require(not any(entry['mountpoints']), f'Unmount {entry["name"]} first')
@@ -45,7 +46,7 @@ def validate_drive(drive):
                     'USB has dependent volumes in use')
 
 
-def identify(path):
+def identify(path, writing=True):
     # No device guessing by /dev/sdX letter, position or first removable disk.
     require(path.parent == BY_ID and path.name.startswith('usb-') and path.is_symlink(),
             'Use the exact whole disk link /dev/disk/by-id/usb-... (no partition suffix)')
@@ -54,7 +55,7 @@ def identify(path):
     drive, = json.loads(subprocess.check_output([
         'lsblk', '--json', '--bytes', '--paths', '--output',
         'NAME,RM,RO,SIZE,TYPE,TRAN,LOG-SEC,MODEL,MOUNTPOINTS', node]))['blockdevices']
-    validate_drive(drive)
+    validate_drive(drive, writing)
     require(drive['name'] == str(node), 'Unexpected device name')
     sysfs = Path('/sys/class/block') / node.name
     require(any(part.startswith('usb') for part in sysfs.resolve(strict=True).parts),
@@ -122,7 +123,7 @@ def exclusive(path, expected, writing):
         sequence = int.from_bytes(fcntl.ioctl(fd, 0x80081280, bytes(8)), 'little')
         size = int.from_bytes(fcntl.ioctl(fd, 0x80081272, bytes(8)), 'little')
         sector = int.from_bytes(fcntl.ioctl(fd, 0x1268, bytes(4)), 'little')
-        require(identify(path) == expected and sequence == expected.sequence and
+        require(identify(path, writing) == expected and sequence == expected.sequence and
                 size == expected.size and sector == SECTOR, 'Media changed after preflight')
         yield fd
     finally:
@@ -163,21 +164,37 @@ def transfer(image_fd, target_fd, ranges, expected, writing, readback=None):
     print('Verified both GPT copies, the EFI partition and the complete KAGUYA partition.')
 
 
+def read_files(fd, directory, extract):
+    subprocess.run([TOOL, 'check-usb', '-'], stdin=fd, check=True)
+    command = ['extract-usb', '-', *extract] if extract else ['list-usb', '-', directory]
+    subprocess.run([TOOL, *command], stdin=fd, check=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('device', type=Path, help='whole disk link under /dev/disk/by-id/usb-*')
-    parser.add_argument('--image', type=Path, default=ROOT / 'target/usb-workspace/kaguya-usb.img')
+    parser.add_argument('--image', type=Path, help='source for preflight, --erase or --verify')
     parser.add_argument('--readback', type=Path, help='save verified regions to a new sparse image for QEMU')
     action = parser.add_mutually_exclusive_group()
     action.add_argument('--erase', action='store_true', help='replace all existing partitions and install')
     action.add_argument('--verify', action='store_true', help='compare an installed drive to the fresh image')
+    action.add_argument('--list', metavar='DIR', nargs='?', const='/', help='list files on the USB read-only')
+    action.add_argument('--extract', metavar=('PATH', 'NEW_FILE'), nargs=2, help='copy one USB file to the host')
     args = parser.parse_args()
     if args.readback and not (args.erase or args.verify):
         parser.error('--readback requires --erase or --verify')
-    medium = identify(args.device)
+    reading = args.list is not None or args.extract is not None
+    if reading and args.image:
+        parser.error('file access uses the live drive and takes no --image')
+    medium = identify(args.device, not (reading or args.verify))
     print(f'{medium.node}  {medium.model}  {medium.size // SECTOR} sectors', flush=True)
-    require(args.image.is_file(), 'Build a regular USB workspace image first')
-    with args.image.open('rb') as image:
+    if reading:
+        with exclusive(args.device, medium, False) as fd:
+            read_files(fd, args.list, args.extract)
+        return
+    path = args.image or ROOT / 'target/usb-workspace/kaguya-usb.img'
+    require(path.is_file(), 'Build a regular USB workspace image first')
+    with path.open('rb') as image:
         ranges = plan(image, medium.size)
         expected = checksum(image.fileno(), ranges)
         print(f'SHA256 of image regions to install: {expected}', flush=True)

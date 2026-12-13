@@ -112,7 +112,12 @@ fn operation() -> Result((), str) {
     let usb = command == "check-usb" || command == "list-usb" || command == "extract-usb"
     let read_only = usb || command == "check" || command == "list" || command == "extract"
     let flags = if read_only { os.READ } else { os.READ_WRITE }
-    let file = match os.File.open_with(args[2], flags | os.NONBLOCK, 0) { Ok(file) => file, Err(_) => return Err("cannot open image") }
+    // A desktop broker can grant read access to an already-open drive
+    // without granting permission to reopen its device node.
+    let file = if usb && args[2] == "-" { os.stdin() }
+               else { match os.File.open_with(args[2], flags | os.NONBLOCK, 0) {
+                   Ok(file) => file, Err(_) => return Err("cannot open image")
+               } }
     let source = file_info(file.fd())?
     let kind = source.mode & 0o170000
     if kind != 0o100000 && !(read_only && kind == 0o060000) {

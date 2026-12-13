@@ -3,6 +3,7 @@
 from pathlib import Path
 import os
 import runpy
+import subprocess
 import tempfile
 from unittest.mock import patch
 
@@ -22,6 +23,7 @@ def main():
                  mountpoints=[], **{'log-sec': 512})
     validate = installer['validate_drive']
     validate(drive)
+    validate(dict(drive, ro=True), writing=False)
     child = dict(name='test1', type='part', mountpoints=[])
     validate(dict(drive, children=[child]))
     for invalid in [dict(tran='nvme'), dict(rm=False), dict(type='part'), dict(ro=True),
@@ -35,6 +37,19 @@ def main():
     image = installer['ROOT'] / 'target/usb-workspace/kaguya-usb.img'
     size = image.stat().st_size
     with image.open('rb') as source, tempfile.TemporaryFile() as target:
+        with tempfile.TemporaryDirectory() as folder:
+            destination = Path(folder) / 'note'
+            read_files = installer['read_files']
+            read_files(source.fileno(), 'work', None)
+            read_files(source.fileno(), None, ['welcome.txt', destination])
+            if destination.read_bytes() != (installer['ROOT'] / 'examples/usb-welcome.txt').read_bytes():
+                raise RuntimeError('Extracted file differs from the installed example')
+            try:
+                read_files(source.fileno(), None, ['welcome.txt', destination])
+            except subprocess.CalledProcessError:
+                pass
+            else:
+                raise RuntimeError('Extraction overwrote an existing file')
         refused(installer['plan'], source, size - 512)
         ranges = installer['plan'](source, size)
         digest = installer['checksum'](source.fileno(), ranges)
