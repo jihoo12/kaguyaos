@@ -12,8 +12,10 @@ pub fn error(number: i64, message: str) -> String {
 pub fn constant(text: str) -> Result(i64, str) {
     let invert = text.starts_with("~")
     let raw = if invert { text[1..] } else { text }
-    if raw.starts_with("0x") {
-        let digits = raw[2..]
+    let negative = raw.starts_with("-")
+    let unsigned = if negative || raw.starts_with("+") { raw[1..] } else { raw }
+    if unsigned.starts_with("0x") || unsigned.starts_with("0X") {
+        let digits = unsigned[2..]
         if digits.is_empty() || digits.len > 16 { return Err("invalid hexadecimal integer") }
         var n: u64 = 0
         for c in digits {
@@ -21,10 +23,13 @@ pub fn constant(text: str) -> Result(i64, str) {
             let d = if c <= '9' { c - '0' } else { c.to_ascii_lowercase() - 'a' + 10 }
             n = (n << 4) | d as u64
         }
+        if negative {
+            if n > (1 as u64) << 63 { return Err("hexadecimal integer out of range") }
+            n = 0 -% n
+        }
         return Ok((if invert { !n } else { n }) as i64)
     }
-    let digits = if raw.starts_with("-") || raw.starts_with("+") { raw[1..] } else { raw }
-    if digits.len > 1 && digits[0] == '0' { return Err("octal integers are unsupported") }
+    if unsigned.len > 1 && unsigned[0] == '0' { return Err("octal integers are unsupported") }
     let Some(n) = raw.parse_int() else { return Err("expected integer") }
     Ok(if invert { !n } else { n })
 }
@@ -44,13 +49,26 @@ pub fn head(text: str) -> (str, str) {
     (text, "")
 }
 
-fn uncomment(line: str) -> str {
+fn uncomment(raw: str, number: i64) -> Result(str, String) {
+    let line = raw.trim()
+    if line.starts_with("#") {
+        let rest = line[1..].trim_start()
+        var i = 0
+        while i < rest.len && rest[i].is_ascii_alphabetic() { i += 1 }
+        match rest[..i] {
+            "include" | "define" | "undef" | "if" | "ifdef" | "ifndef" | "else" | "elif" |
+                "endif" | "error" | "pragma" => {
+                return Err(error(number, "C preprocessing is unsupported"))
+            }
+            _ => return Ok("")
+        }
+    }
     var quoted = false
     for i, c in line {
         if c == '"' { quoted = !quoted }
-        if c == '#' && !quoted { return line[..i].trim() }
+        if c == '#' && !quoted { return Ok(line[..i].trim_end()) }
     }
-    line.trim()
+    Ok(line)
 }
 
 struct Macro {
@@ -122,19 +140,7 @@ pub fn parse(input: str) -> Result(Vec(Line), String) {
     let raw = input.lines()
     var i = 0
     while i < raw.len() {
-        let line = raw[i].trim_start()
-        if line.starts_with("#") {
-            let (op, _) = head(line[1..].trim_start())
-            match op {
-                "include" | "define" | "undef" | "if" | "ifdef" | "ifndef" | "else" | "elif" |
-                    "endif" | "error" | "pragma" => return Err(error(
-                    i + 1,
-                    "C preprocessing is unsupported"
-                ))
-                _ => {}
-            }
-        }
-        let text = uncomment(raw[i])
+        let text = uncomment(raw[i], i + 1)?
         i += 1
         if text.is_empty() { continue }
         let (op, arg) = head(text)
@@ -144,13 +150,13 @@ pub fn parse(input: str) -> Result(Vec(Line), String) {
                 return Err(error(i, "invalid or duplicate macro"))
             }
             var body = Vec(String).new()
-            while i < raw.len() && uncomment(raw[i]) != ".endm" {
-                let line = uncomment(raw[i])
-                if !line.is_empty() { body.push(line.to_string()) }
+            loop {
+                if i == raw.len() { return Err(error(i, "missing .endm")) }
+                let line = uncomment(raw[i], i + 1)?
                 i += 1
+                if line == ".endm" { break }
+                if !line.is_empty() { body.push(line.to_string()) }
             }
-            if i == raw.len() { return Err(error(i, "missing .endm")) }
-            i += 1
             let _ = macros.insert(
                 name.to_string(),
                 Macro { formals: formals.to_string(), body: body }
