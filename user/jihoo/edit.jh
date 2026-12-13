@@ -1,6 +1,7 @@
 #![freestanding]
 
 import kaguya as os
+import hangul
 
 const LIMIT: i64 = 16 * 1024
 const MAX_ROWS: i64 = 48
@@ -12,6 +13,7 @@ const UP: u8 = 0x83
 const CTRL_A: u8 = 1
 const CTRL_D: u8 = 4
 const CTRL_E: u8 = 5
+const CTRL_K: u8 = 11
 const CTRL_Q: u8 = 17
 const CTRL_S: u8 = 19
 
@@ -40,6 +42,8 @@ struct Document {
     crlf: bool
     fresh: bool
     dirty: bool
+    korean: bool
+    active: u32
 }
 
 static DOCUMENT: Document = zeroed(Document)
@@ -52,7 +56,7 @@ fn fail(message: str) -> never {
 }
 
 fn next_column(column: i64, byte: u8) -> i64 {
-    if byte == '\t' { column + 4 - column % 4 } else { column + 1 }
+    if byte == '\t' { column + 4 - column % 4 } else if byte >= 128 { column + 2 } else { column + 1 }
 }
 
 impl Document {
@@ -81,18 +85,22 @@ impl Document {
         os.close(fd)
         if self.length > LIMIT { fail("file exceeds 16 KiB") }
         var first_line = true
-        for i in 0..self.length {
+        var i = 0
+        while i < self.length {
             let byte = self.bytes[i]
-            if byte == '\n' { first_line = false; continue }
-            if byte == '\r' && i + 1 < self.length && self.bytes[i + 1] == '\n' {
+            if byte == '\n' { first_line = false; i += 1 }
+            else if byte == '\r' && i + 1 < self.length && self.bytes[i + 1] == '\n' {
                 if first_line { self.crlf = true }
-                continue
-            }
-            if byte != '\t' && (byte < 32 || byte > 126) { fail("expected ASCII text with LF or CRLF lines") }
+                first_line = false
+                i += 2
+            } else if byte == '\t' || (byte >= 32 && byte <= 126) { i += 1 }
+            else if hangul.decode(self.bytes[i..self.length]) != 0 { i += 3 }
+            else { fail("expected ASCII or Korean UTF-8 text with LF or CRLF lines") }
         }
     }
 
     fn save(inout self, name: str) -> Notice {
+        self.active = 0
         if !self.dirty && !self.fresh { return Notice.Unchanged }
         let code = os.save_file(name, &self.bytes[0], self.length)
         if code == -5 { return Notice.DiskFull }
@@ -102,15 +110,16 @@ impl Document {
         Notice.Saved
     }
 
-    // The cursor never sits between the two bytes of a CRLF line ending.
+    // Cursor offsets always fall on complete CRLF or UTF-8 boundaries.
     fn previous(self, at: i64) -> i64 {
         if at >= 2 && self.bytes[at - 2] == '\r' { return at - 2 }
+        if at > 0 && self.bytes[at - 1] >= 128 { return at - 3 }
         max(at - 1, 0)
     }
 
     fn next(self, at: i64) -> i64 {
         if at == self.length { return at }
-        if self.bytes[at] == '\r' { at + 2 } else { at + 1 }
+        if self.bytes[at] == '\r' { at + 2 } else if self.bytes[at] >= 128 { at + 3 } else { at + 1 }
     }
 
     fn start(self, at: i64) -> i64 {
@@ -127,7 +136,11 @@ impl Document {
 
     fn column(self) -> i64 {
         var col = 0
-        for i in self.start(self.cursor)..self.cursor { col = next_column(col, self.bytes[i]) }
+        var i = self.start(self.cursor)
+        while i < self.cursor {
+            col = next_column(col, self.bytes[i])
+            i = self.next(i)
+        }
         col
     }
 
@@ -147,34 +160,71 @@ impl Document {
         while self.cursor < limit {
             col = next_column(col, self.bytes[self.cursor])
             if col > self.goal { break }
-            self.cursor += 1
+            self.cursor = self.next(self.cursor)
         }
     }
 
+    fn replace(inout self, start: i64, end: i64, text: [u8]) -> Notice {
+        if start == end && text.len == 0 { return Notice.Normal }
+        let length = self.length - (end - start) + text.len
+        if length > LIMIT { return Notice.Limit }
+        if start + text.len != end && end < self.length {
+            unsafe { mem_copy(&self.bytes[start + text.len], &self.bytes[end], self.length - end) }
+        }
+        for i in 0..text.len { self.bytes[start + i] = text[i] }
+        self.cursor = start + text.len
+        self.length = length
+        self.dirty = true
+        Notice.Normal
+    }
+
+    // The active character already occupies three bytes before the cursor.
+    // Replacing it and carrying a final into the next syllable is atomic.
+    fn compose(inout self, committed: u32, active: u32) -> Notice {
+        var bytes: [u8; 6] = [0; 6]
+        var count = 0
+        for code in [committed, active] {
+            if code == 0 { continue }
+            let encoded = hangul.encode(code)
+            for byte in encoded { bytes[count] = byte; count += 1 }
+        }
+        let start = if self.active == 0 { self.cursor } else { self.cursor - 3 }
+        let notice = self.replace(start, self.cursor, bytes[0..count])
+        if notice == Notice.Normal { self.active = active }
+        notice
+    }
+
     fn key(inout self, key: u8) -> Notice {
-        if key == UP || key == DOWN { self.vertical(key == DOWN); return Notice.Normal }
+        if key == UP || key == DOWN {
+            self.active = 0
+            self.vertical(key == DOWN)
+            return Notice.Normal
+        }
         self.goal = -1
+        if self.korean {
+            if key == 8 && self.active != 0 { return self.compose(0, hangul.undo(self.active)) }
+            let letter = hangul.letter(key)
+            if letter != 0 {
+                let (committed, current) = hangul.compose(self.active, letter)
+                return self.compose(committed, current)
+            }
+        }
+        self.active = 0
+        if key == CTRL_K { self.korean = !self.korean; return Notice.Normal }
         if key == LEFT { self.cursor = self.previous(self.cursor); return Notice.Normal }
         if key == RIGHT { self.cursor = self.next(self.cursor); return Notice.Normal }
         if key == CTRL_A { self.cursor = self.start(self.cursor); return Notice.Normal }
         if key == CTRL_E { self.cursor = self.end(self.cursor); return Notice.Normal }
-        let byte = if key == '\r' { '\n' } else { key }
-        var start = self.cursor
-        var end = start
-        var count = 0
-        if byte == 8 { start = self.previous(start) }
-        else if byte == CTRL_D { end = self.next(end) }
-        else if byte == '\n' && self.crlf { count = 2 }
-        else if byte == '\n' || byte == '\t' || (byte >= 32 && byte <= 126) { count = 1 }
-        if start == end && count == 0 { return Notice.Normal }
-        let length = self.length - (end - start) + count
-        if length > LIMIT { return Notice.Limit }
-        unsafe { mem_copy(&self.bytes[start + count], &self.bytes[end], self.length - end) }
-        if count == 2 { self.bytes[start] = '\r' }
-        if count != 0 { self.bytes[start + count - 1] = byte }
-        self.cursor = start + count
-        self.length = length
-        self.dirty = true
+        if key == 8 { return self.replace(self.previous(self.cursor), self.cursor, "".as_bytes()) }
+        if key == CTRL_D { return self.replace(self.cursor, self.next(self.cursor), "".as_bytes()) }
+        if key == '\n' || key == '\r' {
+            let line = if self.crlf { "\r\n" } else { "\n" }
+            return self.replace(self.cursor, self.cursor, line.as_bytes())
+        }
+        if key == '\t' || (key >= 32 && key <= 126) {
+            let bytes: [u8; 1] = [key]
+            return self.replace(self.cursor, self.cursor, bytes[0..1])
+        }
         Notice.Normal
     }
 }
@@ -221,7 +271,8 @@ impl Screen {
         for i in 0..doc.cursor { if doc.bytes[i] == '\n' { row += 1 } }
         let col = doc.column()
         doc.top = min(row, max(doc.top, row - height + 1))
-        doc.left = min(col, max(doc.left, col - width + 1))
+        let cursor_width = if doc.cursor < doc.length && doc.bytes[doc.cursor] >= 128 { 2 } else { 1 }
+        doc.left = min(col, max(doc.left, col + cursor_width - width))
 
         for y in 0..self.rows {
             let background = if y == 0 || y == self.rows - 1 { BAR } else { 0 }
@@ -230,11 +281,12 @@ impl Screen {
             }
         }
         self.label(0, 1, "EDIT", ACCENT)
-        let room = self.cols - 18
-        if name.len <= room { self.label(0, 7, name, TEXT) }
+        self.label(0, 7, if doc.korean { "KO" } else { "EN" }, if doc.korean { ACCENT } else { MUTED })
+        let room = self.cols - 22
+        if name.len <= room { self.label(0, 11, name, TEXT) }
         else {
-            self.label(0, 7, "...", MUTED)
-            self.label(0, 10, name[name.len - room + 3..name.len], TEXT)
+            self.label(0, 11, "...", MUTED)
+            self.label(0, 14, name[name.len - room + 3..name.len], TEXT)
         }
         if doc.dirty { self.label(0, self.cols - 10, "* unsaved", ALERT) }
         else if doc.fresh { self.label(0, self.cols - 10, "new file", ACCENT) }
@@ -247,20 +299,32 @@ impl Screen {
             let end = doc.end(at)
             if doc.left > 0 && at < end { self.label(y, 5, "<", MUTED) }
             var x = 0
-            for i in at..end {
-                if x >= doc.left + width { self.label(y, self.cols - 1, ">", MUTED); break }
+            var i = at
+            while i < end {
                 let byte = doc.bytes[i]
+                let after = next_column(x, byte)
+                if after > doc.left + width { self.label(y, self.cols - 1, ">", MUTED); break }
                 if x >= doc.left && byte != '\t' {
-                    self.cells[y * self.cols + 7 + x - doc.left].character = byte as u32
+                    let cell = y * self.cols + 7 + x - doc.left
+                    if byte < 128 { self.cells[cell].character = byte as u32 }
+                    else {
+                        let color = if doc.active != 0 && i == doc.cursor - 3 { ACCENT } else { TEXT }
+                        let code = hangul.decode(doc.bytes[i..i + 3])
+                        self.cells[cell] = Cell { character: code, foreground: color, background: 0 }
+                        self.cells[cell + 1] = Cell { character: 0, foreground: color, background: 0 }
+                    }
                 }
-                x = next_column(x, byte)
+                x = after
+                i = doc.next(i)
             }
             if end == doc.length { break }
             at = doc.next(end)
         }
         let cursor = (row - doc.top + 1) * self.cols + 7 + col - doc.left
-        self.cells[cursor].foreground = 0
-        self.cells[cursor].background = ACCENT
+        for i in cursor..cursor + cursor_width {
+            self.cells[i].foreground = 0
+            self.cells[i].background = ACCENT
+        }
 
         let status = self.rows - 2
         if message.len == 0 {
@@ -271,12 +335,14 @@ impl Screen {
             self.label(status, 22, "Bytes", MUTED)
             self.number(status, 32, doc.length, TEXT)
             self.label(status, 35, if doc.crlf { "CRLF" } else { "LF" }, MUTED)
+            if self.cols >= 58 { self.label(status, 42, if doc.korean { "Korean (2-set)" } else { "English" }, ACCENT) }
         } else {
             self.label(status, 1, message, if doc.dirty { ALERT } else { ACCENT })
         }
-        self.label(status + 1, 1, "Ctrl-S Save  Ctrl-Q Quit  Arrows Move", TEXT)
-        if self.cols >= 60 { self.label(status + 1, 40, "Ctrl-A/E Home/End", TEXT) }
-        if self.cols >= 76 { self.label(status + 1, 60, "Ctrl-D Delete", TEXT) }
+        self.label(status + 1, 1, "Ctrl-S Save  Ctrl-Q Quit  Ctrl-K EN/KO", TEXT)
+        if self.cols >= 54 { self.label(status + 1, 41, "Arrows Move", TEXT) }
+        if self.cols >= 72 { self.label(status + 1, 54, "Ctrl-A/E Home/End", TEXT) }
+        if self.cols >= 87 { self.label(status + 1, 73, "Ctrl-D Delete", TEXT) }
         os.call(20, 0, 0, &self.cells[0] as i64, self.rows * self.cols, self.cols)
     }
 }
@@ -291,7 +357,7 @@ fn edit(inout doc: Document, inout screen: Screen, name: str) -> never {
     screen.cols = min(size & 0xffffffff, MAX_COLS)
     if screen.rows < 6 || screen.cols < 40 { fail("requires at least 40 columns and 6 rows") }
     doc.load(name)
-    os.println("edit: Ctrl-S save, Ctrl-Q quit")
+    os.println("edit: Ctrl-S save, Ctrl-Q quit, Ctrl-K English/Hangul")
     os.call(9, 0, 0, 0, 0, 0)
     var notice = Notice.Normal
     loop {
@@ -302,6 +368,7 @@ fn edit(inout doc: Document, inout screen: Screen, name: str) -> never {
             fail("console input stopped")
         }
         if key == CTRL_Q {
+            doc.active = 0
             if !doc.dirty || notice == Notice.Discard { break }
             notice = Notice.Discard
         } else {

@@ -26,17 +26,33 @@ static ACTIVE: *Session = null
 
 impl Session {
     fn frame(inout self, cells: *u32, count: i64, width: i64) {
-        let narrow = self.test == "scroll"
+        let narrow = self.test == "scroll" || self.test == "ko-clip"
         let large = self.test == "large-screen"
         let height = if large { 48 } else if narrow { 6 } else { 24 }
         assert(width == if large { 120 } else if narrow { 40 } else { 88 }, "width")
         assert(count == width * height && self.clears == 1, "frame layout")
         var text = String.with_capacity(count)
         var cursor = -1
+        var continuation = false
         for i in 0..count {
             let ch = unsafe { cells[i * 3] }
-            assert(ch >= 32 && ch < 127, "invalid screen glyph")
-            text.push(ch as u8)
+            if continuation {
+                unsafe {
+                    assert(ch == 0 && cells[i * 3 + 1] == cells[i * 3 - 2] && cells[i * 3 + 2] == cells[i * 3 - 1],
+                           "incomplete Hangul cell pair")
+                }
+                text.push(32)
+                continuation = false
+                continue
+            }
+            if (ch >= 0xac00 && ch <= 0xd7a3) || (ch >= 0x3131 && ch <= 0x3163) {
+                assert(i % width >= 7 && i % width < width - 2, "clipped Hangul pair")
+                continuation = true
+                text.push('#')
+            } else {
+                assert(ch >= 32 && ch < 127, "invalid screen glyph")
+                text.push(ch as u8)
+            }
             if unsafe { cells[i * 3 + 2] } == 0x68dfc4 {
                 assert(cursor == -1, "more than one cursor")
                 cursor = i
@@ -46,7 +62,26 @@ impl Session {
         assert(text.contains("EDIT") && text.contains("note"), "missing title")
         if self.test == "max-path" { assert(text.contains("...") && text.contains("xnote"), "truncated path lost basename") }
         assert(text.contains("Ctrl-Q Quit") && text.contains("Ctrl-S Save"), "missing hints")
-        if narrow && self.position == self.keys.len() - 2 {
+        assert(text.contains("Ctrl-K EN/KO"), "missing input mode hint")
+        var korean = false
+        for i in 0..self.position { if self.keys.as_str()[i] == 11 { korean = !korean } }
+        assert(text.as_str()[7..9] == (if korean { "KO" } else { "EN" }), "wrong input mode")
+        if self.test == "ko" && self.position == 7 {
+            unsafe {
+                assert(cells[(width + 7) * 3] == 0xd55c && cells[(width + 9) * 3] == 0xae00, "composed screen text")
+                assert(cells[(width + 9) * 3 + 1] == 0x68dfc4, "active syllable marker")
+            }
+            assert(cursor == width + 11, "two-column Hangul cursor")
+        }
+        if self.test == "ko-clip" {
+            if self.position == 0 {
+                assert(text.as_str()[3 * width - 1] == '>' && text.as_str()[3 * width - 2] == ' ', "right clip")
+            } else if self.position == 1 {
+                assert(text.as_str()[width + 5] == '<' && text.as_str()[width + 7] == ' ', "left clip")
+                assert(cursor == width * 2 - 2, "rightmost insertion point")
+            }
+        }
+        if self.test == "scroll" && self.position == self.keys.len() - 2 {
             assert(cursor == 3 * width + width - 2, "horizontal and vertical scrolling")
             assert(text.as_str()[width + 4] == '4' && text.as_str()[width * 3 + 5] == '<', "scroll offset")
         }
@@ -77,7 +112,7 @@ export fn kaguya_syscall(id: i64, a: i64, b: i64, c: i64, d: i64, e: i64) -> i64
             if s.test == "no-size" { return -1 }
             if s.test == "large-screen" { return (90 << 32) | 320 }
             if s.test == "small" { return (5 << 32) | 39 }
-            if s.test == "scroll" { return (6 << 32) | 40 }
+            if s.test == "scroll" || s.test == "ko-clip" { return (6 << 32) | 40 }
             return (24 << 32) | 88
         }
         if id == 29 {
@@ -188,6 +223,65 @@ fn main() {
             s.keys = "\x82\x82\x82\x82\x82" + extra.as_str() + "\x13\x11"
             s.expected = "1\n2\n3\n4\n5\n" + extra.as_str() + "6\n"
         }
+        "ko" => {
+            s.keys = "\x0bgksrmf dkssudgktpdy!\x0b OS\x13\x11"
+            s.expected = "한글 안녕하세요! OS"
+            s.notice = "Korean (2-set)"
+        }
+        "ko-reload" => {
+            s.file = "한글\r\nㄱㅏ"
+            s.keys = "\x80\x04\x0brmf\x05\r\x0bASCII\x13\x11"
+            s.expected = "한글\r\nASCII\r\nㄱㅏ"
+            s.notice = "CRLF"
+        }
+        "ko-navigation" => {
+            s.file = "가x나\n하\t한글"
+            s.keys = "\x80\x82!\x04\x05\x81\x08\x13\x11"
+            s.expected = "가x나\n하!글"
+        }
+        "ko-vertical" => {
+            s.file = "a\n한글\nabc"
+            s.keys = "\x05\x82\x82!\x13\x11"
+            s.expected = "a\n한글\na!bc"
+        }
+        "ko-read-split" => {
+            let prefix = "a".repeat(82)
+            s.file = prefix.as_str() + "한글b"
+            s.keys = "\x05\x81\x08\x0bto\x13\x11"
+            s.expected = prefix.as_str() + "한새b"
+        }
+        "ko-combinations" => {
+            s.keys = "\x0brhk rho rhl rnj rnp rnl rml rkrtk dlfrdj rkqtl rkqtdl Qkd Rnf Ekd Tk Wk dO dP\x13\x11"
+            s.expected = "과 괘 괴 궈 궤 귀 긔 각사 읽어 갑시 값이 빵 꿀 땅 싸 짜 얘 예"
+        }
+        "ko-undo" => {
+            s.keys = "\x0bdlfr\x08 rhk\x08 rmf\x08\x08 rkqt\x08 rkqt\x08\x08 hk\x08 rt\x08 gks\x08\x08\x08\x13\x11"
+            s.expected = "일 고 ㄱ 갑 가 ㅗ ㄱ "
+        }
+        "ko-save" => {
+            s.keys = "\x0bgks\x13\x08dks\x13\x11"
+            s.expected = "안"
+            s.expected_saves = 2
+        }
+        "ko-clip" => {
+            s.file = "가" + "x".repeat(28).as_str() + "나\n" + "x".repeat(31).as_str() + "끝"
+            s.keys = "\x05\x81\x80\x82\x01\x05\x11"
+            s.expected = String.from(s.file.as_str())
+            s.expected_saves = 0
+        }
+        "ko-limit" => {
+            s.file = "x".repeat(16381)
+            s.keys = "\x0brksk\x08f\x13\x11"
+            s.expected = "갈" + s.file.as_str()
+            s.notice = "limit reached"
+        }
+        "ko-full" => {
+            s.file = "x".repeat(16382)
+            s.keys = "\x05\x0bd\x11"
+            s.expected = String.from(s.file.as_str())
+            s.expected_saves = 0
+            s.notice = "limit reached"
+        }
         "limit" => {
             s.file = "x".repeat(16384)
             s.keys = "!\x04y\x13\x11"
@@ -211,7 +305,10 @@ fn main() {
                 "no-input" => s.notice = "input stopped"
                 "small" => s.notice = "40 columns"
                 "binary" => { s.file = "a\0b"; s.notice = "ASCII" }
-                "non-ascii" => { s.file = "한글"; s.notice = "ASCII" }
+                "non-ascii" => { s.file = "é"; s.notice = "UTF-8" }
+                "truncated" => { s.file = "한\xed\x95"; s.notice = "UTF-8" }
+                "invalid-utf8" => { s.file = "\xea\xb0\x7f"; s.notice = "UTF-8" }
+                "bad-range" => { s.file = "\xed\x9e\xa4"; s.notice = "UTF-8" }
                 "bad-cr" => { s.file = "abc\r"; s.notice = "ASCII" }
                 "too-large" => { s.file = "x".repeat(16385); s.notice = "16 KiB" }
                 "open-error" => s.notice = "open file"

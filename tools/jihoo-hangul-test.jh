@@ -1,0 +1,50 @@
+import hangul
+
+fn stroke(before: u32, key: u8) -> u32 {
+    let (done, after) = hangul.compose(before, hangul.letter(key))
+    assert(done == 0 && after != 0, "premature commit")
+    assert(hangul.undo(after) == before, "backspace did not reverse the last stroke")
+    after
+}
+
+fn main() {
+    let leads = "rRseEfaqQtTdwWczxvg"
+    let vowels: [str; 21] = [
+        "k", "o", "i", "O", "j", "p", "u", "P", "h", "hk", "ho", "hl", "y", "n", "nj", "np", "nl", "b", "m", "ml", "l"
+    ]
+    let tails: [str; 28] = [
+        "", "r", "R", "rt", "s", "sw", "sg", "e", "f", "fr", "fa", "fq", "ft", "fx",
+        "fv", "fg", "a", "q", "qt", "t", "T", "d", "w", "c", "z", "x", "v", "g"
+    ]
+    var expected: u32 = 0xac00
+    for key in leads {
+        let lead = stroke(0, key)
+        for vowel in vowels {
+            var base = lead
+            for key in vowel { base = stroke(base, key) }
+            for tail in tails {
+                var full = base
+                var prior = base
+                for key in tail { prior = full; full = stroke(full, key) }
+                assert(full == expected, "Dubeolsik syllable order")
+                if tail.len != 0 {
+                    let (done, next) = hangul.compose(full, hangul.letter('k'))
+                    let carried = stroke(0, tail[tail.len - 1])
+                    assert(done == prior && next == stroke(carried, 'k'), "final consonant carry")
+                }
+                expected += 1
+            }
+        }
+    }
+    assert(expected == 0xd7a4, "modern syllable count")
+    for code in 0..65536 {
+        let bytes = hangul.encode(code as u32)
+        let allowed = (code >= 0x3131 && code <= 0x3163) || (code >= 0xac00 && code <= 0xd7a3)
+        assert(hangul.decode(bytes[0..3]) == (if allowed { code as u32 } else { 0 }), "UTF-8 range")
+    }
+    for key in 0..256 {
+        let ascii = (key >= 65 && key <= 90) || (key >= 97 && key <= 122)
+        assert((hangul.letter(key as u8) != 0) == ascii, "non-letter changed input mode")
+    }
+    println("Dubeolsik input passed all 11,172 syllables, carry, undo and UTF-8 range checks")
+}

@@ -1,0 +1,104 @@
+// Each supported Hangul syllable or compatibility jamo is three UTF-8 bytes.
+pub fn decode(bytes: [u8]) -> u32 {
+    if bytes.len < 3 || bytes[0] & 0xf0 != 0xe0 ||
+        bytes[1] & 0xc0 != 0x80 || bytes[2] & 0xc0 != 0x80 { return 0 }
+    let value = ((bytes[0] as u32 & 15) << 12) | ((bytes[1] as u32 & 63) << 6) | (bytes[2] as u32 & 63)
+    if (value >= 0xac00 && value <= 0xd7a3) || (value >= 0x3131 && value <= 0x3163) { value } else { 0 }
+}
+
+pub fn encode(value: u32) -> [u8; 3] {
+    [0xe0 | (value >> 12) as u8, 0x80 | ((value >> 6) as u8 & 63), 0x80 | (value as u8 & 63)]
+}
+
+const LETTERS: str = "ㅁㅠㅊㅇㄷㄹㅎㅗㅑㅓㅏㅣㅡㅜㅐㅔㅂㄱㄴㅅㅕㅍㅈㅌㅛㅋ"
+const LEADS: str = "ㄱㄲㄴㄷㄸㄹㅁㅂㅃㅅㅆㅇㅈㅉㅊㅋㅌㅍㅎ"
+const TAILS: str = "ㄱㄲㄳㄴㄵㄶㄷㄹㄺㄻㄼㄽㄾㄿㅀㅁㅂㅄㅅㅆㅇㅈㅊㅋㅌㅍㅎ"
+// Two source jamo followed by the combined jamo, separated by spaces.
+const PAIRS: str = "ㄱㅅㄳ ㄴㅈㄵ ㄴㅎㄶ ㄹㄱㄺ ㄹㅁㄻ ㄹㅂㄼ ㄹㅅㄽ ㄹㅌㄾ ㄹㅍㄿ ㄹㅎㅀ ㅂㅅㅄ ㅗㅏㅘ ㅗㅐㅙ ㅗㅣㅚ ㅜㅓㅝ ㅜㅔㅞ ㅜㅣㅟ ㅡㅣㅢ"
+
+fn at(text: str, index: i64) -> u32 { decode(text.as_bytes()[index * 3..index * 3 + 3]) }
+
+pub fn letter(key: u8) -> u32 {
+    if key >= 'a' && key <= 'z' { return at(LETTERS, (key - 'a') as i64) }
+    if key < 'A' || key > 'Z' { return 0 }
+    match key {
+        'R' => 0x3132, 'E' => 0x3138, 'Q' => 0x3143, 'T' => 0x3146,
+        'W' => 0x3149, 'O' => 0x3152, 'P' => 0x3156,
+        _ => at(LETTERS, (key - 'A') as i64)
+    }
+}
+
+fn join(a: u32, b: u32) -> u32 {
+    for i in 0..18 {
+        let pair = PAIRS[i * 10..i * 10 + 9]
+        if at(pair, 0) == a && at(pair, 1) == b { return at(pair, 2) }
+    }
+    0
+}
+
+fn split(value: u32) -> (u32, u32) {
+    for i in 0..18 {
+        let pair = PAIRS[i * 10..i * 10 + 9]
+        if at(pair, 2) == value { return (at(pair, 0), at(pair, 1)) }
+    }
+    (0, value)
+}
+
+fn syllable(lead: u32, vowel: u32) -> u32 {
+    for i in 0..19 {
+        if at(LEADS, i) == lead { return 0xac00 + (i as u32 * 21 + vowel - 0x314f) * 28 }
+    }
+    0
+}
+
+fn final_index(value: u32) -> u32 {
+    for i in 0..27 {
+        if at(TAILS, i) == value { return i as u32 + 1 }
+    }
+    0
+}
+
+// Return the committed character and the next active one. A vowel after a
+// final consonant moves the last component to the following syllable.
+pub fn compose(active: u32, value: u32) -> (u32, u32) {
+    if active == 0 { return (0, value) }
+    let vowel = value >= 0x314f
+    if active < 0xac00 {
+        if active < 0x314f && vowel {
+            let (left, right) = split(active)
+            return (left, syllable(right, value))
+        }
+        let combined = join(active, value)
+        if combined != 0 { return (0, combined) }
+        return (active, value)
+    }
+    let tail = (active - 0xac00) % 28
+    let base = active - tail
+    if vowel {
+        if tail != 0 {
+            let (left, right) = split(at(TAILS, tail as i64 - 1))
+            return (base + final_index(left), syllable(right, value))
+        }
+        let middle = 0x314f + (active - 0xac00) / 28 % 21
+        let combined = join(middle, value)
+        if combined != 0 { return (0, base + (combined - middle) * 28) }
+    } else {
+        let combined = if tail == 0 { value } else { join(at(TAILS, tail as i64 - 1), value) }
+        let index = final_index(combined)
+        if index != 0 { return (0, base + index) }
+    }
+    (active, value)
+}
+
+pub fn undo(active: u32) -> u32 {
+    if active < 0xac00 { return split(active).0 }
+    let tail = (active - 0xac00) % 28
+    if tail != 0 {
+        let left = split(at(TAILS, tail as i64 - 1)).0
+        return active - tail + final_index(left)
+    }
+    let middle = 0x314f + (active - 0xac00) / 28 % 21
+    let left = split(middle).0
+    if left != 0 { return active - (middle - left) * 28 }
+    at(LEADS, ((active - 0xac00) / (21 * 28)) as i64)
+}
