@@ -17,6 +17,54 @@ Both options are independent. Omit `KAGUYA_BUSYBOX` for a Jihoo-only setup. The 
 
 To add just the compiler to a prepared disk, run `bash tools/install-jihoo.sh target/work.img`. It uses `JIHOO_BIN` and the compiler sources in `JIHOO_SOURCE` (default `../jihoo2`). It builds a freestanding Linux executable using tinyasm and links it with `ld.lld` in the private high user address range. It installs the x86_64 library modules under `/lib`, including the freestanding implementation of `os_thread` under the shorter fallback name `os_thread.jh`.
 
+## Rebuild Jihoo inside kaguyaOS
+
+Start in the [development shell](../README.md#build-and-run) with a Jihoo checkout whose built-in linker supports `JIHOO_ELF_BASE`. Use the same checkout for the host compiler and the guest sources. Leave `KAGUYA_DISK_IMAGE` unset to keep this work separate from other projects.
+
+```sh
+unset KAGUYA_DISK_IMAGE
+KAGUYA_JIHOO=selfhost ./run.sh
+```
+
+On first boot the host creates `target/selfhost/nvme.img` with the seed compiler `/jihoo`, the Jihoo modules under `/compiler`, and the library and examples under `/lib`. Subsequent boots reuse this disk. To refresh installed files from the host, shut down and run `KAGUYA_JIHOO=selfhost ./build_insert_run.sh`. This overwrites matching paths, including local edits to the installed sources.
+
+The default for this build is 1 GiB of guest RAM. With access to `/dev/kvm`, use `KAGUYA_JIHOO=selfhost KAGUYA_CPU=host ./run.sh -accel kvm` to speed up compilation. The default 256 MiB for an ordinary boot is too small for the compiler to rebuild itself.
+
+At the guest prompt, start in `/` and use fresh output names. The seed builds `jihoo2`, then `jihoo2` builds `jihoo3` from the same sources. Both commands disable the compiler cache.
+
+```text
+jihoo build --no-cache --freestanding --release compiler/main.jh -o jihoo2
+./jihoo2 build --no-cache --freestanding --release compiler/main.jh -o jihoo3
+./jihoo3 --version
+./jihoo3 build --freestanding lib/compare.jh -o compare
+./compare jihoo2 jihoo3
+./jihoo3 build --freestanding lib/hello.jh -o hello
+./hello kaguyaOS
+sync
+shutdown
+```
+
+All three compilers run as static x86_64 Linux ELF programs on the kaguyaOS kernel. The host uses `ld.lld` for the seed. Both guest builds use Jihoo's built-in tinyasm linker at `0x400000000000`, where the full compiler fits in private user memory. They need no external linker, BusyBox or network connection in the guest.
+
+The [comparison program](../examples/compare.jh) checks all bytes before printing the size and SHA-256 digest. Look for `Identical files` and `Hello, kaguyaOS!`. The digest can change when the sources change. Boot the same disk again and run `./compare jihoo2 jihoo3` and `./hello again` to verify persistence.
+
+![The kaguyaOS shell compiling Jihoo twice, comparing the executables and running the greeting](screenshots/selfhost.png)
+
+### Use the guest-built compiler on the Linux host
+
+After a persistent build in `/` and a clean shutdown, you can use `jihoo3` to compile kaguyaOS itself on x86_64 Linux. Run these commands from the kaguyaOS checkout with the same Jihoo library. The host still supplies the assembly tools and linker for the OS build.
+
+```sh
+work=$(mktemp -d)
+tool=target/jihoo-tools/kef-tool
+"$tool" extract target/selfhost/nvme.img jihoo2 "$work/jihoo2"
+"$tool" extract target/selfhost/nvme.img jihoo3 "$work/jihoo3"
+cmp "$work/jihoo2" "$work/jihoo3"
+sha256sum "$work/jihoo3"
+chmod u+x "$work/jihoo3"
+JIHOO_BIN="$work/jihoo3" JIHOO_PATH="$(realpath ../jihoo2/lib)" JIHOO_CACHE_DIR="$work/cache" ./build.sh
+```
+
 ## Everyday commands
 
 Try these commands in the guest with the compiler installed.
@@ -94,3 +142,15 @@ python3 tools/gpu-smoke.py --disk-image target/rust-free-check/nvme.img \
 ```
 
 The checks use USB input and a temporary QEMU disk snapshot. The editor and compiler checks reset the guest inside that snapshot and reopen saved data. The network checks use a local HTTP fixture. Use `--command 'ls -1'` to capture other shell interactions in the serial log.
+
+To run the compiler rebuild on its own, prepare the separate disk once and boot a disposable snapshot. If you already prepared it with `KAGUYA_JIHOO=selfhost ./run.sh`, shut down and run just the last command.
+
+```sh
+unset KAGUYA_DISK_IMAGE
+./build.sh
+./user/build.sh
+KAGUYA_JIHOO=selfhost ./user/insert.sh
+python3 tools/gpu-smoke.py --selfhost --shutdown
+```
+
+Add `--kvm` for hardware acceleration or `--disk-image PATH` to test another prepared disk. The test needs an unused `/qa-selfhost` directory name. It builds both compilers there, checks that the comparison detects a different executable, resets the VM and verifies the original size, digest and greeting. The base image stays unchanged.

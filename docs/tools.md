@@ -14,6 +14,7 @@ The tested compiler is Jihoo 0.6.0 with tinyasm. Scripts use `JIHOO_BIN` when se
 | `./user/insert.sh` | Install the programs on the disk selected by `KAGUYA_DISK_IMAGE` (default `nvme.img`). Stop QEMU first. |
 | `./build.sh` | Build the EFI image in `target/kaguya/os.efi` and copy it to `esp/EFI/BOOT/BOOTX64.EFI`. |
 | `./run.sh` | Rebuild the kernel, prepare native programs if the disk is missing, then start QEMU. Existing disks keep their installed programs. |
+| `KAGUYA_JIHOO=selfhost ./run.sh` | [Rebuild Jihoo in the guest](linux.md#rebuild-jihoo-inside-kaguyaos). The default disk becomes `target/selfhost/nvme.img` and includes the compiler sources on first use. |
 | `./build_insert_run.sh` | Rebuild and install the programs, then run the normal kernel build and boot. |
 | `./tools/build-usb-workspace.sh [SECTORS]` | Create a new [USB workspace image](hardware/usb-workspace.md) as a sparse file with an EFI menu and two GPT partitions. Requires mtools and util-linux. |
 | `python3 tools/usb-workspace-smoke.py` | Test the image in disposable QEMU processes with a USB keyboard, a boot drive and an unused NVMe disk. |
@@ -26,6 +27,7 @@ The default machine has two CPUs, 256 MiB of RAM, VirtIO VGA, NVMe, an xHCI USB 
 | Setting | Effect |
 |---|---|
 | `KAGUYA_CPUS=4` | Boot four virtual CPUs |
+| `KAGUYA_MEMORY=1024` | Give QEMU 1 GiB of RAM. This is the default for the self-hosting profile. |
 | `KAGUYA_CPU=qemu64,+rdrand` | Select the default CPU model with RDRAND for Linux programs |
 | `GPU=gop` | Present standard VGA hardware to exercise GOP fallback |
 | `KAGUYA_SERIAL=file:serial.log` | Save serial output to a file. The default is stdio. |

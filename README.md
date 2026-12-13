@@ -31,11 +31,24 @@ Type `shutdown` to power off. Use `./run.sh` for later boots. It rebuilds the ke
 |---|---|
 | `./build_insert_run.sh` | Eight native KEFs including the shell, editor, file utilities, ping and wget |
 | `KAGUYA_JIHOO=1 ./build_insert_run.sh` | Native programs plus the compiler, library and example from the local checkout |
-| `KAGUYA_JIHOO=1 KAGUYA_BUSYBOX=/path/to/busybox ./build_insert_run.sh` | Both of the above plus a static x86_64 Linux BusyBox supplied by you |
+| `KAGUYA_JIHOO=selfhost ./run.sh` | A separate `target/selfhost/nvme.img` with native programs, the compiler, its source tree, library and examples |
+| `KAGUYA_JIHOO=1 KAGUYA_BUSYBOX=/path/to/busybox ./build_insert_run.sh` | Native programs, the compiler, library, example and a static x86_64 Linux BusyBox supplied by you |
 
-The two options work independently. To use another compiler checkout, set `JIHOO_SOURCE`. The scripts never download BusyBox. See [host tools and QEMU settings](docs/tools.md) for a manual setup, separate build steps and disk image commands.
+`KAGUYA_JIHOO` and `KAGUYA_BUSYBOX` work independently. To use another compiler checkout, set `JIHOO_SOURCE`. The scripts never download BusyBox. See [host tools and QEMU settings](docs/tools.md) for a manual setup, separate build steps and disk image commands.
 
 **Disk safety.** The installer creates a sparse 1 GiB `nvme.img` if missing. It refuses unrecognized images. Stop QEMU before changing the image from the host. Use `./run.sh -snapshot` to discard guest writes when the VM exits. The custom [KAGFAT16 layout](docs/tools.md#disk-image-tool) currently provides about 64 MiB of data space and 256 entries across all directories. Keep backups of important files.
+
+## Build the compiler inside kaguyaOS
+
+Use a Jihoo checkout with `JIHOO_ELF_BASE` support. Run `KAGUYA_JIHOO=selfhost ./run.sh` for each boot. It gives QEMU 1 GiB of RAM and prepares the separate disk on first use. At the guest prompt, build Jihoo from source and use the resulting compiler to repeat the build.
+
+```text
+jihoo build --no-cache --freestanding --release compiler/main.jh -o jihoo2
+./jihoo2 build --no-cache --freestanding --release compiler/main.jh -o jihoo3
+./jihoo3 --version
+```
+
+The [self-hosting guide](docs/linux.md#rebuild-jihoo-inside-kaguyaos) shows how to compare both executables byte for byte, compile a greeting and verify the saved files after reboot.
 
 ## Work inside kaguyaOS
 
