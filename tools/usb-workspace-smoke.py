@@ -1,0 +1,270 @@
+#!/usr/bin/env python3
+"""Boot a private USB image twice, then exercise the isolated and fallback modes."""
+import argparse
+from contextlib import contextmanager
+import hashlib
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+BASE = ROOT / 'target/usb-workspace'
+TOOL = ROOT / 'target/jihoo-tools/kef-tool'
+MENU = 'Choose 1, 2 or 3'
+PROMPT = 'kaguya> '
+KEYS = {' ': 'spc', '/': 'slash', '.': 'dot', '-': 'minus', '>': 'shift-dot',
+        '|': 'shift-backslash', '\n': 'ret'}
+
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+class Session:
+    def __init__(self, process, stream, log):
+        self.process, self.stream, self.log = process, stream, log
+
+    def text(self):
+        return self.log.read_text(errors='replace')
+
+    def execute(self, name, **arguments):
+        data = json.dumps({'execute': name, 'arguments': arguments})
+        self.stream.write(data.encode() + b'\n')
+        while True:
+            reply = json.loads(self.stream.readline())
+            if 'error' in reply:
+                raise RuntimeError(reply['error'])
+            if 'return' in reply:
+                return reply['return']
+
+    def screen(self, name):
+        file = str(self.log.parent / f'{name}.png')
+        self.execute('screendump', filename=file, format='png')
+
+    def key(self, key):
+        self.execute('human-monitor-command', **{'command-line': f'sendkey {key} 35'})
+        time.sleep(.085)
+
+    def type(self, text):
+        for char in text:
+            self.key(KEYS.get(char, char))
+
+    def wait(self, marker, start=0, timeout=60):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            added = self.text()[start:]
+            if 'panic:' in added or 'EXCEPTION' in added:
+                break
+            if marker in added:
+                return added
+            if self.process.poll() is not None:
+                break
+            time.sleep(.08)
+        raise RuntimeError(f'Missing {marker!r} in {self.log}\n{self.text()[-1500:]}')
+
+    def command(self, command, expected='', marker=PROMPT, timeout=60):
+        start = len(self.text())
+        self.type(command + '\n')
+        reply = self.wait(marker, start, timeout)
+        require(expected in reply, f'{command!r} expected {expected!r}\n{reply}')
+        return reply
+
+    def shutdown(self, persistent=False):
+        output = self.command('shutdown', marker='Shutdown: requesting UEFI power off')
+        require(self.process.wait(timeout=15) == 0, 'Shutdown failed')
+        if persistent:
+            require('USB: cache synchronized before shutdown' in output, 'No USB flush')
+
+
+@contextmanager
+def guest(tmp, out, name, choice, reverse=False, extra=False):
+    log = out / f'{name}.log'
+    log.write_bytes(b'')
+    qmp = tmp / 'monitor.sock'
+    qmp.unlink(missing_ok=True)
+    disk_port, key_port = (7, 2) if reverse else (2, 7)
+    command = [
+        'qemu-system-x86_64', '-bios', os.environ['OVMF_BIOS'], '-cpu', 'qemu64,+rdrand',
+        '-m', '512', '-smp', '2', '-no-reboot', '-display', 'none', '-vga', 'none',
+        '-device', 'VGA,xres=2560,yres=1440,vgamem_mb=64', '-nic', 'none',
+        '-serial', f'file:{log}', '-qmp', f'unix:{qmp},server=on,wait=off',
+        '-device', 'qemu-xhci,id=xhci,p2=8,p3=0,msi=off,msix=off',
+        '-drive', f'file={tmp}/usb.img,format=raw,if=none,id=usbdisk',
+        '-device', f'usb-storage,bus=xhci.0,drive=usbdisk,port={disk_port},bootindex=1',
+        '-device', 'usb-mouse,bus=xhci.0,port=6',
+        '-device', f'usb-kbd,bus=xhci.0,port={key_port}',
+        '-drive', f'file={tmp}/internal.img,format=raw,if=none,id=internal',
+        '-device', 'nvme,drive=internal,serial=must-stay-unused',
+    ]
+    if extra:
+        command += ['-drive', f'file={tmp}/extra.img,format=raw,if=none,id=extra',
+                    '-device', 'usb-storage,bus=xhci.0,drive=extra,port=8']
+    with (out / f'{name}-qemu.log').open('w') as messages:
+        process = subprocess.Popen(command, stdout=messages, stderr=messages)
+        try:
+            deadline = time.monotonic() + 20
+            while not qmp.exists():
+                if process.poll() is not None or time.monotonic() >= deadline:
+                    raise RuntimeError(f'QEMU failed to start. See {messages.name}')
+                time.sleep(.05)
+            with socket.socket(socket.AF_UNIX) as connection:
+                connection.settimeout(10)
+                connection.connect(str(qmp))
+                with connection.makefile('rwb', buffering=0) as stream:
+                    json.loads(stream.readline())
+                    vm = Session(process, stream, log)
+                    vm.execute('qmp_capabilities')
+                    vm.wait(MENU)
+                    if name == 'workspace':
+                        vm.screen('menu')
+                    vm.key(choice)
+                    vm.wait('HARDWARE TEST READY' if choice == '1' else PROMPT)
+                    yield vm
+                    for forbidden in ['NVMe: Init', 'jihoo NVMe boot', 'panic:', 'EXCEPTION', '[SMP] AP ']:
+                        require(forbidden not in vm.text(), f'{name}: unexpected {forbidden}')
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+
+
+def digest(path, offset=0, length=None):
+    result = hashlib.sha256()
+    with path.open('rb') as source:
+        source.seek(offset)
+        while length is None or length:
+            data = source.read(1024 * 1024 if length is None else min(length, 1024 * 1024))
+            if not data:
+                require(length is None, 'Unexpected short disk image')
+                break
+            result.update(data)
+            if length is not None:
+                length -= len(data)
+    return result.digest()
+
+
+def host(command, *args):
+    return subprocess.check_output([TOOL, command, *args], text=True)
+
+
+def workspace(tmp, out, files):
+    compiler = 'jihoo ' in files
+    with guest(tmp, out, 'workspace', '3') as vm:
+        for marker in ['USB: mounted boot drive KAGUYA', 'GOP: 2560 x 1440',
+                       'display: selected gop (2x)', 'USB workspace. Files persist']:
+            require(marker in vm.text(), f'Missing {marker!r}')
+        vm.screen('workspace')
+        vm.command('jogak status', 'net=none')
+        vm.command('cat welcome.txt', 'Welcome to your kaguyaOS USB workspace.')
+        vm.command('cd work')
+        vm.command('edit usb-note', marker='edit: Ctrl-S save, Ctrl-Q quit')
+        vm.type('saved on usb')
+        vm.key('ctrl-s')
+        time.sleep(.45)
+        vm.screen('editor')
+        start = len(vm.text())
+        vm.key('ctrl-q')
+        vm.wait(PROMPT, start)
+        vm.command('cat usb-note | cat > copied')
+        vm.command('cat copied', '\nsaved on usb')
+        if compiler:
+            vm.command('jihoo build --freestanding main.jh -o hello', '[elf] exit 0', timeout=120)
+            vm.command('./hello usb', 'Hello, usb!')
+        if 'busybox ' in files:
+            vm.command('ls -1 | sort', 'usb-note\n')
+            start = time.monotonic()
+            vm.command('sleep 1', '[elf] exit 0', timeout=10)
+            require(time.monotonic() - start >= 1.25, 'sleep returned without waiting')
+        vm.screen('development')
+        vm.shutdown(persistent=True)
+    disk = tmp / 'usb.img'
+    host('check-usb', disk)
+    host('extract-usb', disk, 'work/usb-note', tmp / 'note')
+    require((tmp / 'note').read_bytes() == b'saved on usb', 'Host extraction failed')
+    # Start a new QEMU process with the two root ports reversed.
+    with guest(tmp, out, 'reboot', '3', reverse=True) as vm:
+        require('USB: mounted boot drive KAGUYA' in vm.text(), 'USB remount failed')
+        vm.command('cat work/usb-note', '\nsaved on usb')
+        vm.command('cat work/copied', '\nsaved on usb')
+        if compiler:
+            vm.command('work/hello again', 'Hello, again!')
+        vm.screen('reboot')
+        vm.shutdown(persistent=True)
+    print('USB save, pipes, host extraction, cold reboot, reversed ports and clean shutdown passed', flush=True)
+
+
+def isolation(tmp, out, data_start, data_length):
+    disk = tmp / 'usb.img'
+    before = digest(disk, data_start, data_length)
+    with guest(tmp, out, 'diagnostic', '1') as vm:
+        require('xHCI:' not in vm.text(), 'Unexpected xHCI during diagnostic')
+        vm.screen('diagnostic')
+    with guest(tmp, out, 'temporary', '2') as vm:
+        require('Temporary RAM disk' in vm.text() and 'USB mass storage ready' not in vm.text(),
+                'Isolated shell accessed storage')
+        vm.command('write temp unsaved')
+        vm.shutdown()
+    with guest(tmp, out, 'multiple', '3', extra=True) as vm:
+        require('multiple USB disks' in vm.text() and 'Temporary RAM disk' in vm.text(),
+                'Second disk did not disable persistence')
+        vm.command('write temp unsaved')
+        vm.shutdown()
+    require(before == digest(disk, data_start, data_length), 'Isolated mode changed workspace')
+    # Damage a live chain on the disposable copy only. Boot must fail over to RAM.
+    with disk.open('r+b') as stream:
+        stream.seek(data_start + 512 + 4)
+        stream.write(b'\x02\x00')
+    before = digest(disk, data_start, data_length)
+    with guest(tmp, out, 'recovery', '3') as vm:
+        require('Temporary RAM disk' in vm.text() and 'USB: mounted boot drive' not in vm.text(),
+                'Bad FAT should disable persistence')
+        vm.command('write temp unsaved')
+        vm.screen('recovery')
+        vm.shutdown()
+    require(before == digest(disk, data_start, data_length), 'Recovery rewrote corrupt workspace')
+    print('Diagnostic, temporary shell, ambiguous USB and corrupt FAT stayed isolated', flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--image', type=Path, default=BASE / 'kaguya-usb.img')
+    parser.add_argument('--output', type=Path, default=BASE / 'smoke')
+    args = parser.parse_args()
+    image = args.image.resolve()
+    require(image.is_file(), 'Expected a regular USB image')
+    host('check-usb', image)
+    files = host('list-usb', image)
+    layout = json.loads(subprocess.check_output(['sfdisk', '--json', image]))['partitiontable']
+    data = layout['partitions'][1]
+    start, size = data['start'] * 512, data['size'] * 512
+    out = args.output.resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='kaguya-usb-') as folder:
+        tmp = Path(folder)
+        disk = tmp / 'usb.img'
+        subprocess.run(['cp', '--reflink=auto', '--sparse=always', image, disk], check=True)
+        for filename in ['internal.img', 'extra.img']:
+            with (tmp / filename).open('xb') as fake:
+                fake.write(b'untouched')
+                fake.truncate(16 * 1024 * 1024)
+        before = digest(tmp / 'internal.img')
+        workspace(tmp, out, files)
+        isolation(tmp, out, start, size)
+        for name in ['internal.img', 'extra.img']:
+            require(digest(tmp / name) == before, f'Unexpected write to {name}')
+        for offset, length in [(0, start), (image.stat().st_size - 33 * 512, 33 * 512)]:
+            require(digest(image, offset, length) == digest(disk, offset, length), 'GPT or ESP changed')
+    print(f'Boot files, GPT, second USB and NVMe unchanged. Logs and screenshots in {out}')
+
+
+if __name__ == '__main__':
+    main()
