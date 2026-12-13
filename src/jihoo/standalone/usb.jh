@@ -17,6 +17,8 @@ pub fn init(index: u64, workspace: bool) {
 }
 
 pub fn sectors() -> u64 { xhci.storage_sectors() }
+pub fn keyboard_ready() -> bool { xhci.keyboard_count() > 0 }
+pub fn storage_rejected() -> bool { xhci.storage_rejected() }
 
 // BOT commands and keyboard polling consume the same controller event ring.
 pub fn transfer(writing: bool, lba: u64, count: u32, bytes: *u8) -> i32 {

@@ -42,30 +42,34 @@ pub fn init_nvme() {
 fn usb_read(context: *u8, lba: u64, count: u32, output: *u8) -> i32 { usb.transfer(false, lba, count, output) }
 fn usb_write(context: *u8, lba: u64, count: u32, input: *u8) -> i32 { usb.transfer(true, lba, count, input) }
 
-pub fn init_usb(boot: Option([u8; 16])) -> bool {
-    let Some(guid) = boot else { runtime.output("USB: no direct GPT boot path\n"); return false }
+pub fn init_usb(boot: Option([u8; 16])) -> Result((), str) {
+    let Some(guid) = boot else { return Err("no direct GPT boot path") }
+    if usb.storage_rejected() { return Err("multiple or unsupported USB disks") }
+    if usb.sectors() == 0 { return Err("no usable USB disk on the keyboard controller") }
     let disk = fat.DataIo { context: null, read: usb_read, write: usb_write, clusters: 0 }
     let Some(partition) = usb_volume.open(disk, usb.sectors(), &guid[0]) else {
-        runtime.output("USB: no matching, valid KAGUYA partition on boot drive\n")
-        return false
+        return Err("no matching, valid KAGUYA partition on boot drive")
     }
     unsafe {
         PARTITION = partition
         let io = usb_cache.attach(&CACHE, usb_volume.io(&PARTITION))
         match usb_fs_check.verify(io) {
             Ok(()) => {}
-            Err(reason) => { runtime.output("USB: " + reason + "\n"); return false }
+            Err(reason) => {
+                runtime.output("USB: " + reason + "\n")
+                return Err("damaged or unreadable KAGFAT16 metadata")
+            }
         }
         let volume = filesystem.Volume.new(io)
-        let Ok(info) = volume.stat("/init.kef") else { runtime.output("USB: missing shell\n"); return false }
-        if info.2 || info.1 == 0 { runtime.output("USB: invalid shell\n"); return false }
+        let Ok(info) = volume.stat("/init.kef") else { return Err("missing shell") }
+        if info.2 || info.1 == 0 { return Err("invalid shell") }
         let pointer = mem.alloc(shared.Shared(kernel_sync.Spinlock(filesystem.Volume)), 1)
         write(pointer, shared.Shared.new(kernel_sync.Spinlock.new(volume)))
         VOLUME = pointer
         USB = true
     }
     runtime.output("USB: mounted boot drive KAGUYA partition at LBA " + partition.first.to_string().as_str() + "\n")
-    true
+    Ok(())
 }
 
 pub fn flush() -> bool {

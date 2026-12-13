@@ -164,17 +164,30 @@ pub fn run(stage: u32) -> i32 {
             if desktop { runtime.init_display(framebuffer, stride as u64, width as u64, height as u64, format) }
             if stage >= 5 { usb.init(jihoo_xhci_index(), workspace && boot.is_some()) }
             if polled { cpu.check_polled() } else { cpu.check() }
+            if workspace && !usb.keyboard_ready() {
+                usb.shutdown()
+                runtime.output("USB workspace stopped. No boot keyboard on the selected xHCI controller.\n")
+                runtime.output("Connect the keyboard and drive directly to the same controller, then reset.\n")
+                runtime.output("No filesystem mounted. Safe to power off.\n")
+                jihoo_halt()
+            }
+            let fallback = if workspace {
+                match storage.init_usb(boot) {
+                    Ok(()) => ""
+                    Err(reason) => { runtime.output("USB: " + reason + "\n"); reason }
+                }
+            } else { "" }
             if stage == 6 {
                 network.init()
                 storage.init_nvme()
-            } else if stage >= 3 && (!workspace || !storage.init_usb(boot)) {
+            } else if stage >= 3 && !storage.on_usb() {
                 storage.init_ram(workspace)
                 storage.check()
             }
             if stage >= 4 { executable.init(storage.temporary()) }
             if stage == 6 { smp.prepare(acpi) }
             if stage >= 2 && !polled { ring3.check() }
-            if stage >= 5 { scheduler.shell(polled) }
+            if stage >= 5 { scheduler.shell(polled, fallback) }
             if stage == 4 { scheduler.check() }
         }
         runtime.output("PCI/NVMe/USB/network/GPU drivers: NOT STARTED\n")

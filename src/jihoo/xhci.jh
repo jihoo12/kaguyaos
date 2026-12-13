@@ -308,7 +308,10 @@ fn describe(slot: u8) {
     unsafe {
         let buffer = CONTEXT.data as *u8
         mem_fill(buffer, 0, 4096)
-        if !control(slot, [0x80, 6, 0, 1, 0, 0, 18, 0], buffer as u64, 18, true) { return }
+        // A full-speed device can have a 64-byte EP0. Read only the first
+        // eight bytes until the controller knows its actual packet size.
+        if !control(slot, [0x80, 6, 0, 1, 0, 0, 8, 0], buffer as u64, 8, true) { return }
+        if buffer[0] != 18 || buffer[1] != 1 { return }
         let packet = buffer[7] as u32
         if packet != 8 && packet != 16 && packet != 32 && packet != 64 { return }
         if SPEEDS[slot as i64 - 1] == 1 && packet != 8 {
@@ -530,7 +533,8 @@ fn start(index: u64, probe_storage: bool) {
     }
 }
 
-pub fn keyboard_count() -> u64 { unsafe { if CONTEXT == null { 0 } else { CONTEXT.keyboards } } }
+pub fn keyboard_count() -> u64 { unsafe { if CONTEXT == null || CONTEXT.failed { 0 } else { CONTEXT.keyboards } } }
+pub fn storage_rejected() -> bool { unsafe { STORAGE.rejected } }
 pub fn has_key() -> bool { unsafe { KEYS.has_key() } }
 pub fn take_interrupt() -> bool { unsafe { KEYS.take_interrupt() } }
 pub fn get_key() -> Option(u8) { unsafe { KEYS.pop() } }

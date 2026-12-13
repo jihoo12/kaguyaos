@@ -46,6 +46,19 @@ class Session:
         file = str(self.log.parent / f'{name}.png')
         self.execute('screendump', filename=file, format='png')
 
+    def writes(self):
+        return {row['device']: row['stats']['wr_operations']
+                for row in self.execute('query-blockstats')
+                if row.get('device') in ('usbdisk', 'internal', 'extra')}
+
+    def check_writes(self, changed=False):
+        after = self.writes()
+        for device, count in self.before.items():
+            if device == 'usbdisk' and changed:
+                require(after[device] > count, 'Expected USB writes')
+            else:
+                require(after[device] == count, f'Unexpected write to {device} in {self.log}')
+
     def key(self, key):
         self.execute('human-monitor-command', **{'command-line': f'sendkey {key} 35'})
         time.sleep(.085)
@@ -74,7 +87,8 @@ class Session:
         require(expected in reply, f'{command!r} expected {expected!r}\n{reply}')
         return reply
 
-    def shutdown(self, persistent=False):
+    def shutdown(self, persistent=False, changed=False):
+        self.check_writes(changed)
         output = self.command('shutdown', marker='Shutdown: requesting UEFI power off')
         require(self.process.wait(timeout=15) == 0, 'Shutdown failed')
         if persistent:
@@ -82,7 +96,7 @@ class Session:
 
 
 @contextmanager
-def guest(tmp, out, name, choice, reverse=False, extra=False):
+def guest(tmp, out, name, choice, reverse=False, extra=False, split=False):
     log = out / f'{name}.log'
     log.write_bytes(b'')
     qmp = tmp / 'monitor.sock'
@@ -97,10 +111,13 @@ def guest(tmp, out, name, choice, reverse=False, extra=False):
         '-drive', f'file={tmp}/usb.img,format=raw,if=none,id=usbdisk',
         '-device', f'usb-storage,bus=xhci.0,drive=usbdisk,port={disk_port},bootindex=1',
         '-device', 'usb-mouse,bus=xhci.0,port=6',
-        '-device', f'usb-kbd,bus=xhci.0,port={key_port}',
         '-drive', f'file={tmp}/internal.img,format=raw,if=none,id=internal',
         '-device', 'nvme,drive=internal,serial=must-stay-unused',
     ]
+    if split:
+        command += ['-device', 'qemu-xhci,id=other,p2=8,p3=0,msi=off,msix=off']
+    controller = 'other' if split else 'xhci'
+    command += ['-device', f'usb-kbd,bus={controller}.0,port={key_port}']
     if extra:
         command += ['-drive', f'file={tmp}/extra.img,format=raw,if=none,id=extra',
                     '-device', 'usb-storage,bus=xhci.0,drive=extra,port=8']
@@ -120,10 +137,17 @@ def guest(tmp, out, name, choice, reverse=False, extra=False):
                     vm = Session(process, stream, log)
                     vm.execute('qmp_capabilities')
                     vm.wait(MENU)
+                    vm.before = vm.writes()
+                    devices = {'usbdisk', 'internal'} | ({'extra'} if extra else set())
+                    require(set(vm.before) == devices, f'Missing disk stats {vm.before}')
                     if name == 'workspace':
                         vm.screen('menu')
                     vm.key(choice)
-                    vm.wait('HARDWARE TEST READY' if choice == '1' else PROMPT)
+                    if split:
+                        vm.wait('No filesystem mounted. Safe to power off.')
+                    else:
+                        vm.wait('HARDWARE TEST READY' if choice == '1' else PROMPT)
+                    vm.check_writes()
                     yield vm
                     for forbidden in ['NVMe: Init', 'jihoo NVMe boot', 'panic:', 'EXCEPTION', '[SMP] AP ']:
                         require(forbidden not in vm.text(), f'{name}: unexpected {forbidden}')
@@ -158,16 +182,20 @@ def host(command, *args):
 
 def workspace(tmp, out, files):
     compiler = 'jihoo ' in files
+    note = 'saved on usb\n안녕하세요 한글'
     with guest(tmp, out, 'workspace', '3') as vm:
         for marker in ['USB: mounted boot drive KAGUYA', 'GOP: 2560 x 1440',
                        'display: selected gop (2x)', 'USB workspace. Files persist']:
             require(marker in vm.text(), f'Missing {marker!r}')
         vm.screen('workspace')
         vm.command('jogak status', 'net=none')
+        vm.command('df', '\nusb  ')
         vm.command('cat welcome.txt', 'Welcome to your kaguyaOS USB workspace.')
         vm.command('cd work')
         vm.command('edit usb-note', marker='edit: Ctrl-S save, Ctrl-Q quit')
-        vm.type('saved on usb')
+        vm.type('saved on usb\n')
+        vm.key('ctrl-k')
+        vm.type('dkssudgktpdy gksrmf')
         vm.key('ctrl-s')
         time.sleep(.45)
         vm.screen('editor')
@@ -175,7 +203,7 @@ def workspace(tmp, out, files):
         vm.key('ctrl-q')
         vm.wait(PROMPT, start)
         vm.command('cat usb-note | cat > copied')
-        vm.command('cat copied', '\nsaved on usb')
+        vm.command('cat copied', '\n' + note)
         if compiler:
             vm.command('jihoo build --freestanding main.jh -o hello', '[elf] exit 0', timeout=120)
             vm.command('./hello usb', 'Hello, usb!')
@@ -184,22 +212,23 @@ def workspace(tmp, out, files):
             start = time.monotonic()
             vm.command('sleep 1', '[elf] exit 0', timeout=10)
             require(time.monotonic() - start >= 1.25, 'sleep returned without waiting')
+        vm.command('sync', 'Storage synchronized.')
         vm.screen('development')
-        vm.shutdown(persistent=True)
+        vm.shutdown(persistent=True, changed=True)
     disk = tmp / 'usb.img'
     host('check-usb', disk)
     host('extract-usb', disk, 'work/usb-note', tmp / 'note')
-    require((tmp / 'note').read_bytes() == b'saved on usb', 'Host extraction failed')
+    require((tmp / 'note').read_bytes() == note.encode(), 'Host extraction failed')
     # Start a new QEMU process with the two root ports reversed.
     with guest(tmp, out, 'reboot', '3', reverse=True) as vm:
         require('USB: mounted boot drive KAGUYA' in vm.text(), 'USB remount failed')
-        vm.command('cat work/usb-note', '\nsaved on usb')
-        vm.command('cat work/copied', '\nsaved on usb')
+        vm.command('cat work/usb-note', '\n' + note)
+        vm.command('cat work/copied', '\n' + note)
         if compiler:
             vm.command('work/hello again', 'Hello, again!')
         vm.screen('reboot')
         vm.shutdown(persistent=True)
-    print('USB save, pipes, host extraction, cold reboot, reversed ports and clean shutdown passed', flush=True)
+    print('Korean input, USB save, pipes, host extraction, cold reboot, reversed ports and clean shutdown passed', flush=True)
 
 
 def isolation(tmp, out, data_start, data_length):
@@ -208,13 +237,20 @@ def isolation(tmp, out, data_start, data_length):
     with guest(tmp, out, 'diagnostic', '1') as vm:
         require('xHCI:' not in vm.text(), 'Unexpected xHCI during diagnostic')
         vm.screen('diagnostic')
+    with guest(tmp, out, 'split', '3', split=True) as vm:
+        require('USB workspace stopped' in vm.text() and PROMPT not in vm.text(),
+                'Missing guidance for keyboard on a different controller')
+        vm.screen('split')
     with guest(tmp, out, 'temporary', '2') as vm:
         require('Temporary RAM disk' in vm.text() and 'USB mass storage ready' not in vm.text(),
                 'Isolated shell accessed storage')
         vm.command('write temp unsaved')
+        vm.command('df', '\nram  ')
+        vm.command('sync', 'RAM disk is temporary.')
         vm.shutdown()
     with guest(tmp, out, 'multiple', '3', extra=True) as vm:
-        require('multiple USB disks' in vm.text() and 'Temporary RAM disk' in vm.text(),
+        require('USB workspace unavailable: multiple or unsupported USB disks' in vm.text()
+                and 'Temporary RAM disk' in vm.text(),
                 'Second disk did not disable persistence')
         vm.command('write temp unsaved')
         vm.shutdown()
@@ -225,13 +261,14 @@ def isolation(tmp, out, data_start, data_length):
         stream.write(b'\x02\x00')
     before = digest(disk, data_start, data_length)
     with guest(tmp, out, 'recovery', '3') as vm:
-        require('Temporary RAM disk' in vm.text() and 'USB: mounted boot drive' not in vm.text(),
+        require('Temporary RAM disk' in vm.text() and 'USB workspace unavailable:' in vm.text()
+                and 'USB: mounted boot drive' not in vm.text(),
                 'Bad FAT should disable persistence')
         vm.command('write temp unsaved')
         vm.screen('recovery')
         vm.shutdown()
     require(before == digest(disk, data_start, data_length), 'Recovery rewrote corrupt workspace')
-    print('Diagnostic, temporary shell, ambiguous USB and corrupt FAT stayed isolated', flush=True)
+    print('Diagnostic, split controllers, temporary shell, ambiguous USB and corrupt FAT stayed isolated', flush=True)
 
 
 def main():

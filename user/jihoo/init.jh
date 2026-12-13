@@ -853,13 +853,19 @@ export fn kaguya_main(args: *u8, count: i64) -> never {
     os.call(9, 0, 0, 0, 0, 0)
     os.println("")
     os.println("  kaguyaOS 0.1.0    Jihoo shell")
-    if mode == "ram" {
+    if mode == "ram" || mode.starts_with("ram ") {
+        if mode.len > 4 {
+            os.print("  USB workspace unavailable: ")
+            os.println(mode[4..])
+            os.println("  USB files are untouched. Check the drive and ports before restarting.")
+        }
         os.println("  Temporary RAM disk. Files disappear on reboot.")
         os.println("  Try 'cat welcome.txt' or 'ls' to get started.")
     } else if mode == "nvme" || mode == "usb" {
         if mode == "usb" {
             os.println("  USB workspace. Files persist on this drive. Internal storage is off.")
-            os.println("  Use 'shutdown' before unplugging. Read 'cat welcome.txt' for examples.")
+            os.println("  Use 'df' for free space and 'sync' to flush. Type 'shutdown' before unplugging.")
+            os.println("  Read 'cat welcome.txt' for examples. Ctrl-K toggles Korean in the editor.")
         } else { os.println("  NVMe storage. Use 'shutdown' when you are done.") }
         if installed("/edit.kef") { os.println("  Try 'edit notes.txt' to create a note. Ctrl-S saves, Ctrl-Q quits.") }
         if installed("/jihoo") { os.println("  Try 'run lib/hello.jh' to compile and run the Jihoo example.") }
