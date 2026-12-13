@@ -1,8 +1,5 @@
 import fat
 
-const DIRECTORY = 65 * 512
-const METADATA = 81 * 512
-
 fn word(data: [u8], at: i64) -> i64 {
     data[at] as i64 | (data[at + 1] as i64 << 8)
 }
@@ -11,11 +8,12 @@ fn dword(data: [u8], at: i64) -> i64 {
     word(data, at) | (word(data, at + 2) << 16)
 }
 
-fn layout(data: [u8], clusters: i64) -> bool {
-    dword(data, 0) == 0x41543136 && dword(data, 4) == 0x4b414746 &&
+fn matches_header(data: [u8], clusters: i64, layout: fat.Layout) -> bool {
+    dword(data, 0) == (layout.magic() & 0xffffffff) as i64 && dword(data, 4) == (layout.magic() >> 32) as i64 &&
         word(data, 8) == 512 && dword(data, 10) == 8 && dword(data, 14) == 1 &&
-        dword(data, 18) == 64 && dword(data, 22) == 65 && dword(data, 26) == 16 &&
-        dword(data, 30) == 81 && dword(data, 34) == clusters && dword(data, 512) == 0xfffffff8
+        dword(data, 18) == layout.root_start() as i64 - 1 && dword(data, 22) == layout.root_start() as i64 &&
+        dword(data, 26) == layout.slots() as i64 / 16 && dword(data, 30) == layout.data_start() as i64 &&
+        dword(data, 34) == clusters && dword(data, 512) == 0xfffffff8
 }
 
 fn name_length(entry: [u8]) -> i64 {
@@ -32,9 +30,10 @@ fn name_length(entry: [u8]) -> i64 {
 
 fn rooted(entries: [u8], first: i64) -> bool {
     var parent = first
-    for _ in 0..256 {
+    let slots = entries.len / 32
+    for _ in 0..slots {
         if parent == 0 { return true }
-        if parent > 256 { return false }
+        if parent > slots { return false }
         let at = (parent - 1) * 32
         if entries[at + 28] != 2 { return false }
         parent = word(entries, at + 29)
@@ -45,20 +44,23 @@ fn rooted(entries: [u8], first: i64) -> bool {
 // This pre-mount pass never writes or follows pointers into data sectors.
 // Unreferenced allocations can remain after interrupted replacement. Leave
 // them allocated. Only complete, disjoint chains may back live files.
-pub fn verify(io: fat.DataIo) -> Result((), str) {
+fn verify_layout(io: fat.DataIo, sink layout: fat.Layout) -> Result((), str) {
     let clusters = io.clusters as i64
-    if clusters == 0 || clusters > 16382 || io.read as u64 == 0 { return Err("invalid KAGFAT16 device") }
-    var bytes = Vec(u8).filled(METADATA, 0)
-    for i in 0..81 {
+    if clusters == 0 || clusters > layout.max_clusters() as i64 || io.read as u64 == 0 {
+        return Err("invalid KAGFAT16 device")
+    }
+    let sectors = layout.data_start() as i64
+    var bytes = Vec(u8).filled(sectors * 512, 0)
+    for i in 0..sectors {
         if unsafe { io.read(io.context, i as u64, 1, &bytes[i * 512]) } != 0 {
             return Err("KAGFAT16 metadata read failed")
         }
     }
     let data = bytes.as_slice()
-    if !layout(data, clusters) { return Err("invalid KAGFAT16 layout") }
-    let entries = data[DIRECTORY..METADATA]
-    var owned: [u8; 2048] = [0; 2048]
-    for slot in 0..256 {
+    if !matches_header(data, clusters, layout) { return Err("invalid KAGFAT16 layout") }
+    let entries = data[layout.root_start() as i64 * 512..data.len]
+    var owned = Vec(u8).filled((clusters + 2 + 7) / 8, 0)
+    for slot in 0..layout.slots() as i64 {
         let entry = entries[slot * 32..slot * 32 + 32]
         let kind = entry[28]
         if kind == 0 { continue }
@@ -92,4 +94,13 @@ pub fn verify(io: fat.DataIo) -> Result((), str) {
         if cluster < 0xfff8 { return Err("file chain missing end marker") }
     }
     Ok(())
+}
+
+pub fn verify(io: fat.DataIo) -> Result((), str) {
+    verify_layout(io, fat.Layout.Legacy)
+}
+
+pub fn verify_large(io: fat.DataIo) -> Result((), str) {
+    if io.clusters as u64 != fat.Layout.Large.max_clusters() { return Err("invalid KAGFATLG device") }
+    verify_layout(io, fat.Layout.Large)
 }

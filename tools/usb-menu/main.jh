@@ -2,58 +2,6 @@
 import std.uefi
 import uefi_image
 
-const PATH_LIMIT = 4096
-
-// Replace the end of this ESP's device path with a File Path node and a new end.
-fn file_path(device: uefi.Handle, file: str, path: *u8) -> bool {
-    let source = uefi_image.path(device)
-    if source == null { return false }
-    unsafe {
-        var pos = 0
-        loop {
-            if pos + 4 > PATH_LIMIT { return false }
-            let length = source[pos + 2] as i64 | (source[pos + 3] as i64 << 8)
-            if length < 4 || pos + length > PATH_LIMIT { return false }
-            if source[pos] == 0x7f {
-                if pos == 0 || source[pos + 1] != 0xff || length != 4 { return false }
-                break
-            }
-            pos += length
-        }
-        let size = 4 + 2 * (file.len + 1)
-        if pos + size + 4 > PATH_LIMIT { return false }
-        mem_copy(path, source, pos)
-        path[pos] = 4
-        path[pos + 1] = 4
-        path[pos + 2] = size as u8
-        path[pos + 3] = (size >> 8) as u8
-        // The output is initially zero, including high bytes and the terminator.
-        for i in 0..file.len { path[pos + 4 + 2 * i] = file[i] }
-        mem_copy(path + pos + size, source + pos, 4)
-    }
-    true
-}
-
-fn launch(file: str) -> uefi.Status {
-    let device = uefi_image.device(uefi.image())
-    var path: [u8; PATH_LIMIT] = [0; PATH_LIMIT]
-    if device == null || !file_path(device, file, &path[0]) { return uefi.UNSUPPORTED }
-    unsafe {
-        let services = uefi.boot_services()
-        let load = services.load_image as fnptr(bool, uefi.Handle, *u8, *u8, u64, *uefi.Handle) -> uefi.Status
-        let start = services.start_image as fnptr(uefi.Handle, *u64, **u16) -> uefi.Status
-        let unload = services.unload_image as fnptr(uefi.Handle) -> uefi.Status
-        var child: uefi.Handle = null
-        let status = load(false, uefi.image(), &path[0], null, 0, &child)
-        if status != 0 || child == null || uefi_image.device(child) != device {
-            if child != null { unload(child) }
-            return if status != 0 { status } else { uefi.LOAD_ERROR }
-        }
-        var size: u64 = 0
-        start(child, &size, null)
-    }
-}
-
 fn show_menu(out: *uefi.TextOutput) {
     unsafe {
         out.set_attribute(out, 7)
@@ -96,7 +44,7 @@ fn main() -> i32 {
             _ => continue
         }
         println("\n  Loading " + file)
-        let status = launch(file)
+        let status = uefi_image.launch(file)
         show_menu(out)
         unsafe { out.set_attribute(out, 14) }
         if status == uefi.NOT_FOUND {

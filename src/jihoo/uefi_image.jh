@@ -8,7 +8,7 @@ struct LoadedImage {
     device: uefi.Handle
 }
 
-fn protocol(handle: uefi.Handle, guid: uefi.Guid) -> *u8 {
+pub fn protocol(handle: uefi.Handle, guid: uefi.Guid) -> *u8 {
     var result: *u8 = null
     unsafe {
         if handle == null || uefi.boot_services().handle_protocol(handle, &guid, &result) != 0 { return null }
@@ -26,4 +26,74 @@ pub fn device(image: uefi.Handle) -> uefi.Handle {
 pub fn path(device: uefi.Handle) -> *u8 {
     protocol(device, uefi.Guid { a: 0x09576e91, b: 0x6d3f, c: 0x11d2,
         d: [0x8e, 0x39, 0, 0xa0, 0xc9, 0x69, 0x72, 0x3b] })
+}
+
+const PATH_LIMIT = 4096
+
+// Replace the end of this ESP's device path with a File Path node and a new end.
+fn file_path(device: uefi.Handle, file: str, buffer: *u8) -> bool {
+    let source = path(device)
+    if source == null { return false }
+    unsafe {
+        var pos = 0
+        loop {
+            if pos + 4 > PATH_LIMIT { return false }
+            let length = source[pos + 2] as i64 | (source[pos + 3] as i64 << 8)
+            if length < 4 || pos + length > PATH_LIMIT { return false }
+            if source[pos] == 0x7f {
+                if pos == 0 || source[pos + 1] != 0xff || length != 4 { return false }
+                break
+            }
+            pos += length
+        }
+        let size = 4 + 2 * (file.len + 1)
+        if pos + size + 4 > PATH_LIMIT { return false }
+        mem_copy(buffer, source, pos)
+        buffer[pos] = 4
+        buffer[pos + 1] = 4
+        buffer[pos + 2] = size as u8
+        buffer[pos + 3] = (size >> 8) as u8
+        // The output is initially zero, including high bytes and the terminator.
+        for i in 0..file.len { buffer[pos + 4 + 2 * i] = file[i] }
+        mem_copy(buffer + pos + size, source + pos, 4)
+    }
+    true
+}
+
+fn load(expected: uefi.Handle, file: *u8, bytes: *u8, length: u64) -> Result(uefi.Handle, uefi.Status) {
+    unsafe {
+        let services = uefi.boot_services()
+        let load_image = services.load_image as fnptr(bool, uefi.Handle, *u8, *u8, u64, *uefi.Handle) -> uefi.Status
+        let unload = services.unload_image as fnptr(uefi.Handle) -> uefi.Status
+        var child: uefi.Handle = null
+        let status = load_image(false, uefi.image(), file, bytes, length, &child)
+        if status != 0 || child == null || (expected != null && device(child) != expected) {
+            if child != null { unload(child) }
+            return Err(if status != 0 { status } else { uefi.LOAD_ERROR })
+        }
+        Ok(child)
+    }
+}
+
+// LoadImage copies the image. Its caller may release the source before StartImage.
+pub unsafe fn load_buffer(bytes: *u8, length: u64) -> Result(uefi.Handle, uefi.Status) {
+    load(null, null, bytes, length)
+}
+
+pub fn start(child: uefi.Handle) -> uefi.Status {
+    unsafe {
+        let start_image = uefi.boot_services().start_image as fnptr(uefi.Handle, *u64, **u16) -> uefi.Status
+        var size: u64 = 0
+        start_image(child, &size, null)
+    }
+}
+
+pub fn launch(file: str) -> uefi.Status {
+    let esp = device(uefi.image())
+    var buffer: [u8; PATH_LIMIT] = [0; PATH_LIMIT]
+    if esp == null || !file_path(esp, file, &buffer[0]) { return uefi.UNSUPPORTED }
+    match load(esp, &buffer[0], null, 0) {
+        Ok(child) => start(child)
+        Err(status) => status
+    }
 }
