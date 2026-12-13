@@ -4,6 +4,13 @@ pub const USER_DATA: u16 = 0x1b
 pub const USER_CODE: u16 = 0x23
 pub const TSS_SELECTOR: u16 = 0x28
 
+pub export fn jihoo_syscall_star() -> u64 {
+    // Supply RPL 3 in the SYSRET base too. AMD can retain these bits
+    // in SS, which a later IRETQ checks when returning from a fault.
+    let base = (USER_CODE as u64) - 16
+    (base << 48) | ((KERNEL_CODE as u64) << 32)
+}
+
 unsafe fn store16(bytes: *u8, value: u16) {
     bytes[0] = value as u8
     bytes[1] = (value >> 8) as u8

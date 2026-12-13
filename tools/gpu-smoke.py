@@ -19,6 +19,7 @@ import time
 parser = argparse.ArgumentParser()
 parser.add_argument('--shutdown', action='store_true', help='Type shutdown and require guest-initiated QEMU power off')
 parser.add_argument('--cpus', type=int, default=2, choices=range(1, 65), help='Number of emulated CPUs')
+parser.add_argument('--kvm', action='store_true', help='Use KVM with the host CPU for this guest')
 parser.add_argument('--require-smp', action='store_true', help='Require all CPUs online and AP context switches before shutdown')
 parser.add_argument('--abi', action='store_true', help='Run verify.kef compatibility, shared-thread and timer-preemption checks')
 parser.add_argument('--command', action='append', default=[], help='Run a shell command in the snapshot and print its serial output (repeatable)')
@@ -178,9 +179,12 @@ with ExitStack() as resources, tempfile.TemporaryDirectory(prefix='kaguya-qmp-')
                '-qmp', f'unix:{qmp},server=on,wait=off', *gpu]
     if not (args.editor or args.jihoo):
         command.append('-no-reboot')
+    if args.kvm:
+        command += ['-accel', 'kvm', '-cpu', 'host']
+    elif not isolated:
+        command += ['-cpu', os.environ.get('KAGUYA_CPU', 'qemu64,+rdrand')]
     if not isolated:
         command += [
-               '-cpu', os.environ.get('KAGUYA_CPU', 'qemu64,+rdrand'),
                '-drive', f'file={args.disk_image.resolve() if args.disk_image else root / "nvme.img"},if=none,id=nvm,format=raw',
                '-device', 'nvme,serial=deadbeef,drive=nvm',
                '-device', 'qemu-xhci,id=xhci,msi=off,msix=off', '-device', 'usb-kbd,bus=xhci.0',

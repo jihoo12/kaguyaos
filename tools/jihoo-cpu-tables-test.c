@@ -8,6 +8,7 @@ extern void jihoo_table_pointer(uint8_t *, uint64_t, uint16_t);
 extern void jihoo_tss_stack(uint8_t *, uint64_t);
 extern void jihoo_gdt_build(uint8_t *, uint8_t *, uint64_t);
 extern void jihoo_idt_gate(uint8_t *, uint64_t, uint8_t);
+extern uint64_t jihoo_syscall_star(void);
 void kaguya_kernel_panic(const void *p, uint64_t n) { fwrite(p, 1, n, stderr); abort(); }
 static uint64_t read_le(const uint8_t *p, unsigned n) {
     uint64_t result = 0;
@@ -24,6 +25,10 @@ int main(void) {
     const uint64_t segments[] = {0, 0x00af9a000000ffff, 0x00cf92000000ffff,
                                   0x00cff2000000ffff, 0x00affa000000ffff};
     for (unsigned i = 0; i < 5; i++) assert(read_le(gdt + 1 + 8*i, 8) == segments[i]);
+    const uint64_t star = jihoo_syscall_star();
+    const uint16_t kernel = star >> 32, user = star >> 48;
+    assert(kernel == 0x08 && kernel + 8 == 0x10);
+    assert(user + 8 == 0x1b && user + 16 == 0x23);
     uint8_t *d = gdt + 1 + 40;
     uint64_t base = read_le(d+2, 3) | read_le(d+7, 1) << 24 | read_le(d+8, 4) << 32;
     assert(base == (uintptr_t)(tss+1) && read_le(d, 2) == 103 && d[5] == 0x89 && d[6] == 0);

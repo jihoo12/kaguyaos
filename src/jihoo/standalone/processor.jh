@@ -1,5 +1,6 @@
 import cpu
 import cpu_state
+import cpu_tables
 
 pub extern fn jihoo_read_msr(msr: u32) -> u64
 pub extern fn jihoo_write_msr(msr: u32, value: u64)
@@ -23,7 +24,7 @@ pub fn init(index: u64, stack: u64) {
         jihoo_write_msr(0xc0000102, 0)
         cpu.set_kernel_stack(index, stack)
         jihoo_write_msr(0xc0000080, jihoo_read_msr(0xc0000080) | 0x801)
-        jihoo_write_msr(0xc0000081, 0x0010000800000000)
+        jihoo_write_msr(0xc0000081, cpu_tables.jihoo_syscall_star())
         jihoo_write_msr(0xc0000082, jihoo_syscall_address())
         jihoo_write_msr(0xc0000084, 0x700)
     }
