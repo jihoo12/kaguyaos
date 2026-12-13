@@ -13,3 +13,4 @@ qemu.log
 .cargo
 .codex
 .agents
+__pycache__/

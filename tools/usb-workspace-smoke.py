@@ -4,16 +4,14 @@ import argparse
 from contextlib import contextmanager
 import hashlib
 import json
-import os
 from pathlib import Path
 import socket
 import subprocess
 import tempfile
 import time
 
-ROOT = Path(__file__).resolve().parents[1]
-BASE = ROOT / 'target/usb-workspace'
-TOOL = ROOT / 'target/jihoo-tools/kef-tool'
+from usb_vm import BASE, TOOL, machine
+
 MENU = 'Choose 1, 2 or 3'
 PROMPT = 'kaguya> '
 KEYS = {' ': 'spc', '/': 'slash', '.': 'dot', '-': 'minus', '>': 'shift-dot',
@@ -96,36 +94,17 @@ class Session:
 
 
 @contextmanager
-def guest(tmp, out, name, choice, reverse=False, extra=False, split=False, large=False):
+def guest(tmp, out, name, choice, reverse=False, extra=False, split=False, large=False, kvm=False):
     log = out / f'{name}.log'
     log.write_bytes(b'')
     qmp = tmp / 'monitor.sock'
     qmp.unlink(missing_ok=True)
-    disk_port, key_port = (7, 2) if reverse else (2, 7)
-    command = [
-        'qemu-system-x86_64', '-bios', os.environ['OVMF_BIOS'],
-        '-cpu', 'max' if large else 'qemu64,+rdrand',
-        '-m', '32G' if large else '512', '-smp', '12' if large else '2',
-        '-no-reboot', '-display', 'none', '-vga', 'none',
-        '-device', 'VGA,xres=2560,yres=1440,vgamem_mb=64', '-nic', 'none',
-        '-serial', f'file:{log}', '-qmp', f'unix:{qmp},server=on,wait=off',
-        '-device', 'qemu-xhci,id=xhci,p2=8,p3=0,msi=off,msix=off',
-        '-drive', f'file={tmp}/usb.img,format=raw,if=none,id=usbdisk',
-        '-device', f'usb-storage,bus=xhci.0,drive=usbdisk,port={disk_port},bootindex=1,removable=on',
-        '-device', 'usb-mouse,bus=xhci.0,port=6',
+    command = machine(tmp / 'usb.img', reverse=reverse, split=split, large=large, kvm=kvm, qhd=True)
+    command += [
+        '-display', 'none', '-serial', f'file:{log}', '-qmp', f'unix:{qmp},server=on,wait=off',
         '-drive', f'file={tmp}/internal.img,format=raw,if=none,id=internal',
         '-device', 'nvme,drive=internal,serial=must-stay-unused',
     ]
-    if split:
-        command += ['-device', 'qemu-xhci,id=other,p2=8,p3=0,msi=off,msix=off']
-    controller = 'other' if split else 'xhci'
-    if large:
-        # The later root port advertises another boot keyboard, as some
-        # mouse receivers do. Send monitor input to the primary keyboard.
-        command += ['-machine', 'q35', '-device', 'usb-kbd,bus=xhci.0,port=8']
-        for index in range(1, 4):
-            command += ['-device', f'qemu-xhci,id=spare{index},p2=2,p3=2']
-    command += ['-device', f'usb-kbd,bus={controller}.0,port={key_port}']
     if extra:
         command += ['-drive', f'file={tmp}/extra.img,format=raw,if=none,id=extra',
                     '-device', 'usb-storage,bus=xhci.0,drive=extra,port=8']
@@ -188,10 +167,10 @@ def host(command, *args):
     return subprocess.check_output([TOOL, command, *args], text=True)
 
 
-def workspace(tmp, out, files, large):
+def workspace(tmp, out, files, large, kvm):
     compiler = 'jihoo ' in files
     note = 'saved on usb\n안녕하세요 한글'
-    with guest(tmp, out, 'workspace', '3', large=large) as vm:
+    with guest(tmp, out, 'workspace', '3', large=large, kvm=kvm) as vm:
         for marker in ['USB: mounted boot drive KAGUYA', 'GOP: 2560 x 1440',
                        'display: selected gop (2x)', 'USB workspace. Files persist']:
             require(marker in vm.text(), f'Missing {marker!r}')
@@ -228,7 +207,7 @@ def workspace(tmp, out, files, large):
     host('extract-usb', disk, 'work/usb-note', tmp / 'note')
     require((tmp / 'note').read_bytes() == note.encode(), 'Host extraction failed')
     # Start a new QEMU process with the two root ports reversed.
-    with guest(tmp, out, 'reboot', '3', reverse=True, large=large) as vm:
+    with guest(tmp, out, 'reboot', '3', reverse=True, large=large, kvm=kvm) as vm:
         require('USB: mounted boot drive KAGUYA' in vm.text(), 'USB remount failed')
         vm.command('cat work/usb-note', '\n' + note)
         vm.command('cat work/copied', '\n' + note)
@@ -239,24 +218,24 @@ def workspace(tmp, out, files, large):
     print('Korean input, USB save, pipes, host extraction, cold reboot, reversed ports and clean shutdown passed', flush=True)
 
 
-def isolation(tmp, out, data_start, data_length):
+def isolation(tmp, out, data_start, data_length, kvm):
     disk = tmp / 'usb.img'
     before = digest(disk, data_start, data_length)
-    with guest(tmp, out, 'diagnostic', '1') as vm:
+    with guest(tmp, out, 'diagnostic', '1', kvm=kvm) as vm:
         require('xHCI:' not in vm.text(), 'Unexpected xHCI during diagnostic')
         vm.screen('diagnostic')
-    with guest(tmp, out, 'split', '3', split=True) as vm:
+    with guest(tmp, out, 'split', '3', split=True, kvm=kvm) as vm:
         require('USB workspace stopped' in vm.text() and PROMPT not in vm.text(),
                 'Missing guidance for keyboard on a different controller')
         vm.screen('split')
-    with guest(tmp, out, 'temporary', '2') as vm:
+    with guest(tmp, out, 'temporary', '2', kvm=kvm) as vm:
         require('Temporary RAM disk' in vm.text() and 'USB mass storage ready' not in vm.text(),
                 'Isolated shell accessed storage')
         vm.command('write temp unsaved')
         vm.command('df', '\nram  ')
         vm.command('sync', 'RAM disk is temporary.')
         vm.shutdown()
-    with guest(tmp, out, 'multiple', '3', extra=True) as vm:
+    with guest(tmp, out, 'multiple', '3', extra=True, kvm=kvm) as vm:
         require('USB workspace unavailable: multiple or unsupported USB disks' in vm.text()
                 and 'Temporary RAM disk' in vm.text(),
                 'Second disk did not disable persistence')
@@ -275,7 +254,7 @@ def isolation(tmp, out, data_start, data_length):
         require(stream.read(3) == b'KEF', 'Expected a KEF in the shell cluster')
         stream.seek(offset)
         stream.write(b'X')
-    with guest(tmp, out, 'broken-shell', '3') as vm:
+    with guest(tmp, out, 'broken-shell', '3', kvm=kvm) as vm:
         require('USB workspace unavailable: invalid shell' in vm.text(), 'Invalid shell accepted')
         vm.command('df', '\nram  ')
         vm.shutdown()
@@ -288,7 +267,7 @@ def isolation(tmp, out, data_start, data_length):
         stream.seek(data_start + 512 + 4)
         stream.write(b'\x02\x00')
     before = digest(disk, data_start, data_length)
-    with guest(tmp, out, 'recovery', '3') as vm:
+    with guest(tmp, out, 'recovery', '3', kvm=kvm) as vm:
         require('Temporary RAM disk' in vm.text() and 'USB workspace unavailable:' in vm.text()
                 and 'USB: mounted boot drive' not in vm.text(),
                 'Bad FAT should disable persistence')
@@ -305,6 +284,8 @@ def main():
     parser.add_argument('--output', type=Path, default=BASE / 'smoke')
     parser.add_argument('--large-workspace', action='store_true',
                         help='test the two workspace boots on Q35 with 32 GiB, 12 CPUs and four controllers')
+    parser.add_argument('--kvm', action='store_true',
+                        help='use KVM and the host CPU for all guests')
     args = parser.parse_args()
     image = args.image.resolve()
     require(image.is_file(), 'Expected a regular USB image')
@@ -324,8 +305,8 @@ def main():
                 fake.write(b'untouched')
                 fake.truncate(16 * 1024 * 1024)
         before = digest(tmp / 'internal.img')
-        workspace(tmp, out, files, args.large_workspace)
-        isolation(tmp, out, start, size)
+        workspace(tmp, out, files, args.large_workspace, args.kvm)
+        isolation(tmp, out, start, size, args.kvm)
         for name in ['internal.img', 'extra.img']:
             require(digest(tmp / name) == before, f'Unexpected write to {name}')
         for offset, length in [(0, start), (image.stat().st_size - 33 * 512, 33 * 512)]:

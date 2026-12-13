@@ -50,7 +50,11 @@ python3 tools/usb-workspace-smoke.py
 
 The image is `target/usb-workspace/kaguya-usb.img`. Each build replaces this file with a fresh one. The default build includes the compiler and library from `../jihoo2` and `work/main.jh`. Set `KAGUYA_JIHOO=0` to omit them, or `KAGUYA_BUSYBOX=/path/to/static/busybox` to add your own x86_64 Linux executable. Set `KAGUYA_XHCI_INDEX=1` at build time to select the second PCI xHCI controller instead of the first.
 
+On Linux, launch the image in a window with `python3 tools/usb_vm.py`. By default the session is disposable. Add `--session` to create a private `target/usb-workspace/session.img` on first use and keep changes there across launches. Rebuilding the source image leaves an existing session alone. The launcher attaches only an emulated USB disk and input devices. Use `--qhd` for 2560×1440 or `--headless` for the serial console and QEMU monitor.
+
 The smoke test uses a private sparse copy and separate QEMU processes. It exercises the menu, Korean text, pipes, power-off, reading saved files after a cold boot with reversed ports, and the compiler and BusyBox if present. It checks block write counts, a second disk, a keyboard on another controller, damaged files and metadata, and compares boot regions. Screenshots and serial logs are under `target/usb-workspace/smoke/`.
+
+When your account can access `/dev/kvm`, add `--kvm` to the launcher or either smoke script to exercise the host CPU. This covers hardware differences in system call returns and fault handling. QEMU still emulates the devices.
 
 Use `--large-workspace` to repeat the two workspace boots on Q35 with 32 GiB of guest RAM, 12 virtual CPUs, four xHCI controllers and two devices advertising a keyboard. Only the first usable keyboard on the selected controller receives input. Secondary CPUs and other controllers stay unused by kaguyaOS.
 
