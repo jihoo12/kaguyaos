@@ -1,6 +1,21 @@
 import console
+import cell_frame
 
 static HISTORY: console.Scrollback = zeroed(console.Scrollback)
+static FRAME: cell_frame.Frame = zeroed(cell_frame.Frame)
+
+export fn test_frame_reset(cleared: bool) { unsafe { FRAME.reset(cleared) } }
+
+export fn test_frame(screen: *console.Console, cells: *console.Cell, length: u64, width: u64, bounds: *u64) -> bool {
+    unsafe {
+        if !FRAME.render(screen, cells, length, width) { return false }
+        for row in 0..(screen.height / 16) as i64 {
+            bounds[2 * row] = FRAME.left[row]
+            bounds[2 * row + 1] = FRAME.right[row]
+        }
+        true
+    }
+}
 
 export fn test_history_reset(screen: *console.Console) {
     console.jihoo_console_clear(screen, 0)

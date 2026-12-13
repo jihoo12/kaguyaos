@@ -1,0 +1,66 @@
+import console
+
+// Keep a private copy of a full-screen application's terminal cells. A
+// changed text row can be presented without copying the rest of the GOP.
+const COLS = 120
+const ROWS = 48
+
+pub struct Frame {
+    cells: [console.Cell; COLS * ROWS]
+    width: u64
+    height: u64
+    cleared: bool
+    pub left: [u64; ROWS]
+    pub right: [u64; ROWS]
+}
+
+impl Frame {
+    pub fn reset(inout self, blank: bool) {
+        self.width = 0
+        self.height = 0
+        self.cleared = blank
+    }
+
+    // The caller holds the screen lock and has validated all source cells.
+    pub fn render(inout self, screen: *console.Console, cells: *console.Cell, length: u64, width: u64) -> bool {
+        unsafe {
+            let rows = screen.height / 16
+            if cells == null || width == 0 || width > COLS as u64 || width != screen.width / 8 ||
+                rows == 0 || rows > ROWS as u64 || length != width * rows {
+                self.reset(false)
+                return false
+            }
+            let valid = self.width == width && self.height == rows
+            for y in 0..rows as i64 {
+                let at = y * width as i64
+                var first = width
+                var end: u64 = 0
+                for x in 0..width as i64 {
+                    let cell = cells[at + x]
+                    let old = self.cells[at + x]
+                    let unchanged = if valid {
+                        cell.character == old.character && cell.foreground == old.foreground && cell.background == old.background
+                    } else { self.cleared && cell.character == 32 && cell.background == 0 }
+                    if !unchanged {
+                        first = min(first, x as u64)
+                        end = x as u64 + 1
+                    }
+                    self.cells[at + x] = cell
+                }
+                self.left[y] = 0
+                self.right[y] = 0
+                if end != 0 {
+                    // Render complete pairs. A single changed cell can affect
+                    // the other half of an adjacent two-cell Hangul glyph.
+                    console.jihoo_console_region(screen, y as u64, 0, &self.cells[at], width, width)
+                    self.left[y] = first - min(first, 1)
+                    self.right[y] = min(end + 1, width)
+                }
+            }
+            self.cleared = false
+            self.width = width
+            self.height = rows
+            true
+        }
+    }
+}

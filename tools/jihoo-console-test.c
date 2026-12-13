@@ -26,6 +26,8 @@ extern void test_history_write(Console *, const void *, uint64_t);
 extern uint64_t test_history_page(Console *, uint64_t);
 extern void jihoo_console_toggle_cursor(Console *);
 extern void jihoo_console_region(Console *, uint64_t, uint64_t, const Cell *, uint64_t, uint64_t);
+extern bool test_frame(Console *, const Cell *, uint64_t, uint64_t, uint64_t *);
+extern void test_frame_reset(bool);
 void kaguya_kernel_panic(const void *p, uint64_t n) {
     fwrite(p, 1, n, stderr);
     assert(!"unexpected jihoo panic");
@@ -210,7 +212,58 @@ static void hangul(void) {
     guards();
 }
 
+static void compare_frames(void) {
+    enum { cols = 9, rows = 4, n = rows * cols, stride = cols * 8 + 5, h = rows * 16 + 3 };
+    uint32_t back[stride * h], front[stride * h], reference[stride * h];
+    uint64_t bounds[2 * rows];
+    Cell cells[n];
+    Surface s = {back, stride, stride, h}, t = {reference, stride, stride, h};
+    Console cached, full;
+    jihoo_console_init(&cached, &s, 1);
+    jihoo_console_init(&full, &t, 1);
+    jihoo_console_viewport(&cached, 2, 1, cols*8, rows*16);
+    jihoo_console_viewport(&full, 2, 1, cols*8, rows*16);
+    for (int i=0; i<stride*h; i++) back[i] = reference[i] = sentinel;
+    jihoo_console_clear(&cached, 0);
+    jihoo_console_clear(&full, 0);
+    memcpy(front, back, sizeof(front));
+    for (int i=0; i<n; i++) cells[i] = (Cell){' ', 0xffffff, 0};
+    assert(!test_frame(&cached, cells, n-1, cols, bounds));
+    assert(!test_frame(&cached, cells, n, UINT64_MAX, bounds));
+    assert(!test_frame(&cached, cells, n, 0, bounds));
+    assert(!test_frame(&cached, NULL, n, cols, bounds));
+    test_frame_reset(true);
+    for (int round=0; round<1000; round++) {
+        int i = round * 7 % n;
+        if (round > 0 && round % 5 == 1 && i%cols != cols-1) {
+            cells[i] = (Cell){0xd55c, 0xffffff, 0};
+            cells[i+1] = (Cell){0, 0xffffff, 0};
+        } else if (round > 0 && round % 5 == 2) {
+            cells[i].background ^= 0xff00;
+        } else if (round > 0 && round % 5 == 3) {
+            cells[i] = (Cell){'K', 0x123456, 0xffffff};
+        }
+        if (round == 499) test_frame_reset(false);
+        jihoo_console_region(&full, 0, 0, cells, n, cols);
+        assert(test_frame(&cached, cells, n, cols, bounds));
+        for (int y=0; y<rows; y++) {
+            uint64_t left=bounds[y*2], right=bounds[y*2+1];
+            assert(left <= right && right <= cols);
+            if (round == 0 || round % 5 == 0) assert(left == right);
+            if (round == 1) assert((y == 0) == (left < right));
+            if (round == 499) assert(left == 0 && right == cols);
+            for (int dy=0; dy<16; dy++) {
+                uint64_t pos = (y*16 + dy + 1)*stride + 2 + left*8;
+                memcpy(front+pos, back+pos, (right-left)*8*sizeof(uint32_t));
+            }
+        }
+        assert(!memcmp(front, reference, sizeof(front)));
+        assert(!memcmp(back, reference, sizeof(back)));
+    }
+}
+
 int main(void) {
+    compare_frames();
     hangul();
     scrollback();
     Surface surface = { memory + 1, 40, 32, 48 };

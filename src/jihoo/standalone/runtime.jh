@@ -1,6 +1,7 @@
 import heap
 import io
 import console
+import cell_frame
 import framebuffer
 import sync
 import display
@@ -15,6 +16,7 @@ static SERIAL_LOCK: u8 = 0
 static SCREEN_READY: bool = false
 static CURSOR_VISIBLE: bool = false
 static SCREEN: console.Console = zeroed(console.Console)
+static DIRECT: cell_frame.Frame = zeroed(cell_frame.Frame)
 static HISTORY: console.Scrollback = zeroed(console.Scrollback)
 static TRACK_OUTPUT: bool = false
 
@@ -59,6 +61,7 @@ pub fn clear() {
         let flags = sync.jihoo_lock_acquire(&SCREEN_LOCK)
         if SCREEN_READY {
             console.jihoo_console_clear(&SCREEN, 0)
+            DIRECT.reset(true)
             HISTORY.reset(&SCREEN)
             TRACK_OUTPUT = true
             CURSOR_VISIBLE = false
@@ -116,6 +119,7 @@ pub fn cell(row: u64, column: u64, character: u32, foreground: u32, background: 
         let flags = sync.jihoo_lock_acquire(&SCREEN_LOCK)
         if SCREEN_READY {
             direct_drawing()
+            DIRECT.reset(false)
             console.jihoo_console_cell(&SCREEN, row, column, character, foreground, background)
             display.mark(SCREEN.origin_x, SCREEN.origin_y, SCREEN.width, SCREEN.height)
             display.present()
@@ -129,9 +133,21 @@ pub fn region(row: u64, column: u64, cells: *console.Cell, length: u64, width: u
         let flags = sync.jihoo_lock_acquire(&SCREEN_LOCK)
         if SCREEN_READY {
             direct_drawing()
-            console.jihoo_console_region(&SCREEN, row, column, cells, length, width)
-            display.mark(SCREEN.origin_x, SCREEN.origin_y, SCREEN.width, SCREEN.height)
-            display.present()
+            if row == 0 && column == 0 && display.backend() == "gop" && DIRECT.render(&SCREEN, cells, length, width) {
+                for y in 0..(SCREEN.height / 16) as i64 {
+                    let left = DIRECT.left[y]
+                    let right = DIRECT.right[y]
+                    if left < right {
+                        display.mark(SCREEN.origin_x + left * 8, SCREEN.origin_y + y as u64 * 16, (right - left) * 8, 16)
+                        display.present()
+                    }
+                }
+            } else {
+                DIRECT.reset(false)
+                console.jihoo_console_region(&SCREEN, row, column, cells, length, width)
+                display.mark(SCREEN.origin_x, SCREEN.origin_y, SCREEN.width, SCREEN.height)
+                display.present()
+            }
         }
         sync.jihoo_lock_release(&SCREEN_LOCK, flags & 0x200 != 0)
     }
@@ -157,6 +173,7 @@ pub fn output(text: str) {
     unsafe {
         let flags = sync.jihoo_lock_acquire(&SCREEN_LOCK)
         if SCREEN_READY {
+            DIRECT.reset(false)
             let old_x = SCREEN.x
             let old_y = SCREEN.y
             let restored = TRACK_OUTPUT && HISTORY.page(&SCREEN, 0)
