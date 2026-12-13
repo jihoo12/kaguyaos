@@ -1,6 +1,7 @@
 import std.mem
 import xhci_ring as ring
 import hid_keyboard
+import usb_bot as bot
 import pci
 
 extern fn kaguya_alloc_frame() -> u64
@@ -30,7 +31,21 @@ struct Context {
     completion: u8
     slot: u8
     keyboards: u64
+    endpoint: u8
+    remaining: u32
+    probe_storage: bool
 }
+
+struct Storage {
+    slot: u8
+    rejected: bool
+    pipes: bot.Pipes
+    incoming: ring.Ring
+    outgoing: ring.Ring
+}
+
+static STORAGE: Storage = zeroed(Storage)
+static DISK: bot.Disk = zeroed(bot.Disk)
 
 static CONTEXT: *Context = null
 static DEVICES: [u64; 64] = [0; 64]
@@ -87,6 +102,7 @@ pub fn process_events() {
     unsafe {
         let ctx = CONTEXT
         if ctx == null || ctx.failed { return }
+        var consumed = false
         for _ in 0..256 {
             let entry = ctx.events + ctx.dequeue as i64
             let control = read_volatile(&entry.control)
@@ -108,12 +124,18 @@ pub fn process_events() {
                         KEYS.report(bytes)
                         queue_report(slot)
                     } else if code == 6 { log("xHCI: Keyboard endpoint stalled; reconnect and reboot required\n") }
-                } else if parameter == ctx.expected { ctx.completion = code }
+                } else if parameter == ctx.expected {
+                    ctx.slot = slot
+                    ctx.endpoint = ((control >> 16) & 31) as u8
+                    ctx.remaining = status & 0xffffff
+                    ctx.completion = code
+                }
             }
+            consumed = true
             ctx.dequeue += 1
             if ctx.dequeue == 256 { ctx.dequeue = 0; ctx.cycle = !ctx.cycle }
         }
-        write64(ctx.runtime + 0x38, (ctx.events as u64 + ctx.dequeue * 16) | 8)
+        if consumed { write64(ctx.runtime + 0x38, (ctx.events as u64 + ctx.dequeue * 16) | 8) }
     }
 }
 
@@ -194,6 +216,94 @@ fn configure_keyboard(slot: u8, endpoint: u8, packet: u16, interval: u8, configu
     }
 }
 
+fn bulk_endpoint(endpoint: u8, packet: u16, kind: u32) -> ring.Ring {
+    unsafe {
+        let page = required_page(CONTEXT.dma64)
+        let transfer = ring.Ring.new(page as *ring.Trb, 4096)
+        let ep = input(endpoint as u64 + 1)
+        write32(ep + 4, (kind << 3) | (packet as u32 << 16) | 6)
+        write64(ep + 8, page | 1)
+        write32(ep + 16, 3072)
+        transfer
+    }
+}
+
+export fn xhci_bulk(incoming: bool, page: *u8, bytes: u32) -> bool {
+    unsafe {
+        let ctx = CONTEXT
+        if ctx == null || ctx.failed || !ctx.probe_storage || STORAGE.slot == 0 || STORAGE.rejected ||
+            bytes == 0 || bytes > 4096 || page == null || page as u64 & 4095 != 0 { return false }
+        let endpoint = if incoming { STORAGE.pipes.incoming } else { STORAGE.pipes.outgoing }
+        let transfer = if incoming { &STORAGE.incoming } else { &STORAGE.outgoing }
+        ctx.completion = 0
+        let flags: u32 = (1 << 10) | (1 << 5) | (if incoming { 1 << 2 } else { 0 })
+        ctx.expected = transfer.enqueue(ring.Trb { parameter: page as u64, status: bytes, control: flags })
+        ring_doorbell(STORAGE.slot, endpoint)
+        // Allow slow flash writes up to five seconds. The 14-bit microframe
+        // counter wraps every 2.048 seconds. Also bound a stalled controller.
+        var ticks: u32 = 0
+        var previous: u32 = 0
+        for i in 0..(LIMIT * 8) as i64 {
+            process_events()
+            if ctx.completion != 0 {
+                return ctx.completion == 1 && ctx.remaining == 0 && ctx.slot == STORAGE.slot && ctx.endpoint == endpoint
+            }
+            if i & 255 == 0 {
+                let current = read32(ctx.runtime)
+                if i != 0 { ticks += elapsed(previous, current) }
+                if ticks >= 40000 || (ticks == 0 && i >= 1048576) { break }
+                previous = current
+            }
+            jihoo_pause()
+        }
+        // Leave the pages and rings pinned. A late completion must never
+        // reach caller memory, nor should a slow disk stop keyboard input.
+        log("xHCI: bulk transfer timed out; disk disabled for this boot\n")
+        false
+    }
+}
+
+export fn xhci_media_wait() -> bool {
+    unsafe {
+        let start = read32(CONTEXT.runtime)
+        for _ in 0..LIMIT as i64 {
+            process_events()
+            if elapsed(start, read32(CONTEXT.runtime)) >= 800 { return true }
+            jihoo_pause()
+        }
+        false
+    }
+}
+
+fn configure_storage() {
+    unsafe {
+        let slot = STORAGE.slot
+        if slot == 0 || STORAGE.rejected || CONTEXT.failed { return }
+        let pipes = STORAGE.pipes
+        if !control(slot, [0, 9, pipes.configuration, 0, 0, 0, 0, 0], 0, 0, false) {
+            log("xHCI: mass storage configuration failed\n")
+            return
+        }
+        mem_fill(input(0) as *u8, 0, 4096)
+        write32(input(0) + 4, 1 | (1 << pipes.incoming) | (1 << pipes.outgoing))
+        copy_context(DEVICES[slot as i64 - 1], input(1))
+        let last = max(pipes.incoming, pipes.outgoing) as u32
+        write32(input(1), (read32(input(1)) & !(31 << 27)) | (last << 27))
+        STORAGE.incoming = bulk_endpoint(pipes.incoming, pipes.in_packet, 6)
+        STORAGE.outgoing = bulk_endpoint(pipes.outgoing, pipes.out_packet, 2)
+        if !command(input(0), 12, slot) { log("xHCI: bulk endpoint configuration failed\n"); return }
+        let wrapper = required_page(CONTEXT.dma64) as *u8
+        let payload = required_page(CONTEXT.dma64) as *u8
+        match bot.Disk.probe(wrapper, payload, xhci_bulk, xhci_media_wait) {
+            Ok(disk) => {
+                DISK = disk
+                log("xHCI: USB mass storage ready, " + DISK.sectors.to_string().as_str() + " sectors\n")
+            },
+            Err(reason) => log("xHCI: USB mass storage probe failed: " + reason + "\n")
+        }
+    }
+}
+
 fn describe(slot: u8) {
     unsafe {
         let buffer = CONTEXT.data as *u8
@@ -214,6 +324,27 @@ fn describe(slot: u8) {
         if length < 9 || length > 4096 { log("xHCI: invalid config length\n"); return }
         mem_fill(buffer, 0, 4096)
         if !control(slot, [0x80, 6, 0, 2, 0, 0, length as u8, (length >> 8) as u8], buffer as u64, length, true) { return }
+        if CONTEXT.probe_storage {
+            match bot.pipes(make_slice(buffer, length as i64), SPEEDS[slot as i64 - 1]) {
+                Ok(Some(pipes)) => {
+                    if STORAGE.slot != 0 {
+                        STORAGE.rejected = true
+                        log("xHCI: multiple USB disks; refusing storage access\n")
+                    } else {
+                        STORAGE.slot = slot
+                        STORAGE.pipes = pipes
+                    }
+                    return
+                },
+                Err(reason) => {
+                    STORAGE.rejected = true
+                    log("xHCI: storage disabled: " + reason + "\n")
+                    return
+                },
+                Ok(None) => {}
+            }
+            if CONTEXT.keyboards != 0 { return }
+        }
         let configuration = buffer[5]
         var interface: Option(u8) = None
         var offset: i64 = 0
@@ -296,7 +427,7 @@ fn poll_ports() {
                 let slot = CONTEXT.slot
                 log("xHCI: Assigned Slot ID: " + (slot as u64).to_string().as_str() + "\n")
                 if slot > 0 && slot <= 64 { address_device(slot, (i + 1) as u8, speed) }
-                if CONTEXT.keyboards != 0 {
+                if CONTEXT.keyboards != 0 && !CONTEXT.probe_storage {
                     log("xHCI: first boot keyboard ready; stopping port enumeration\n")
                     return
                 }
@@ -305,7 +436,21 @@ fn poll_ports() {
     }
 }
 
-pub fn init(index: u64) {
+pub fn init(index: u64) { start(index, false) }
+pub fn init_storage(index: u64) { start(index, true) }
+
+pub fn storage_sectors() -> u64 { unsafe { DISK.sectors } }
+pub fn storage_transfer(writing: bool, lba: u64, count: u32, buffer: *u8) -> i32 {
+    unsafe {
+        if DISK.sectors == 0 { return -4 }
+        let result = DISK.transfer(writing, lba, count, buffer)
+        if DISK.sectors == 0 { log("xHCI: USB disk I/O failed; further requests disabled\n") }
+        result
+    }
+}
+pub fn storage_flush() -> bool { unsafe { DISK.flush() } }
+
+fn start(index: u64, probe_storage: bool) {
     unsafe {
         if CONTEXT != null { panic("xHCI already initialized") }
         var device: pci.Device = zeroed(pci.Device)
@@ -373,13 +518,15 @@ pub fn init(index: u64) {
         write(context, Context { op: op, runtime: base + runtime, doorbells: (base + doorbell) as *u32,
             commands: commands, events: events as *ring.Trb, dequeue: 0, cycle: true, dcbaa: dcbaa as *u64,
             input: required_page(dma64), data: required_page(dma64), context_size: context_size,
-            max_ports: parameters >> 24, dma64: dma64, failed: false, expected: 0, completion: 0, slot: 0, keyboards: 0 })
+            max_ports: parameters >> 24, dma64: dma64, failed: false, expected: 0, completion: 0, slot: 0, keyboards: 0,
+            endpoint: 0, remaining: 0, probe_storage: probe_storage })
         CONTEXT = context
         jihoo_dma_fence()
         write32(op, read32(op) | 1)
         if !wait_register(op + 4, 1, 0) { log("xHCI: start timeout\n"); CONTEXT.failed = true; return }
         log("xHCI: Controller started\n")
         poll_ports()
+        if probe_storage { configure_storage() }
     }
 }
 
@@ -390,6 +537,7 @@ pub fn get_key() -> Option(u8) { unsafe { KEYS.pop() } }
 pub fn shutdown() {
     unsafe {
         if CONTEXT == null { return }
+        DISK.sectors = 0
         write32(CONTEXT.op, read32(CONTEXT.op) & !1)
         if !wait_register(CONTEXT.op + 4, 1, 1) { log("xHCI: Shutdown timeout\n") }
     }
