@@ -1,0 +1,56 @@
+import usb_cache
+import fat
+
+static CACHE: usb_cache.Cache = zeroed(usb_cache.Cache)
+static READS: i64 = 0
+static WRITES: i64 = 0
+static OFFLINE: bool = false
+
+fn fetch(ctx: *u8, lba: u64, count: u32, output: *u8) -> i32 {
+    unsafe {
+        READS += 1
+        if OFFLINE { return -3 }
+        mem_fill(output, lba as u8, count as i64 * 512)
+    }
+    0
+}
+
+fn store(ctx: *u8, lba: u64, count: u32, input: *u8) -> i32 {
+    unsafe {
+        WRITES += 1
+        if OFFLINE { return -3 }
+    }
+    0
+}
+
+fn main() {
+    unsafe {
+        let disk = fat.DataIo { context: null, read: fetch, write: store, clusters: 16382 }
+        let io = usb_cache.attach(&CACHE, disk)
+        var buffer: [u8; 1024] = [0; 1024]
+        let p = &buffer[0]
+        for _ in 0..5 {
+            for sector in [0, 1, 64, 65, 80] {
+                assert(io.read(io.context, sector as u64, 1, p) == 0 && buffer[511] == sector as u8, "metadata read")
+            }
+        }
+        assert(READS == 5 && WRITES == 0, "duplicate metadata requests")
+        assert(io.write(io.context, 0, 1, p) == -2 && WRITES == 0, "header changed")
+        mem_fill(p, 0xaa, 512)
+        mem_fill(p + 512, 0xbb, 512)
+        assert(io.write(io.context, 79, 2, p) == 0 && WRITES == 1, "delayed write")
+        assert(io.read(io.context, 80, 1, p) == 0 && buffer[0] == 0xbb, "stale directory after write")
+        assert(io.read(io.context, 79, 1, p) == 0 && buffer[511] == 0xaa, "stale metadata")
+        assert(READS == 5, "unnecessary refresh")
+        for _ in 0..2 { assert(io.read(io.context, 81, 1, p) == 0, "data") }
+        assert(READS == 7, "data in metadata cache")
+        OFFLINE = true
+        assert(io.write(io.context, 65, 1, p) == -3 && WRITES == 2, "write error")
+        assert(io.read(io.context, 1, 1, p) == -4 && READS == 7, "cached data served after error")
+        assert(io.write(io.context, 65, 1, p) == -4 && WRITES == 2, "writes after failure")
+        let second = usb_cache.attach(&CACHE, disk)
+        assert(second.read(second.context, 1, 1, p) == -3 && READS == 8, "remount")
+        assert(second.read(second.context, 1, 1, p) == -4 && READS == 8, "reads after failure")
+    }
+    println("Jihoo USB cache: metadata hits, immediate writes, header protection and device errors passed")
+}

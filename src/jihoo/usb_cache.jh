@@ -1,0 +1,54 @@
+import fat
+
+// KAGFAT16 scans the same 16 directory sectors and 64 FAT sectors repeatedly.
+// Cache only these and the header. The volume lock serializes both callbacks.
+const SECTORS = 81
+pub struct Cache {
+    io: fat.DataIo
+    valid: [bool; SECTORS]
+    bytes: [u8; SECTORS * 512]
+    failed: bool
+}
+
+fn read(context: *u8, lba: u64, count: u32, output: *u8) -> i32 {
+    unsafe {
+        let cache = context as *Cache
+        if cache.failed { return -4 }
+        if lba < SECTORS as u64 && count == 1 && cache.valid[lba as i64] {
+            mem_copy(output, &cache.bytes[lba as i64 * 512], 512)
+            return 0
+        }
+        let status = cache.io.read(cache.io.context, lba, count, output)
+        if status != 0 { cache.failed = true; return status }
+        if lba < SECTORS as u64 && count == 1 {
+            mem_copy(&cache.bytes[lba as i64 * 512], output, 512)
+            cache.valid[lba as i64] = true
+        }
+        0
+    }
+}
+
+fn save(context: *u8, lba: u64, count: u32, input: *u8) -> i32 {
+    unsafe {
+        let cache = context as *Cache
+        if cache.failed { return -4 }
+        // The USB workspace never needs to rewrite the volume header.
+        if lba == 0 { return -2 }
+        let status = cache.io.write(cache.io.context, lba, count, input)
+        if status != 0 { cache.failed = true; return status }
+        if lba < SECTORS as u64 {
+            let sectors = min(count as u64, SECTORS as u64 - lba) as i64
+            mem_copy(&cache.bytes[lba as i64 * 512], input, sectors * 512)
+            for i in 0..sectors { cache.valid[lba as i64 + i] = true }
+        }
+        0
+    }
+}
+
+// Both cache and backing device must outlive the mounted filesystem.
+pub unsafe fn attach(cache: *Cache, io: fat.DataIo) -> fat.DataIo {
+    cache.io = io
+    cache.valid = [false; SECTORS]
+    cache.failed = false
+    fat.DataIo { context: cache as *u8, read: read, write: save, clusters: io.clusters }
+}
