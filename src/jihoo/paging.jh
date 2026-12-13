@@ -1,9 +1,12 @@
 import frame
+import user_layout
 
 const PRESENT: u64 = 1
 const USER: u64 = 4
 const HUGE: u64 = 128
 const FRAME_MASK: u64 = 0x000ffffffffff000
+// Match kaguya_map_mmio for framebuffer pages outside regular RAM.
+const GOP_DEVICE_FLAGS: u64 = 0x8000000000000012
 
 pub export fn jihoo_page_zero(table: *u64) {
     unsafe { mem_fill(table as *u8, 0, 4096) }
@@ -12,6 +15,11 @@ pub export fn jihoo_page_zero(table: *u64) {
 pub export fn jihoo_paging_init(memory_map: *u8, map_size: u64, stride: u64,
                            framebuffer: u64, framebuffer_size: u64,
                            context: *u8, allocate: fnptr(*u8) -> u64) -> u64 {
+    // A pixel-aligned GOP base can have a byte offset. Keep it out of PTE flags.
+    if framebuffer_size != 0 && (framebuffer >= user_layout.USER_START ||
+        framebuffer_size > user_layout.USER_START - framebuffer) { return 0 }
+    let gop_start = framebuffer & !4095
+    let gop_end = if framebuffer_size == 0 { gop_start } else { framebuffer + framebuffer_size }
     unsafe {
         let root = allocate(context)
         if root == 0 { return 0 }
@@ -26,17 +34,19 @@ pub export fn jihoo_paging_init(memory_map: *u8, map_size: u64, stride: u64,
                 let end = address + descriptor.pages * 4096
                 while address < end {
                     if kind != 7 || !frame.reserved(address) {
-                        if !jihoo_page_map(root as *u64, address, address, 2, context, allocate) { return 0 }
+                        let gop_mmio = kind >= 11 && address >= gop_start && address < gop_end
+                        let flags: u64 = if gop_mmio { GOP_DEVICE_FLAGS } else { 2 }
+                        if !jihoo_page_map(root as *u64, address, address, flags, context, allocate) { return 0 }
                     }
                     address += 4096
                 }
             }
             i += 1
         }
-        var address = framebuffer
-        let end = framebuffer + framebuffer_size
-        while address < end {
-            if !jihoo_page_map(root as *u64, address, address, 2, context, allocate) { return 0 }
+        var address = gop_start
+        while address < gop_end {
+            if !page_present(root as *u64, address, PRESENT) &&
+                !jihoo_page_map(root as *u64, address, address, GOP_DEVICE_FLAGS, context, allocate) { return 0 }
             address += 4096
         }
         root

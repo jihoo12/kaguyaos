@@ -32,6 +32,10 @@ impl Source {
     fn boot(inout self, descriptors: *u8) -> u64 {
         paging.jihoo_paging_init(descriptors, 16 * 48, 48, 0xfe000000, 4097, &self as *u8, allocate)
     }
+
+    fn gop(inout self, base: u64, size: u64) -> *u64 {
+        paging.jihoo_paging_init(null, 0, 48, base, size, &self as *u8, allocate) as *u64
+    }
 }
 
 export fn allocate(context: *u8) -> u64 {
@@ -221,11 +225,55 @@ fn boot_identity_map() {
     assert(words == saved, "firmware map overwritten")
 }
 
+fn framebuffer_pages() {
+    let page: u64 = 0x1_001f_f000
+    // A 4-byte offset would set USER in a PTE. The last pixel crosses
+    // both a page and a page-table boundary.
+    for offset in [4, 128, 4092] {
+        var source = Source.new(5)
+        let root = source.gop(page + offset as u64, 4096)
+        assert(root != null, "unaligned GOP mapping failed")
+        check(root, page - 1, 1, false, false)
+        check(root, page, 8192, true, false)
+        check(root, page + 8192, 1, false, false)
+        single_entry(source.table(3), 511, page | NX | 0x13)
+        single_entry(source.table(4), 0, (page + 4096) | NX | 0x13)
+    }
+    var exact = Source.new(4)
+    let root = exact.gop(page + 4, 4092)
+    assert(root != null, "aligned GOP end consumed an extra page")
+    check(root, page + 4096, 1, false, false)
+    var short = Source.new(4)
+    assert(short.gop(page + 4, 4096) == null, "missing GOP tail page accepted")
+
+    // Firmware may describe a RAM-backed framebuffer or an MMIO aperture.
+    // Preserve RAM cacheability and leave unrelated MMIO alone.
+    for kind in [2, 11] {
+        var words: [u64; 6] = [kind as u64, page - 4096, 0, 2, 0, 0]
+        var mapped = Source.new(5)
+        let boot = paging.jihoo_paging_init(&words[0] as *u8, 48, 48, page + 4, 4096,
+                                            &mapped as *u8, allocate) as *u64
+        assert(boot != null, "partially described framebuffer failed")
+        check(boot, page, 8192, true, false)
+        let flags: u64 = if kind == 2 { 3 } else { NX | 0x13 }
+        assert(unsafe { mapped.table(3)[510] } == ((page - 4096) | 3), "unrelated page changed")
+        assert(unsafe { mapped.table(3)[511] } == (page | flags), "wrong GOP mapping policy")
+        single_entry(mapped.table(4), 0, (page + 4096) | NX | 0x13)
+    }
+    var edge = Source.new(16)
+    assert(edge.gop(BASE - 4, 4) != null, "last kernel pixel rejected")
+    assert(edge.gop(BASE - 4, 8) == null, "GOP crossed into userspace")
+    assert(edge.gop(MAX_U64 - 3, 8) == null, "GOP wrapped around")
+    var empty = Source.new(1)
+    assert(empty.gop(page + 4, 0) != null, "empty GOP mapped an extra page")
+}
+
 fn main() {
     mapping_and_permissions()
     sparse_ranges()
     huge_pages()
     allocation_failure()
     boot_identity_map()
-    println("Jihoo paging passed identity map, permissions, huge pages, canonical boundaries, overflow and OOM checks")
+    framebuffer_pages()
+    println("Jihoo paging passed identity map, GOP, permissions, huge pages, canonical boundaries, overflow and OOM checks")
 }
