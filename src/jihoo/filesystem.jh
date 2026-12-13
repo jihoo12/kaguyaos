@@ -398,7 +398,8 @@ impl Volume {
         var offset: u64 = 0
         while offset < length {
             var cluster: u16 = 0
-            status(fat.allocate(self.layout, self.io.clusters, &cluster, self.context(), read_sector, write_sector))?
+            status(fat.allocate(self.layout, self.io.clusters, previous, &cluster,
+                                self.context(), read_sector, write_sector))?
             if previous == 0 { first = cluster }
             else {
                 let result = fat.write_link(self.layout, previous, cluster, self.context(), read_sector, write_sector)

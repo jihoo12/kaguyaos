@@ -89,8 +89,11 @@ fn main() {
     let inode = volume.stat("src/lib").unwrap().0
     assert(volume.directory_path(inode).unwrap().as_str() == "/src/lib", "slot 256 aliased root")
     let bytes = Vec(u8).filled(8192, 42)
-    volume.create("src/lib/data", &bytes[0], 8192).unwrap()
+    volume.create("src/lib/data", &bytes[0], 4096).unwrap()
     let id = volume.open("src/lib/data", false, false).unwrap()
+    disk.fail = 1
+    assert(volume.write_at(id, None, &bytes[0], 4096).unwrap() == (4096, 4096), "rescanned occupied FAT prefix")
+    disk.fail = SECTORS
     assert(volume.write_at(id, None, &bytes[0], 8192).unwrap() == (8192, 4096), "partial write")
     assert(volume.write_at(id, None, &bytes[0], 1).unwrap_err() == -5, "wrote past final cluster")
     assert(volume.usage().unwrap().free_clusters == 0, "last cluster not counted")
@@ -132,5 +135,12 @@ fn main() {
     assert(next.size(old).unwrap_err() == -6 && next.directory_path(child).is_err(), "stale handle")
     let status = next.usage().unwrap()
     assert(status.free_slots == 3 && status.free_clusters == 3, "leaked large file or directory")
+    next.create("low", &bytes[0], 4096).unwrap()
+    next.create("mid", &bytes[0], 4096).unwrap()
+    next.create("high", &bytes[0], 4096).unwrap()
+    next.delete("low").unwrap()
+    let mid = next.open("mid", false, false).unwrap()
+    assert(next.write_at(mid, None, &bytes[0], 4096).unwrap() == (4096, 4096), "did not wrap to earlier hole")
+    assert(next.read_file("mid").unwrap() == bytes, "wrapped chain data")
     println("Large KAGFAT16 passed bounds, metadata, high directories, last cluster, remount and no autoformat")
 }

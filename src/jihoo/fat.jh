@@ -43,15 +43,23 @@ pub fn write_link(layout: Layout, cluster: u16, value: u16, context: *u8, read: 
     }
 }
 
-pub fn allocate(layout: Layout, data_clusters: u32, output: *u16, context: *u8, read: SectorIo,
-                write: SectorIo) -> i32 {
-    let last = min(data_clusters as u64, layout.max_clusters()) + 1
+pub fn allocate(layout: Layout, data_clusters: u32, previous: u16, output: *u16, context: *u8,
+                read: SectorIo, write: SectorIo) -> i32 {
+    let count = min(data_clusters as u64, layout.max_clusters()) as i64
+    // Extend large files near their tail instead of rereading the entire
+    // allocated prefix for every 4 KiB. Wrap once to find earlier holes.
+    let first = if layout == Layout.Large && previous >= 2 && previous as i64 < count + 1 {
+        previous as i64 + 1
+    } else { 2 }
     var sector: [u8; 512] = [0; 512]
-    for cluster in 2..last as i64 + 1 {
+    var cached: u64 = 0
+    for at in first..first + count {
+        let cluster = if at > count + 1 { at - count } else { at }
         let lba = FAT_START + cluster as u64 / 256
-        if cluster == 2 || cluster % 256 == 0 {
+        if lba != cached {
             let status = unsafe { read(context, lba, &sector[0]) }
             if status != 0 { return status }
+            cached = lba
         }
         let i = cluster % 256 * 2
         if sector[i] != 0 || sector[i + 1] != 0 { continue }
@@ -250,7 +258,7 @@ unsafe fn write_range(layout: Layout, file: *FileData, offset: u64, input: *u8, 
     while true {
         let cluster_end = cluster_start + 4096
         if !data_cluster(cluster) {
-            let status = allocate(layout, io.clusters, &cluster, io as *u8, read_sector, write_sector)
+            let status = allocate(layout, io.clusters, previous, &cluster, io as *u8, read_sector, write_sector)
             if status != 0 { return status }
             if previous == 0 { file.first = cluster }
             else {
@@ -314,7 +322,7 @@ pub export fn jihoo_fat_write(cluster: u16, value: u16, context: *u8, read: Sect
 
 pub export fn jihoo_fat_alloc(data_clusters: u32, output: *u16, context: *u8, read: SectorIo,
                               write: SectorIo) -> i32 {
-    allocate(Layout.Legacy, data_clusters, output, context, read, write)
+    allocate(Layout.Legacy, data_clusters, 0, output, context, read, write)
 }
 
 pub export fn jihoo_fat_free(first: u16, context: *u8, read: SectorIo, write: SectorIo) -> i32 {
