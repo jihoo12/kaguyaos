@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Exercise the installer with a built image and a sparse regular file as the sink."""
 import argparse
-from contextlib import nullcontext
+from contextlib import nullcontext, redirect_stderr
 from dataclasses import replace
 from pathlib import Path
+import io
 import os
 import runpy
 import sys
@@ -22,15 +23,28 @@ def refused(fn, *args):
     raise RuntimeError(f'Unexpected acceptance by {fn.__name__}')
 
 
-def update_tests(image, source, target, ranges, digest):
+def update_tests(image, source, target, ranges, digest, paired=False):
     source_fd, target_fd = source.fileno(), target.fileno()
     start, end = installer['ESP_START'], installer['ESP_END']
     checksum = installer['checksum']
     prepare = installer['prepare_update']
     apply = installer['apply_update']
     validate = installer['validate_workspace_efi']
-    original = subprocess.check_output(['mtype', '-i', f'{image}@@{start}', '::/EFI/KAGUYA/WORK.EFI'])
+    def efi(path, name):
+        return subprocess.check_output(['mtype', '-i', f'{path}@@{start}', '::/EFI/' + name])
+
+    original = efi(image, installer['WORK'])
+    temporary = efi(image, installer['SHELL'])
     validate(original)
+    validate(temporary, installer['SHELL'])
+    refused(validate, temporary)
+    refused(validate, original, installer['SHELL'])
+    refused(validate, temporary, 'KAGUYA/TEST.EFI')
+    for offset in [temporary.index(b'init.kef\0KEF\x01') - 32 * 5, temporary.index(b'ls.kef\0KEF\x01'),
+                   temporary.index(b'write.kef\0KEF\x01') + len(b'write.kef\0') + 16]:
+        invalid = bytearray(temporary)
+        invalid[offset] ^= 1
+        refused(validate, invalid, installer['SHELL'])
     pe = int.from_bytes(original[60:64], 'little')
     optional = pe + 24
     sections = optional + int.from_bytes(original[pe + 20:pe + 22], 'little')
@@ -49,18 +63,30 @@ def update_tests(image, source, target, ranges, digest):
         payload = bytearray(original)
         payload[pe + 8] ^= 1
         kernel.write_bytes(payload)
-        update = prepare(source_fd, ranges, digest, kernel)
+        shell = None
+        extra = []
+        if paired:
+            shell = folder / 'shell.efi'
+            temporary = bytearray(temporary)
+            shell_pe = int.from_bytes(temporary[60:64], 'little')
+            temporary[shell_pe + 8] ^= 1
+            shell.write_bytes(temporary)
+            extra = ['--update-shell-efi', str(shell)]
+            refused(prepare, source_fd, ranges, digest, kernel, kernel)
+            refused(prepare, source_fd, ranges, digest, shell, kernel)
+        update = prepare(source_fd, ranges, digest, kernel, shell)
         assert update.changes and update.before == digest and update.after != digest
         run = subprocess.run
 
         def corrupt_another_file(args, **kwargs):
             result = run(args, **kwargs)
             if args[0] == 'mcopy':
-                run([*args[:-1], '::/EFI/KAGUYA/SHELL.EFI'], check=True)
+                other = 'KAGUYA/TEST.EFI' if paired else installer['SHELL']
+                run([*args[:-1], '::/EFI/' + other], check=True)
             return result
 
         with patch('subprocess.run', side_effect=corrupt_another_file):
-            refused(prepare, source_fd, ranges, digest, kernel)
+            refused(prepare, source_fd, ranges, digest, kernel, shell)
         with patch('os.pwrite') as write:
             refused(apply, target_fd, target_fd, ranges, update)
             refused(apply, source_fd, target_fd, ranges, replace(update, before='changed'))
@@ -83,15 +109,25 @@ def update_tests(image, source, target, ranges, digest):
 
         main = installer['main']
         args = ['installer', '--image', str(image), '--update-workspace-efi', str(kernel),
-                '--preview-update', str(preview)]
+                *extra, '--preview-update', str(preview)]
         no_device = Mock(side_effect=AssertionError('preview touched a device'))
-        with patch.dict(main.__globals__, identify=no_device, exclusive=no_device), patch.object(sys, 'argv', args):
-            main()
+        with patch.dict(main.__globals__, identify=no_device, exclusive=no_device, open_udisks=no_device):
+            if paired:
+                with patch.object(sys, 'argv', ['installer', '--image', str(image), *extra,
+                                               '--preview-update', str(preview)]), redirect_stderr(io.StringIO()):
+                    try:
+                        main()
+                    except SystemExit as error:
+                        assert error.code == 2
+                    else:
+                        raise RuntimeError('Shell-only update accepted')
+            with patch.object(sys, 'argv', args):
+                main()
         with preview.open('rb') as output:
             assert checksum(output.fileno(), ranges) == update.after
         medium = installer['Medium'](Path('file-only'), 0, 123, image.stat().st_size, 'regular file')
         argv = ['installer', 'file-only', '--image', str(image), '--update-workspace-efi', str(kernel),
-                '--readback', str(readback), '--expect-updated-sha256', update.after]
+                *extra, '--readback', str(readback), '--expect-updated-sha256', update.after]
         recorded = set()
 
         def checked_write(fd, data, offset):
@@ -122,13 +158,17 @@ def update_tests(image, source, target, ranges, digest):
         with readback.open('rb') as output:
             assert installer['plan'](output, image.stat().st_size) == ranges
             assert checksum(output.fileno(), ranges) == update.after
-            assert subprocess.check_output(['mtype', '-i', f'{readback}@@{start}', '::/EFI/KAGUYA/WORK.EFI']) == payload
-            same = prepare(output.fileno(), ranges, update.after, kernel)
+            assert efi(readback, installer['WORK']) == payload
+            assert efi(readback, installer['SHELL']) == temporary
+            for name in ['BOOT/BOOTX64.EFI', 'KAGUYA/TEST.EFI']:
+                assert efi(readback, name) == efi(image, name)
+            same = prepare(output.fileno(), ranges, update.after, kernel, shell)
             assert not same.changes and same.before == same.after
             with patch('os.pwrite') as writes:
                 apply(output.fileno(), target_fd, ranges, same)
                 writes.assert_not_called()
-    print('WORK.EFI update passed preconditions, changed-sector boundaries, preview and readback checks')
+    updated = 'WORK.EFI and SHELL.EFI' if paired else 'WORK.EFI'
+    print(f'{updated} passed preconditions, changed-sector boundaries, preview and readback checks')
 
 
 def main():
@@ -207,6 +247,8 @@ def main():
             refused(copy, *args, False)
             os.pwrite(target.fileno(), value, location)
         update_tests(image, source, target, ranges, digest)
+        copy(*args, True)
+        update_tests(image, source, target, ranges, digest, paired=True)
     print('Installer checks passed for target identity, mounts, size, short writes and byte readback')
 
 

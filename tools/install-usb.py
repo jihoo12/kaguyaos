@@ -24,7 +24,8 @@ ESP_START = 2048 * SECTOR
 ESP_SIZE = 128 * 2048 * SECTOR
 ESP_END = ESP_START + ESP_SIZE
 WORK = 'KAGUYA/WORK.EFI'
-EFI_FILES = ('BOOT/BOOTX64.EFI', 'KAGUYA/TEST.EFI', 'KAGUYA/SHELL.EFI', WORK)
+SHELL = 'KAGUYA/SHELL.EFI'
+EFI_FILES = ('BOOT/BOOTX64.EFI', 'KAGUYA/TEST.EFI', SHELL, WORK)
 
 
 def require(condition, problem):
@@ -171,9 +172,10 @@ def transfer(image_fd, target_fd, ranges, expected, writing, readback=None):
     print('Verified both GPT copies, the EFI partition and the complete KAGUYA partition.')
 
 
-def validate_workspace_efi(data):
-    """Check the PE32+ envelope and the embedded editor specific to the USB workspace."""
-    require(512 < len(data) <= ESP_SIZE and data.startswith(b'MZ'), 'Invalid WORK.EFI size or DOS header')
+def validate_workspace_efi(data, name=WORK):
+    """Check the PE32+ envelope and the kernel's exact embedded program table."""
+    require(name in (WORK, SHELL), 'Unexpected EFI update target')
+    require(512 < len(data) <= ESP_SIZE and data.startswith(b'MZ'), f'Invalid {name} size or DOS header')
     pe, = struct.unpack_from('<I', data, 60)
     require(64 <= pe <= len(data) - 24 and data[pe:pe + 4] == b'PE\0\0', 'Invalid PE header')
     machine, count, optional_size, flags = struct.unpack_from('<HH12xHH', data, pe + 4)
@@ -191,16 +193,40 @@ def validate_workspace_efi(data):
             sections + 40 * count <= headers <= len(data), 'Expected a PE32+ EFI application')
     require(512 <= alignment <= 65536 and alignment & (alignment - 1) == 0 and
             page >= alignment and page & (page - 1) == 0 and
-            image_size % page == headers % alignment == 0, 'Invalid WORK.EFI alignment')
+            image_size % page == headers % alignment == 0, f'Invalid {name} alignment')
+    programs = ['init', 'ls', 'cat', 'write', 'rm']
+    if name == WORK:
+        programs.append('edit')
+    # build-jihoo-kernel.sh places four u64 fields per program directly
+    # before the names and KEF files. The two kernels have different tables.
+    first = data.find(b'init.kef\0KEF\x01')
+    table = first - 32 * len(programs)
+    image_base, = struct.unpack_from('<Q', data, optional + 24)
+    embedded = None
     executable = False
     for index in range(count):
         size, address, length, offset, attrs = struct.unpack_from('<IIII12xI', data, sections + 40 * index + 8)
         require(address >= headers and address % page == 0 and address + max(size, length) <= image_size and
                 (length == 0 or (headers <= offset <= len(data) - length and offset % alignment == 0)),
-                'Invalid WORK.EFI section')
+                f'Invalid {name} section')
         if attrs & 0x20000000 and address <= entry < address + min(size, length):
             executable = True
-    require(executable and b'edit.kef\0KEF\x01' in data, 'Expected a bootable USB workspace with embedded edit.kef')
+        if offset <= table < first < offset + length:
+            embedded = image_base + address - offset, offset + length
+    require(executable and embedded is not None, f'Expected a bootable kernel with embedded programs in {name}')
+    base, end = embedded
+    pos = first
+    for index, program in enumerate(programs):
+        label = (program + '.kef').encode('ascii')
+        pointer, size, payload, count = struct.unpack_from('<QQQQ', data, table + index * 32)
+        start = pos + len(label) + 1
+        require(pointer == base + pos and size == len(label) and payload == base + start and
+                count >= 20 and start + count <= end and data.startswith(label + b'\0KEF\x01', pos),
+                f'Wrong embedded program table for {name} at {program}.kef')
+        entry, code, memory, stored = struct.unpack_from('<IIII', data, start + 4)
+        require(entry < memory and stored <= memory and 20 <= code and code + stored == count,
+                f'Malformed embedded program in {name}')
+        pos = start + count
 
 
 def esp_files(path):
@@ -233,30 +259,40 @@ class WorkspaceUpdate:
     changes: tuple
 
 
-def prepare_update(image_fd, ranges, before, kernel):
-    require(kernel.is_file(), 'WORK.EFI must be a regular file')
+def stage_kernel(directory, name, kernel):
+    kernel = Path(kernel)
+    require(kernel.is_file(), f'{name} must be a regular file')
     with kernel.open('rb') as source:
         info = os.fstat(source.fileno())
-        require(stat.S_ISREG(info.st_mode) and 512 < info.st_size <= ESP_SIZE, 'Invalid WORK.EFI file')
+        require(stat.S_ISREG(info.st_mode) and 512 < info.st_size <= ESP_SIZE, f'Invalid {name} file')
         payload = source.read(info.st_size)
-        require(len(payload) == info.st_size, 'Short read of WORK.EFI')
-    validate_workspace_efi(payload)
+        require(len(payload) == info.st_size, f'Short read of {name}')
+    validate_workspace_efi(payload, name)
+    candidate = directory / Path(name).name
+    candidate.write_bytes(payload)
+    os.utime(candidate, ns=(info.st_mtime_ns, info.st_mtime_ns))
+    return candidate, hashlib.sha256(payload).digest()
+
+
+def prepare_update(image_fd, ranges, before, kernel, shell=None):
     with tempfile.TemporaryDirectory(prefix='kaguya-efi-') as directory:
-        esp = Path(directory) / 'esp.img'
+        directory = Path(directory)
+        replacements = {WORK: stage_kernel(directory, WORK, kernel)}
+        if shell is not None:
+            replacements[SHELL] = stage_kernel(directory, SHELL, shell)
+        esp = directory / 'esp.img'
         with esp.open('xb') as output:
             for _, data in chunks(image_fd, [(ESP_START, ESP_END)]):
                 require(output.write(data) == len(data), 'Short write to temporary ESP')
         files = esp_files(esp)
-        replacement = hashlib.sha256(payload).digest()
-        if files[WORK] != replacement:
+        for name, (candidate, digest) in replacements.items():
+            if files[name] == digest:
+                continue
             # mtools only sees regular files inside this private directory.
-            candidate = Path(directory) / 'WORK.EFI'
-            candidate.write_bytes(payload)
-            os.utime(candidate, ns=(info.st_mtime_ns, info.st_mtime_ns))
-            subprocess.run(['mcopy', '-m', '-o', '-i', esp, candidate, '::/EFI/' + WORK], check=True)
-            files[WORK] = replacement
-            require(esp.stat().st_size == ESP_SIZE and esp_files(esp) == files,
-                    'Updated ESP failed readback or another EFI file changed')
+            subprocess.run(['mcopy', '-m', '-o', '-i', esp, candidate, '::/EFI/' + name], check=True)
+            files[name] = digest
+        require(esp.stat().st_size == ESP_SIZE and esp_files(esp) == files,
+                'Updated ESP failed readback or another EFI file changed')
         changes = []
         result = hashlib.sha256()
         # Hash the complete prospective image in the same order as transfer().
@@ -285,8 +321,8 @@ def apply_update(image_fd, target_fd, ranges, update, readback=None):
                 offset % SECTOR == len(data) % SECTOR == 0, 'Invalid EFI write range')
     if update.changes:
         if stat.S_ISBLK(os.fstat(target_fd).st_mode):
-            print('Updating WORK.EFI. Keep the drive connected until verification finishes.', flush=True)
-        # The workspace payload follows the FAT and directories in the stock ESP.
+            print('Updating EFI files. Keep the drive connected until verification finishes.', flush=True)
+        # The kernel payloads follow the FAT and directories in the stock ESP.
         for offset, data in reversed(update.changes):
             require(os.pwrite(target_fd, data, offset) == len(data), f'Short EFI write at byte {offset}')
         os.fsync(target_fd)
@@ -294,14 +330,14 @@ def apply_update(image_fd, target_fd, ranges, update, readback=None):
     transfer(image_fd, target_fd, ranges, update.after, False, readback)
 
 
-def preview_update(original, kernel, destination):
+def preview_update(original, kernel, destination, shell=None):
     """Build a new sparse test image without opening a drive or using UDisks."""
     original, kernel, destination = map(Path, (original, kernel, destination))
     require(original.is_file(), 'Expected a regular baseline image')
     with original.open('rb') as image:
         ranges = plan(image, os.fstat(image.fileno()).st_size)
         before = checksum(image.fileno(), ranges)
-        update = prepare_update(image.fileno(), ranges, before, kernel)
+        update = prepare_update(image.fileno(), ranges, before, kernel, shell)
         with destination.open('x+b') as output:
             require(checksum(image.fileno(), ranges, output) == before, 'Baseline changed while copying')
             output.flush()
@@ -334,24 +370,28 @@ def main():
     parser.add_argument('--image', type=Path, help='source image or exact pre-update baseline')
     parser.add_argument('--readback', type=Path, help='save verified regions to a new sparse image for QEMU')
     parser.add_argument('--preview-update', type=Path, metavar='NEW_IMAGE',
-                        help='test the WORK.EFI replacement in a new regular image without opening a drive')
+                        help='test the EFI replacement in a new regular image without opening a drive')
+    parser.add_argument('--update-shell-efi', type=Path, metavar='SHELL.EFI',
+                        help='also update the temporary shell with --update-workspace-efi')
     parser.add_argument('--expect-updated-sha256', metavar='HASH',
                         help='require the updated regions to match a previously tested preview')
     action = parser.add_mutually_exclusive_group()
     action.add_argument('--erase', action='store_true', help='replace all existing partitions and install')
     action.add_argument('--verify', action='store_true', help='compare an installed drive to the fresh image')
     action.add_argument('--update-workspace-efi', type=Path, metavar='WORK.EFI',
-                        help='replace only the workspace kernel on an exact match for --image')
+                        help='replace the workspace kernel on an exact match for --image')
     action.add_argument('--list', metavar='DIR', nargs='?', const='/', help='list files on the USB read-only')
     action.add_argument('--extract', metavar=('PATH', 'NEW_FILE'), nargs=2, help='copy one USB file to the host')
     args = parser.parse_args()
     updating = args.update_workspace_efi is not None
+    if args.update_shell_efi is not None and not updating:
+        parser.error('--update-shell-efi requires --update-workspace-efi')
     if updating and not args.image:
         parser.error('--update-workspace-efi requires --image with the original verified baseline')
     if args.preview_update is not None:
         if not updating or args.device or args.readback or args.expect_updated_sha256 is not None:
-            parser.error('--preview-update takes only --image and --update-workspace-efi')
-        digest = preview_update(args.image, args.update_workspace_efi, args.preview_update)
+            parser.error('--preview-update takes --image, --update-workspace-efi and optional --update-shell-efi')
+        digest = preview_update(args.image, args.update_workspace_efi, args.preview_update, args.update_shell_efi)
         print(f'Preview ready. Updated SHA256: {digest}', flush=True)
         return
     if args.device is None:
@@ -379,9 +419,9 @@ def main():
             print('Preflight only. Nothing was written.')
             return
         if updating:
-            update = prepare_update(image.fileno(), ranges, expected, args.update_workspace_efi)
+            update = prepare_update(image.fileno(), ranges, expected, args.update_workspace_efi, args.update_shell_efi)
             sectors = sum(len(data) for _, data in update.changes) // SECTOR
-            print(f'WORK.EFI update changes {sectors} ESP sectors. Updated SHA256: {update.after}', flush=True)
+            print(f'EFI update changes {sectors} ESP sectors. Updated SHA256: {update.after}', flush=True)
             if args.expect_updated_sha256 is not None:
                 require(args.expect_updated_sha256.lower() == update.after,
                         'Staged EFI update differs from the expected preview. Nothing was written.')
