@@ -1,6 +1,6 @@
 # Jihoo 2 migration
 
-## Current status (2026-12-12)
+## Jihoo 2 port (2026-12-12)
 
 The kernel, userspace, Jogak and the image tool build with Jihoo 2. Assembly supplies CPU, interrupt and syscall boundaries. The legacy Rust tree, Cargo manifests and prebuilt programs are available in the history at `66cfa0f`. Nine former Rust test harnesses now use Jihoo 2. Some separate device and ABI checks use C.
 
@@ -9,6 +9,8 @@ The file-data tests retain the earlier expected I/O traces, return values and bu
 With Jihoo 0.6.0 and tinyasm, the linker records the stored KEF length before BSS alignment. Kernel stacks for user tasks are 64 KiB and the static kernel heap is 4 MiB. These settings were exercised with eight-stage pipelines and repeated execution under QEMU. They are not measured worst-case bounds.
 
 ## Historical migration notes
+
+The [Rust guide](https://github.com/jihoo12/kaguyaos/tree/23a4d2b8a9894242119a9e842c444e9534da8583/.archive/guide) and [reproductions for Jihoo compiler issues 20–24](https://github.com/jihoo12/kaguyaos/tree/23a4d2b8a9894242119a9e842c444e9534da8583/tools/jihoo-regressions) are preserved in the repository history at `23a4d2b`. For the current workflow see [Build and run](../README.md#build-and-run) and [Linux programs and guest development](linux.md).
 
 The remaining entries document the earlier toolchains and checkpoints, including references to files and build commands that have since been retired.
 

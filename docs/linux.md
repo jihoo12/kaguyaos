@@ -37,6 +37,8 @@ shutdown
 
 Ctrl-S saves in the editor. Ctrl-Q exits, with a second press required to discard edits. The shell's `run` command launches the compiler and the resulting program in sequence. It creates an unused `.runNNN` directory in the current directory and removes the temporary executable after loading it. A failed build skips execution. The compiler's own `jihoo run` requires process creation that the Linux layer does not yet provide. Use the shell's `run` or the explicit build command above.
 
+![The native kaguyaOS editor showing the Jihoo greeting example in main.jh](screenshots/editor.png)
+
 With BusyBox installed, the shell also resolves selected applet names. Explicit paths and `exec` bypass aliases. Use `busybox NAME` to select an applet directly. Only applets whose dependencies are available will work.
 
 ```text
@@ -53,7 +55,7 @@ One command line holds 512 bytes, with up to 16 words per stage and eight stages
 
 ## Exchange files with the host
 
-After shutdown, use the same image path on the host. The [disk tool](../tools.md#disk-image-tool) uses the kernel's KAGFAT16 implementation.
+After shutdown, use the same image path on the host. The [disk tool](tools.md#disk-image-tool) uses the kernel's KAGFAT16 implementation.
 
 ```sh
 tool=target/jihoo-tools/kef-tool

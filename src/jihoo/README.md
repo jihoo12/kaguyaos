@@ -31,4 +31,4 @@ bash tools/build-jihoo-kernel.sh nvme-shell
 
 `hardware-test` stops before device initialization. `hardware-shell` is the polled diskless BSP image with external interrupts, timers, APs, network and storage off. `shell` is a separate diskless timer/scheduler checkpoint. `nvme-shell` supplies the complete normal boot and is selected by `build.sh`. Internal artifacts are under `target/jihoo-kernel/MODE/`; public hardware wrappers copy their EFI to `target/hardware-{test,shell}/esp/EFI/BOOT/BOOTX64.EFI`.
 
-See the [migration record](../../docs/jihoo-full-port.md) for earlier checkpoints and the [host tools](../../tools.md) for package selection and KEF layout.
+See the [migration record](../../docs/jihoo-full-port.md) for earlier checkpoints and the [host tools](../../docs/tools.md) for package selection and KEF layout.

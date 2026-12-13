@@ -1,2 +1,0 @@
-static VALUE: Option(u64) = Some(7)
-fn main() { unsafe { println(VALUE.unwrap() == 7) } }

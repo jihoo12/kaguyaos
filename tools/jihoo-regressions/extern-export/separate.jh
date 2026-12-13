@@ -1,2 +1,0 @@
-extern fn callback(value: i64) -> i64
-fn main() { println(unsafe { callback(41) }) }

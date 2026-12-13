@@ -2,7 +2,7 @@
 
 ## Project Overview
 
-kaguyaOS is a hobby x86_64 UEFI operating system kernel written in Jihoo with assembly ABI boundaries. It boots under QEMU with real drivers (NVMe, USB, Ethernet), a FAT16 filesystem, and a userspace shell.
+kaguyaOS is a hobby x86_64 UEFI operating system written in Jihoo with assembly ABI boundaries. It boots under QEMU with NVMe, USB, Ethernet, KAGFAT16 and a userspace shell. The normal kernel runs native KEFs and selected static Linux ELF programs.
 
 ## Environment Setup
 
@@ -32,7 +32,7 @@ Required: Jihoo 2 (`JIHOO_BIN`, `../jihoo2/out/dev-jihoo` or PATH), Clang, LLVM 
 # Build everything + launch QEMU
 ./build_insert_run.sh
 
-# Build kernel + launch QEMU (without rebuilding userspace)
+# Rebuild the kernel and boot the existing programs on the disk
 ./run.sh
 ```
 
@@ -46,7 +46,7 @@ python3 tools/gpu-smoke.py --backend gop --output /tmp/kaguya-gop-smoke
 ```
 
 These boot disposable QEMU snapshots, exercise shell input and capture screenshots/serial logs.
-Other verification is manual:
+See [the Linux compatibility checks](docs/linux.md#verify-in-snapshots) for the guest compiler, BusyBox, editor and ABI tests. For a manual check, follow these steps.
 
 1. Run `./build_insert_run.sh`
 2. In QEMU shell, test commands: `ls`, `cat`, `write`, `rm`, `exec`, `ping`, `shutdown`, plus pipes and redirection (`ls | cat`, `ls > f`, `cat < f`, `>>`) and `wget example.com > page.html`
@@ -87,8 +87,8 @@ Never restore automatic formatting of unrecognized disks during boot.
 - No `unsafe` blocks where avoidable, but heavy use is expected (this is an OS kernel)
 - Assembly entry points and ABI boundaries live in the existing `.S` files.
 - Interrupt-safe spinlocks: all locks disable interrupts (`cli`) on acquire
-- Each user task has its own PML4: slots 128–255 (`0x4000_0000_0000`–`0x8000_0000_0000`) are private, all other slots are copied from the kernel PML4 when the space is created, so add new kernel top-level mappings during boot only
-- User pointers must be mapped with `PAGE_USER` in the current address space (`paging.jihoo_range_mapped`) before kernel access; the identity map is below `0x8000_0000_0000` but kernel-only
+- Each process has its own PML4. Slots 128–255 (`0x4000_0000_0000`–`0x8000_0000_0000`) are private. Other slots initially copy the kernel PML4. Low ELF mappings use private branches in slot 0 and preserve supervisor mappings. Add new kernel top-level mappings during boot only.
+- User pointers must be mapped with `PAGE_USER` in the current address space (`paging.jihoo_range_mapped`) before kernel access. Check output buffers with `paging.user_writable`. The kernel identity map is supervisor-only.
 - Normal builds use the Jihoo standard library with the kernel adapter and the embedded font; no Cargo/font-crate dependency.
 - Comments are sparse — code is self-documenting where possible
 
@@ -100,12 +100,13 @@ Never restore automatic formatting of unrecognized disks during boot.
 | Memory | `heap.jh`, `frame.jh`, `paging.jh`, `space.jh`, `standalone/memory.jh` | Kernel heap/frame pool and owned per-process page tables |
 | CPUs | `acpi.jh`, `standalone/{cpu,processor,smp}.jh`, `standalone/ap.S` | GDT/TSS/IDT, GS state, LAPIC/IOAPIC, AP startup |
 | Tasks | `task.jh`, `standalone/task.S` | Per-CPU queues, cooperative/preemptive scheduling, retirement acknowledgement |
-| Syscalls | `standalone/{ring3,scheduler}.jh`, `standalone/entry.S` | IDs 0..42 via syscall/sysret |
+| Syscalls | `standalone/{ring3,scheduler,linux}.jh`, `standalone/entry.S` | Native IDs 0..51 and a separate Linux syscall table |
+| Programs | `standalone/executable.jh`, `kef.jh`, `elf_header.jh`, `elf.jh` | Native KEFs and static x86_64 Linux ELF loading |
 | Drivers | `pci.jh`, `nvme.jh`, `xhci.jh`, `drivers/net/`, `drivers/display/` | PCI devices and DMA |
 | Network | `net_{base,wire,udp,dns,tcp}.jh` | IRQ receive, IPv4, ICMP, UDP/DNS and client TCP |
 | Files | `filesystem.jh`, `fat.jh`, `file_table.jh`, `pipe_owner.jh` | KAGFAT16, descriptor/shared ownership, blocking pipes |
 | Console | `console.jh`, `font/basic.jh`, `display.jh` | GOP/virtio desktop and text |
-| Userspace | `user/jihoo/` | Seven programs, syscall wrappers, `runtime.S` |
+| Userspace | `user/jihoo/` | Eight native programs, syscall wrappers, `runtime.S` |
 | Host tools | `tools/kef-tool/main.jh`, `tools/jogak/main.jh` | Jihoo image manipulation and driver selection |
 
 ## Common Tasks
@@ -119,7 +120,6 @@ Never restore automatic formatting of unrecognized disks during boot.
 ## QEMU Debug
 
 ```bash
-# Serial output is on stdio
-# QEMU logs to qemu.log (int,cpu_reset events)
-# Add -d in trace flags to run.sh for more verbose logging
+# Serial output defaults to stdio. Enable logging of interrupts and CPU resets.
+KAGUYA_TRACE=1 KAGUYA_SERIAL=file:serial.log ./run.sh -snapshot
 ```
