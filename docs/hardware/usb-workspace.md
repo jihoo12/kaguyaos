@@ -1,5 +1,7 @@
 # kaguyaOS USB workspace
 
+[한국어 부팅 안내](usb-quickstart.ko.md) · [Boot menu](../screenshots/usb-menu.png) · [Editor](../screenshots/usb-hangul.png) · [After a cold boot](../screenshots/usb-reboot.png)
+
 The workspace is an experimental offline environment for notes and Jihoo development. A single USB drive holds a UEFI menu, three EFI applications, native tools and your files. The firmware must allow unsigned x86_64 EFI applications. Boot through the one-time UEFI menu. No firmware entry or internal disk installation is required.
 
 ## First boot
@@ -49,6 +51,8 @@ python3 tools/usb-workspace-smoke.py
 The image is `target/usb-workspace/kaguya-usb.img`. Each build replaces this file with a fresh one. The default build includes the compiler and library from `../jihoo2` and `work/main.jh`. Set `KAGUYA_JIHOO=0` to omit them, or `KAGUYA_BUSYBOX=/path/to/static/busybox` to add your own x86_64 Linux executable. Set `KAGUYA_XHCI_INDEX=1` at build time to select the second PCI xHCI controller instead of the first.
 
 The smoke test uses a private sparse copy and separate QEMU processes. It exercises the menu, Korean text, pipes, power-off, reading saved files after a cold boot with reversed ports, and the compiler and BusyBox if present. It checks block write counts, a second disk, a keyboard on another controller, damaged files and metadata, and compares boot regions. Screenshots and serial logs are under `target/usb-workspace/smoke/`.
+
+Use `--large-workspace` to repeat the two workspace boots on Q35 with 32 GiB of guest RAM, 12 virtual CPUs, four xHCI controllers and two devices advertising a keyboard. Only the first usable keyboard on the selected controller receives input. Secondary CPUs and other controllers stay unused by kaguyaOS.
 
 ## Install a fresh drive from Linux
 

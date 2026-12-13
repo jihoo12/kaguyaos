@@ -96,20 +96,22 @@ class Session:
 
 
 @contextmanager
-def guest(tmp, out, name, choice, reverse=False, extra=False, split=False):
+def guest(tmp, out, name, choice, reverse=False, extra=False, split=False, large=False):
     log = out / f'{name}.log'
     log.write_bytes(b'')
     qmp = tmp / 'monitor.sock'
     qmp.unlink(missing_ok=True)
     disk_port, key_port = (7, 2) if reverse else (2, 7)
     command = [
-        'qemu-system-x86_64', '-bios', os.environ['OVMF_BIOS'], '-cpu', 'qemu64,+rdrand',
-        '-m', '512', '-smp', '2', '-no-reboot', '-display', 'none', '-vga', 'none',
+        'qemu-system-x86_64', '-bios', os.environ['OVMF_BIOS'],
+        '-cpu', 'max' if large else 'qemu64,+rdrand',
+        '-m', '32G' if large else '512', '-smp', '12' if large else '2',
+        '-no-reboot', '-display', 'none', '-vga', 'none',
         '-device', 'VGA,xres=2560,yres=1440,vgamem_mb=64', '-nic', 'none',
         '-serial', f'file:{log}', '-qmp', f'unix:{qmp},server=on,wait=off',
         '-device', 'qemu-xhci,id=xhci,p2=8,p3=0,msi=off,msix=off',
         '-drive', f'file={tmp}/usb.img,format=raw,if=none,id=usbdisk',
-        '-device', f'usb-storage,bus=xhci.0,drive=usbdisk,port={disk_port},bootindex=1',
+        '-device', f'usb-storage,bus=xhci.0,drive=usbdisk,port={disk_port},bootindex=1,removable=on',
         '-device', 'usb-mouse,bus=xhci.0,port=6',
         '-drive', f'file={tmp}/internal.img,format=raw,if=none,id=internal',
         '-device', 'nvme,drive=internal,serial=must-stay-unused',
@@ -117,6 +119,12 @@ def guest(tmp, out, name, choice, reverse=False, extra=False, split=False):
     if split:
         command += ['-device', 'qemu-xhci,id=other,p2=8,p3=0,msi=off,msix=off']
     controller = 'other' if split else 'xhci'
+    if large:
+        # The later root port advertises another boot keyboard, as some
+        # mouse receivers do. Send monitor input to the primary keyboard.
+        command += ['-machine', 'q35', '-device', 'usb-kbd,bus=xhci.0,port=8']
+        for index in range(1, 4):
+            command += ['-device', f'qemu-xhci,id=spare{index},p2=2,p3=2']
     command += ['-device', f'usb-kbd,bus={controller}.0,port={key_port}']
     if extra:
         command += ['-drive', f'file={tmp}/extra.img,format=raw,if=none,id=extra',
@@ -180,10 +188,10 @@ def host(command, *args):
     return subprocess.check_output([TOOL, command, *args], text=True)
 
 
-def workspace(tmp, out, files):
+def workspace(tmp, out, files, large):
     compiler = 'jihoo ' in files
     note = 'saved on usb\n안녕하세요 한글'
-    with guest(tmp, out, 'workspace', '3') as vm:
+    with guest(tmp, out, 'workspace', '3', large=large) as vm:
         for marker in ['USB: mounted boot drive KAGUYA', 'GOP: 2560 x 1440',
                        'display: selected gop (2x)', 'USB workspace. Files persist']:
             require(marker in vm.text(), f'Missing {marker!r}')
@@ -220,7 +228,7 @@ def workspace(tmp, out, files):
     host('extract-usb', disk, 'work/usb-note', tmp / 'note')
     require((tmp / 'note').read_bytes() == note.encode(), 'Host extraction failed')
     # Start a new QEMU process with the two root ports reversed.
-    with guest(tmp, out, 'reboot', '3', reverse=True) as vm:
+    with guest(tmp, out, 'reboot', '3', reverse=True, large=large) as vm:
         require('USB: mounted boot drive KAGUYA' in vm.text(), 'USB remount failed')
         vm.command('cat work/usb-note', '\n' + note)
         vm.command('cat work/copied', '\n' + note)
@@ -295,6 +303,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--image', type=Path, default=BASE / 'kaguya-usb.img')
     parser.add_argument('--output', type=Path, default=BASE / 'smoke')
+    parser.add_argument('--large-workspace', action='store_true',
+                        help='test the two workspace boots on Q35 with 32 GiB, 12 CPUs and four controllers')
     args = parser.parse_args()
     image = args.image.resolve()
     require(image.is_file(), 'Expected a regular USB image')
@@ -314,7 +324,7 @@ def main():
                 fake.write(b'untouched')
                 fake.truncate(16 * 1024 * 1024)
         before = digest(tmp / 'internal.img')
-        workspace(tmp, out, files)
+        workspace(tmp, out, files, args.large_workspace)
         isolation(tmp, out, start, size)
         for name in ['internal.img', 'extra.img']:
             require(digest(tmp / name) == before, f'Unexpected write to {name}')
