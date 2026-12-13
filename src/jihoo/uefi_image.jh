@@ -1,0 +1,29 @@
+import std.uefi
+
+// Prefix of EFI_LOADED_IMAGE_PROTOCOL through DeviceHandle.
+struct LoadedImage {
+    revision: u32
+    parent: uefi.Handle
+    table: *uefi.SystemTable
+    device: uefi.Handle
+}
+
+fn protocol(handle: uefi.Handle, guid: uefi.Guid) -> *u8 {
+    var result: *u8 = null
+    unsafe {
+        if handle == null || uefi.boot_services().handle_protocol(handle, &guid, &result) != 0 { return null }
+    }
+    result
+}
+
+pub fn device(image: uefi.Handle) -> uefi.Handle {
+    let loaded = protocol(image, uefi.Guid { a: 0x5b1b31a1, b: 0x9562, c: 0x11d2,
+        d: [0x8e, 0x3f, 0, 0xa0, 0xc9, 0x69, 0x72, 0x3b] }) as *LoadedImage
+    if loaded == null { null } else { unsafe { loaded.device } }
+}
+
+// Firmware owns the path. Copy any information needed after ExitBootServices.
+pub fn path(device: uefi.Handle) -> *u8 {
+    protocol(device, uefi.Guid { a: 0x09576e91, b: 0x6d3f, c: 0x11d2,
+        d: [0x8e, 0x39, 0, 0xa0, 0xc9, 0x69, 0x72, 0x3b] })
+}

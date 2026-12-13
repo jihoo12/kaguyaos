@@ -1,0 +1,48 @@
+unsafe fn field(node: *u8, offset: i64, width: i64) -> u64 {
+    var value: u64 = 0
+    for i in 0..width { value |= node[offset + i] as u64 << (i * 8) }
+    value
+}
+
+// Parse the firmware-owned EFI_DEVICE_PATH_PROTOCOL before ExitBootServices.
+// Only accept a single, direct USB device followed by the first GPT partition.
+pub unsafe fn esp_guid(path: *u8, limit: i64) -> Option([u8; 16]) {
+    if path == null || limit < 4 { return None }
+    var usb = false
+    var lun = false
+    var partition = false
+    var guid: [u8; 16] = [0; 16]
+    var offset = 0
+    while offset <= limit - 4 {
+        let node = path + offset
+        let kind = node[0]
+        let subtype = node[1]
+        let length = field(node, 2, 2) as i64
+        if length < 4 || length > limit - offset { return None }
+        if kind == 0x7f {
+            if subtype == 0xff && length == 4 && partition { return Some(guid) }
+            return None
+        }
+        if partition { return None }
+        if kind == 3 && subtype == 5 {
+            if usb || length != 6 { return None }
+            usb = true
+        } else if kind == 3 && subtype == 0x11 {
+            if !usb || lun || length != 5 || node[4] != 0 { return None }
+            lun = true
+        } else if kind == 4 && subtype == 1 {
+            if !usb || length != 42 || node[40] != 2 || node[41] != 2 { return None }
+            let number = field(node, 4, 4)
+            let start = field(node, 8, 8)
+            let sectors = field(node, 16, 8)
+            if number != 1 || start != 2048 || sectors == 0 { return None }
+            for i in 0..16 { guid[i] = node[24 + i] }
+            if guid == [0; 16] { return None }
+            partition = true
+        } else if usb || (kind != 1 && kind != 2) {
+            return None
+        }
+        offset += length
+    }
+    None
+}

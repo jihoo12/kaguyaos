@@ -1,0 +1,46 @@
+import usb_boot
+
+fn accepts(path: [u8]) -> bool {
+    unsafe { usb_boot.esp_guid(&path[0], path.len).is_some() }
+}
+
+fn main() {
+    var path: [u8; 64] = [0; 64]
+    let head: [u8; 16] = [1, 1, 6, 0, 0, 6, 3, 5, 6, 0, 1, 0, 4, 1, 42, 0]
+    for i in 0..head.len { path[i] = head[i] }
+    path[16] = 1
+    path[21] = 8
+    path[30] = 2
+    path[52] = 2
+    path[53] = 2
+    path[54] = 0x7f
+    path[55] = 0xff
+    path[56] = 4
+    let guid: [u8; 16] = [0xff, 1, 2, 3, 4, 5, 6, 0x80, 8, 9, 10, 11, 12, 13, 14, 0]
+    for i in 0..guid.len { path[36 + i] = guid[i] }
+    unsafe {
+        assert(usb_boot.esp_guid(&path[0], path.len).unwrap() == guid, "GUID byte order")
+        assert(usb_boot.esp_guid(null, 4096).is_none(), "missing firmware path")
+        for i in 0..58 { assert(usb_boot.esp_guid(&path[0], i).is_none(), "truncated node") }
+    }
+    for index in [6, 7, 8, 9, 12, 13, 14, 16, 17, 20, 21, 30, 52, 53, 54, 55, 56] {
+        var bad = path
+        bad[index] ^= 2
+        assert(!accepts(bad), "invalid path accepted")
+    }
+    var duplicate = path
+    duplicate[0] = 3
+    duplicate[1] = 5
+    assert(!accepts(duplicate), "hub path")
+    var empty = path
+    for i in 0..16 { empty[36 + i] = 0 }
+    assert(!accepts(empty), "zero partition identifier")
+    var lun = path
+    for i in 0..46 { lun[62 - i] = path[57 - i] }
+    let unit: [u8; 5] = [3, 0x11, 5, 0, 0]
+    for i in 0..unit.len { lun[12 + i] = unit[i] }
+    assert(accepts(lun), "USB logical unit zero")
+    lun[16] = 1
+    assert(!accepts(lun), "unsupported LUN")
+    println("Jihoo USB boot: GPT signature, USB path, logical unit and malformed node checks passed")
+}
