@@ -70,18 +70,14 @@ fn extract(source: HostStat, path: str, data: [u8], exclusive: bool) -> Result((
     Ok(())
 }
 
-fn inspect(args: [str], sink io: fat.DataIo, sink source: HostStat) -> Result((), str) {
-    let volume = unsafe { filesystem.Volume.new(io) }
-    if volume.check().is_err() { return Err("unrecognized image") }
+fn inspect(args: [str], sink volume: filesystem.Volume, sink source: HostStat) -> Result((), str) {
     let command = args[1]
-    if command == "check" || command == "check-usb" {
+    if command == "check" || command == "check-large" {
         if args.len != 3 { return Err("expected one image") }
-        if command == "check-usb" {
-            match usb_fs_check.verify(io) {
-                Err(reason) => { println(reason); return Err("USB filesystem check failed") }
-                Ok(()) => {}
-            }
-            println("USB GPT and KAGFAT16 metadata verified")
+        if volume.large() {
+            println("Large KAGFAT16 image recognized")
+        } else if command == "check-large" {
+            return Err("expected a large KAGFAT16 image")
         } else { println("KAGFAT16 image recognized") }
     } else if command == "list" || command == "list-usb" {
         if args.len > 4 { return Err("expected IMAGE [PATH]") }
@@ -94,7 +90,7 @@ fn inspect(args: [str], sink io: fat.DataIo, sink source: HostStat) -> Result(()
     } else {
         if args.len != 5 { return Err("expected IMAGE NAME DESTINATION") }
         let Ok((_, size, directory)) = volume.stat(args[3]) else { return Err("file not found") }
-        if directory || size > io.clusters as u64 * 4096 { return Err("invalid file or size") }
+        if directory || size > volume.clusters() * 4096 { return Err("invalid file or size") }
         var data = Vec(u8).filled(size as i64, 0)
         if size > 0 {
             let Ok(count) = volume.read_into(args[3], &data[0], size) else { return Err("read failed") }
@@ -107,10 +103,10 @@ fn inspect(args: [str], sink io: fat.DataIo, sink source: HostStat) -> Result(()
 
 fn operation() -> Result((), str) {
     let args = env.args()
-    if args.len() < 3 { return Err("usage: kef-tool format|check|list|mkdir|rmdir|insert|insert-linux|extract|delete|check-usb|list-usb|extract-usb IMAGE [ARGS]") }
+    if args.len() < 3 { return Err("usage: kef-tool format|format-large|check|check-large|list|mkdir|rmdir|insert|insert-linux|extract|delete|check-usb|list-usb|extract-usb IMAGE [ARGS]") }
     let command = args[1]
     let usb = command == "check-usb" || command == "list-usb" || command == "extract-usb"
-    let read_only = usb || command == "check" || command == "list" || command == "extract"
+    let read_only = usb || command == "check" || command == "check-large" || command == "list" || command == "extract"
     let flags = if read_only { os.READ } else { os.READ_WRITE }
     // A desktop broker can grant read access to an already-open drive
     // without granting permission to reopen its device node.
@@ -120,6 +116,7 @@ fn operation() -> Result((), str) {
                } }
     let source = file_info(file.fd())?
     let kind = source.mode & 0o170000
+    if command == "check-large" && kind != 0o100000 { return Err("expected a regular image file") }
     if kind != 0o100000 && !(read_only && kind == 0o060000) {
         return Err(if read_only { "expected an image file or block device" } else { "writes require a regular image file" })
     }
@@ -138,7 +135,19 @@ fn operation() -> Result((), str) {
             Some(partition) => partition
             None => return Err("invalid kaguyaOS USB partition layout or filesystem")
         }
-        return inspect(args, unsafe { usb_volume.io(&partition) }, source)
+        let data = unsafe { usb_volume.io(&partition) }
+        if command == "check-usb" {
+            if args.len() != 3 { return Err("expected one image") }
+            match usb_fs_check.verify(data) {
+                Err(reason) => { println(reason); return Err("USB filesystem check failed") }
+                Ok(()) => {}
+            }
+            println("USB GPT and KAGFAT16 metadata verified")
+            return Ok(())
+        }
+        let volume = unsafe { filesystem.Volume.new(data) }
+        if volume.check().is_err() { return Err("unrecognized image") }
+        return inspect(args, volume, source)
     }
     if command != "format" {
         if image_read(io.context, 0, 1, &sector[0]) != 0 { return Err("cannot read image") }
@@ -148,14 +157,24 @@ fn operation() -> Result((), str) {
             return Err("GPT disk detected, use check-usb, list-usb or extract-usb")
         }
     }
-    if read_only { return inspect(args, io, source) }
-    var volume = unsafe { filesystem.Volume.new(io) }
-    if command == "format" {
+    if command == "format-large" {
+        if args.len() != 3 { return Err("usage: kef-tool format-large IMAGE") }
+        match unsafe { filesystem.Volume.format_large(io, sectors) } {
+            Err(-4) => return Err("image too small for the large layout (need 522544 sectors)")
+            Err(_) => return Err("format failed")
+            Ok(()) => println("Disk formatted with large KAGFAT16 layout.")
+        }
+    } else if command == "format" {
         if args.len() != 3 { return Err("usage: kef-tool format IMAGE") }
+        var volume = unsafe { filesystem.Volume.new(io) }
         if volume.format().is_err() { return Err("format failed") }
         println("Disk formatted with KAGFAT16 layout.")
     } else {
-        if volume.check().is_err() { return Err("unrecognized image; use the explicit format command to initialize it") }
+        var volume = match unsafe { filesystem.Volume.mount_disk(io, sectors) } {
+            Ok(volume) => volume
+            Err(_) => return Err("unrecognized image; use the explicit format command to initialize it")
+        }
+        if read_only { return inspect(args, volume, source) }
         if command == "mkdir" {
             if args.len() != 4 { return Err("usage: kef-tool mkdir IMAGE PATH") }
             match volume.mkdir(args[3]) {

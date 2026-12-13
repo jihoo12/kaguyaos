@@ -1,0 +1,136 @@
+import fat
+import filesystem
+
+// Back only the metadata and three data clusters. All remaining FAT entries
+// are occupied so the allocator has to cross the original FAT boundary.
+const DIRECTORY = 256 * 512
+const METADATA = 320 * 512
+const SECTORS: u64 = 522544
+
+struct Disk {
+    data: Vec(u8)
+    writes: i64
+    fail: u64
+}
+
+fn transfer(context: *u8, lba: u64, count: u32, bytes: *u8, writing: bool) -> i32 {
+    let start = if lba < 320 {
+        assert(count == 1, "overlapping metadata transfer")
+        lba as i64 * 512
+    } else {
+        assert(count == 8 && lba <= SECTORS - 8, "outside volume")
+        match lba {
+            131368 => METADATA
+            131376 => METADATA + 4096
+            522536 => METADATA + 8192
+            _ => panic("unexpected data cluster")
+        }
+    }
+    unsafe {
+        let disk = context as *Disk
+        if lba == disk.fail { return -3 }
+        let sector = &disk.data[start]
+        if writing {
+            disk.writes += 1
+            mem_copy(sector, bytes, count as i64 * 512)
+        } else { mem_copy(bytes, sector, count as i64 * 512) }
+    }
+    0
+}
+
+fn read_block(context: *u8, lba: u64, count: u32, bytes: *u8) -> i32 {
+    transfer(context, lba, count, bytes, false)
+}
+
+fn write_block(context: *u8, lba: u64, count: u32, bytes: *u8) -> i32 {
+    transfer(context, lba, count, bytes, true)
+}
+
+fn initialization(io: fat.DataIo, inout disk: Disk) {
+    unsafe {
+        assert(filesystem.Volume.mount_disk(io, SECTORS).is_err(), "mounted blank disk")
+        assert(filesystem.Volume.format_large(io, SECTORS - 1).is_err(), "formatted short disk")
+        assert(disk.writes == 0, "writes before explicit format")
+        disk.fail = 319
+        assert(filesystem.Volume.format_large(io, SECTORS).is_err(), "ignored directory write failure")
+        disk.fail = SECTORS
+        assert(filesystem.Volume.mount_disk(io, SECTORS).is_err(), "mounted incomplete format")
+        filesystem.Volume.format_large(io, SECTORS).unwrap()
+        let writes = disk.writes
+        assert(filesystem.Volume.mount_disk(io, SECTORS - 1).is_err(), "mounted truncated volume")
+        for at in [0, 8, 10, 14, 18, 22, 26, 30, 34, 512, 514] {
+            disk.data[at] ^= 1
+            assert(filesystem.Volume.mount_disk(io, SECTORS).is_err(), "accepted damaged layout")
+            disk.data[at] ^= 1
+        }
+        let legacy = filesystem.Volume.new(io)
+        assert(legacy.check().is_err(), "legacy volume accepted new magic")
+        var volume = filesystem.Volume.mount_disk(io, SECTORS).unwrap()
+        assert(volume.format().unwrap_err() == -2, "guest format allowed on large image")
+        let initial = volume.usage().unwrap()
+        assert(initial.clusters == 65278 && initial.free_clusters == 65278, "large FAT capacity")
+        assert(initial.free_slots == 1024 && disk.writes == writes, "initial slots and read-only mount")
+    }
+}
+
+fn main() {
+    var disk = Disk { data: Vec(u8).filled(METADATA + 3 * 4096, 0), writes: 0, fail: SECTORS }
+    let io = fat.DataIo { context: &disk as *u8, read: read_block, write: write_block, clusters: 0 }
+    initialization(io, &disk)
+    unsafe { mem_fill(&disk.data[516], 0xff, DIRECTORY - 516) }
+    for id in [0x3fff, 0x4000, 0xfeff] {
+        disk.data[512 + id * 2] = 0
+        disk.data[513 + id * 2] = 0
+    }
+    var volume = unsafe { filesystem.Volume.mount_disk(io, SECTORS) }.unwrap()
+    for i in 0..256 { volume.create("file" + i.to_string().as_str(), null, 0).unwrap() }
+    volume.mkdir("src").unwrap()
+    volume.mkdir("src/lib").unwrap()
+    let inode = volume.stat("src/lib").unwrap().0
+    assert(volume.directory_path(inode).unwrap().as_str() == "/src/lib", "slot 256 aliased root")
+    let bytes = Vec(u8).filled(8192, 42)
+    volume.create("src/lib/data", &bytes[0], 8192).unwrap()
+    let id = volume.open("src/lib/data", false, false).unwrap()
+    assert(volume.write_at(id, None, &bytes[0], 8192).unwrap() == (8192, 4096), "partial write")
+    assert(volume.write_at(id, None, &bytes[0], 1).unwrap_err() == -5, "wrote past final cluster")
+    assert(volume.usage().unwrap().free_clusters == 0, "last cluster not counted")
+    var out: [u8; 4096] = [0; 4096]
+    assert(volume.read_at(id, 8192, &out[0], 4096).unwrap() == 4096 && out[0..4096] == bytes[0..4096], "last cluster")
+    disk.data[512 + 0x4000 * 2] = 0
+    disk.data[513 + 0x4000 * 2] = 0xff
+    assert(volume.read_at(id, 8192, &out[0], 1).unwrap_err() == -3, "read invalid cluster")
+    assert(volume.write_at(id, Some(8192), &bytes[0], 1).unwrap_err() == -3, "wrote invalid cluster")
+    disk.data[512 + 0x4000 * 2] = 0xff
+    disk.data[513 + 0x4000 * 2] = 0xfe
+    let cursor = volume.scan_dir("src/lib", 256, fn(slot, ino, name, size, first, dir) { false }).unwrap()
+    assert(cursor == 258, "interrupted scan lost high slot")
+    let end = volume.scan_dir("src/lib", cursor, fn(slot, ino, name, size, first, dir) {
+        slot == 258 && name == "data".as_bytes() && first == 0x3fff && size == 12288
+    }).unwrap()
+    assert(end == 1024 && volume.list_dir("src/lib").unwrap().len() == 1, "resumed scan")
+    volume.rename("src", "tree", false).unwrap()
+    assert(volume.directory_path(inode).unwrap().as_str() == "/tree/lib", "moved high directory")
+    assert(volume.rename("tree", "tree/lib/again", false).unwrap_err() == -2, "created cycle")
+    for i in 259..1023 { volume.create("file" + i.to_string().as_str(), null, 0).unwrap() }
+    volume.mkdir("final").unwrap()
+    assert(volume.usage().unwrap().free_slots == 0, "last directory slot not counted")
+    assert(volume.mkdir("overflow").unwrap_err() == -5, "exceeded slot count")
+    volume.delete("file0").unwrap()
+    volume.rename("tree/lib/data", "final/new", false).unwrap()
+    assert(volume.size(id).unwrap() == 12288, "lost open handle")
+    volume.mkdir("final/child").unwrap()
+    assert(volume.rmdir("final").unwrap_err() == -21, "removed occupied high directory")
+    drop(volume)
+    var next = unsafe { filesystem.Volume.mount_disk(io, SECTORS) }.unwrap()
+    let child = next.stat("final/child").unwrap().0
+    assert(next.directory_path(child).unwrap().as_str() == "/final/child", "last slot parent")
+    assert(next.read_file("final/new").unwrap() == Vec(u8).filled(12288, 42), "remounted data")
+    let old = next.open("final/new", false, false).unwrap()
+    next.delete("final/new").unwrap()
+    next.rmdir("final/child").unwrap()
+    next.rmdir("final").unwrap()
+    assert(next.size(old).unwrap_err() == -6 && next.directory_path(child).is_err(), "stale handle")
+    let status = next.usage().unwrap()
+    assert(status.free_slots == 3 && status.free_clusters == 3, "leaked large file or directory")
+    println("Large KAGFAT16 passed bounds, metadata, high directories, last cluster, remount and no autoformat")
+}

@@ -1,5 +1,8 @@
 import fat
 
+const ROOT_SLOT: u64 = 0xffffffffffffffff
+const INODE_BASE: u64 = 256
+
 #[derive(Eq)]
 pub struct FileId {
     slot: u64
@@ -7,7 +10,7 @@ pub struct FileId {
 }
 
 impl FileId {
-    pub fn inode(self) -> u64 { (self.generation as u64 << 32) | (256 + self.slot) }
+    pub fn inode(self) -> u64 { (self.generation as u64 << 32) | (INODE_BASE + self.slot) }
 }
 
 pub struct FileEntry {
@@ -24,11 +27,8 @@ pub struct Usage {
 
 pub struct Volume {
     io: fat.DataIo
-    generations: [u32; 256]
-}
-
-impl Drop for Volume {
-    fn drop(inout self) {}
+    layout: fat.Layout
+    generations: Vec(u32)
 }
 
 fn status(code: i32) -> Result((), i32) {
@@ -77,14 +77,14 @@ fn lossy_name(bytes: *u8, length: i64) -> String {
                 count += 1
             }
             if width > 1 && count == width { text.push_str(make_str(bytes + at, count)) }
-            else { text.push_str("�") }
+            else { text.push_str("\u{fffd}") }
             at += count
         }
     }
     text
 }
 
-// A directory consumes one of the same 256 slots as a file. It has no
+// A directory consumes one of the same slots as a file. It has no
 // cluster chain, so bytes 0..27 are available for a NUL-terminated name.
 struct Location {
     parent: u64
@@ -96,7 +96,7 @@ struct Location {
 impl Location {
     fn exists(self) -> bool { self.entry[28] != 0 }
     fn directory(self) -> bool { self.entry[28] == 2 }
-    fn index(self) -> u64 { if self.slot == 256 { 0 } else { self.slot + 1 } }
+    fn index(self) -> u64 { if self.slot == ROOT_SLOT { 0 } else { self.slot + 1 } }
     fn first(self) -> u16 {
         if self.directory() { return 0 }
         unsafe { get(&self.entry[0], 22, 2) as u16 }
@@ -121,25 +121,82 @@ fn mutable_name(path: str) -> bool {
 }
 
 impl Volume {
+    fn with_layout(io: fat.DataIo, layout: fat.Layout) -> Volume {
+        Volume { io, layout, generations: Vec(u32).filled(layout.slots() as i64, 0) }
+    }
+
     // Callbacks and backing context must remain valid while the volume is used.
+    // RAM disks and USB partitions always use the original layout.
     pub unsafe fn new(io: fat.DataIo) -> Volume {
-        Volume { io: io, generations: zeroed([u32; 256]) }
+        Volume.with_layout(io, fat.Layout.Legacy)
+    }
+
+    fn disk(io: fat.DataIo, sectors: u64, layout: fat.Layout) -> Result(Volume, i32) {
+        if sectors < layout.data_start() + 8 { return Err(-4) }
+        let clusters = min((sectors - layout.data_start()) / 8, layout.max_clusters())
+        if layout == fat.Layout.Large && clusters != layout.max_clusters() { return Err(-4) }
+        var device = io
+        device.clusters = clusters as u32
+        Ok(Volume.with_layout(device, layout))
+    }
+
+    // Only a flat NVMe namespace or host image can opt into the larger layout.
+    // The original 1 GiB images can advertise more clusters than their FAT holds.
+    pub unsafe fn mount_disk(io: fat.DataIo, sectors: u64) -> Result(Volume, i32) {
+        if sectors < 89 { return Err(-4) }
+        var sector: [u8; 512] = [0; 512]
+        status(io.read(io.context, 0, 1, &sector[0]))?
+        let magic = get(&sector[0], 0, 8)
+        let layout = if magic == fat.Layout.Large.magic() { fat.Layout.Large }
+                     else if magic == fat.Layout.Legacy.magic() { fat.Layout.Legacy }
+                     else { return Err(-4) }
+        let volume = Volume.disk(io, sectors, layout)?
+        let expected = volume.header()
+        let fields = if layout == fat.Layout.Large { 38 } else { 34 }
+        if sector[0..fields] != expected[0..fields] { return Err(-4) }
+        status(io.read(io.context, 1, 1, &sector[0]))?
+        if get(&sector[0], 0, 4) != 0xfffffff8 { return Err(-4) }
+        Ok(volume)
     }
 
     fn context(self) -> *u8 { unsafe { &self.io as *u8 } }
 
+    fn header(self) -> [u8; 512] {
+        var sector: [u8; 512] = [0; 512]
+        unsafe {
+            put(&sector[0], 0, self.layout.magic(), 8)
+            put(&sector[0], 8, 512, 2)
+            put(&sector[0], 10, 8, 4)
+            put(&sector[0], 14, 1, 4)
+            put(&sector[0], 18, self.layout.root_start() - 1, 4)
+            put(&sector[0], 22, self.layout.root_start(), 4)
+            put(&sector[0], 26, self.layout.slots() / 16, 4)
+            put(&sector[0], 30, self.layout.data_start(), 4)
+            put(&sector[0], 34, self.io.clusters as u64, 4)
+        }
+        sector
+    }
+
     pub fn check(self) -> Result((), i32) {
         var sector: [u8; 512] = [0; 512]
         status(read_sector(self.context(), 0, &sector[0]))?
-        if (unsafe { get(&sector[0], 0, 8) }) != 0x4b41474641543136 { return Err(-4) }
+        if (unsafe { get(&sector[0], 0, 8) }) != self.layout.magic() { return Err(-4) }
+        if self.large() {
+            let expected = self.header()
+            if sector[0..38] != expected[0..38] { return Err(-4) }
+        }
         Ok(())
     }
 
+    pub fn large(self) -> bool { self.layout == fat.Layout.Large }
+
+    pub fn clusters(self) -> u64 { min(self.io.clusters as u64, self.layout.max_clusters()) }
+
     // Mirror the allocator's limits. Lost chains still occupy space and all
-    // directories share the same 256 slots.
+    // directories share the same set of slots.
     pub fn usage(self) -> Result(Usage, i32) {
         self.check()?
-        let clusters = min(self.io.clusters as u64, 16382)
+        let clusters = self.clusters()
         if clusters == 0 { return Err(-3) }
         var result = Usage { clusters, free_clusters: 0, free_slots: 0 }
         var sector: [u8; 512] = [0; 512]
@@ -150,7 +207,7 @@ impl Volume {
             let offset = cluster % 256 * 2
             if sector[offset] == 0 && sector[offset + 1] == 0 { result.free_clusters += 1 }
         }
-        for lba in 65..81 {
+        for lba in self.layout.root_start() as i64..self.layout.data_start() as i64 {
             status(read_sector(self.context(), lba as u64, &sector[0]))?
             for i in 0..16 {
                 if sector[i * 32 + 28] == 0 { result.free_slots += 1 }
@@ -166,13 +223,13 @@ impl Volume {
 
     fn read_entry(self, slot: u64) -> Result([u8; 32], i32) {
         var entry: [u8; 32] = [0; 32]
-        status(fat.jihoo_dir_read(slot, &entry[0], self.context(), read_sector))?
+        status(fat.dir_read(self.layout, slot, &entry[0], self.context(), read_sector))?
         Ok(entry)
     }
 
     fn write_entry(inout self, slot: u64, entry: [u8; 32]) -> Result((), i32) {
-        if slot >= 256 { return Err(-2) }
-        status(unsafe { fat.jihoo_dir_write(slot, &entry[0], self.context(), read_sector, write_sector) })?
+        if slot >= self.layout.slots() { return Err(-2) }
+        status(fat.dir_write(self.layout, slot, &entry[0], self.context(), read_sector, write_sector))?
         if entry[28] == 0 { self.retire(slot) }
         Ok(())
     }
@@ -183,7 +240,7 @@ impl Volume {
             root[28] = 2
             return Ok(root)
         }
-        if index > 256 { return Err(-3) }
+        if index > self.layout.slots() { return Err(-3) }
         let entry = self.read_entry(index - 1)?
         if entry[28] != 2 { return Err(-6) }
         Ok(entry)
@@ -192,7 +249,7 @@ impl Volume {
     fn parent(self, index: u64) -> Result(u64, i32) {
         let record = self.dir_record(index)?
         let parent = unsafe { get(&record[0], 29, 2) }
-        if parent > 256 { return Err(-3) }
+        if parent > self.layout.slots() { return Err(-3) }
         Ok(parent)
     }
 
@@ -210,12 +267,12 @@ impl Volume {
             if name == ".." { parent = self.parent(parent)?; continue }
             if name.len > 27 { return Err(-22) }
             var entry: [u8; 32] = [0; 32]
-            let slot = fat.find_in(parent, name, &entry[0], self.context(), read_sector)
+            let slot = fat.find_entry(self.layout, parent, name, &entry[0], self.context(), read_sector)
             if slot < 0 { return Err(slot) }
             if at == path.len { return Ok(Location { parent, name, slot: slot as u64, entry }) }
             while at < path.len && path[at] == '/' { at += 1 }
-            if slot == 256 {
-                if mkdir && at == path.len { return Ok(Location { parent, name, slot: 256, entry }) }
+            if slot as u64 == self.layout.slots() {
+                if mkdir && at == path.len { return Ok(Location { parent, name, slot: slot as u64, entry }) }
                 return Err(-6)
             }
             if entry[28] != 2 { return Err(-20) }
@@ -223,7 +280,7 @@ impl Volume {
             parent = slot as u64 + 1
         }
         let entry = self.dir_record(parent)?
-        Ok(Location { parent: 0, name: "", slot: if parent == 0 { 256 } else { parent - 1 }, entry })
+        Ok(Location { parent: 0, name: "", slot: if parent == 0 { ROOT_SLOT } else { parent - 1 }, entry })
     }
 
     fn find(self, name: str) -> Result(Option((u64, [u8; 32])), i32) {
@@ -235,7 +292,7 @@ impl Volume {
     }
 
     fn inode(self, slot: u64) -> u64 {
-        if slot == 256 { return 1 }
+        if slot == ROOT_SLOT { return 1 }
         let id = FileId { slot, generation: self.generations[slot as i64] }
         id.inode()
     }
@@ -249,11 +306,13 @@ impl Volume {
 
     pub fn directory_path(self, inode: u64) -> Result(String, i32) {
         if inode == 1 { return Ok("/".to_string()) }
-        var slot = inode & 255
+        let index = inode & 0xffffffff
+        if index < INODE_BASE || index >= INODE_BASE + self.layout.slots() { return Err(-6) }
+        var slot = index - INODE_BASE
         if inode != self.inode(slot) { return Err(-6) }
         var bytes: [u8; 255] = [0; 255]
         var at = bytes.len
-        for _ in 0..256 {
+        for _ in 0..self.layout.slots() as i64 {
             let record = self.dir_record(slot + 1)?
             var n = 0
             while n < 28 && record[n] != 0 { n += 1 }
@@ -283,7 +342,7 @@ impl Volume {
     fn require_empty(self, index: u64) -> Result((), i32) {
         if index == 0 { return Err(-23) }
         let next = self.scan_entries(index, 0, fn(slot, inode, name, size, first, dir) { false })?
-        if next == 256 { Ok(()) } else { Err(-21) }
+        if next == self.layout.slots() { Ok(()) } else { Err(-21) }
     }
 
     pub fn rmdir(inout self, path: str) -> Result((), i32) {
@@ -298,38 +357,38 @@ impl Volume {
     }
 
     fn free_slot(self) -> Result(u64, i32) {
-        let code = fat.jihoo_dir_free(self.context(), read_sector)
+        let code = fat.dir_free(self.layout, self.context(), read_sector)
         if code < 0 { return Err(code) }
-        if code == 256 { return Err(-5) }
+        if code as u64 == self.layout.slots() { return Err(-5) }
         Ok(code as u64)
     }
 
     fn free_chain(self, first: u16) -> Result((), i32) {
-        status(fat.jihoo_fat_free(first, self.context(), read_sector, write_sector))
+        status(fat.free_chain(self.layout, first, self.context(), read_sector, write_sector))
     }
 
-    // Explicit operation only. Never call this merely because check() failed.
+    // Explicit operations only. Never format on failed recognition.
     pub fn format(inout self) -> Result((), i32) {
+        if self.large() { return Err(-2) }
+        self.initialize()
+    }
+
+    pub unsafe fn format_large(io: fat.DataIo, sectors: u64) -> Result((), i32) {
+        var volume = Volume.disk(io, sectors, fat.Layout.Large)?
+        volume.initialize()
+    }
+
+    fn initialize(inout self) -> Result((), i32) {
+        // Publish the header only after the FAT and directory are complete.
         var sector: [u8; 512] = [0; 512]
-        unsafe {
-            put(&sector[0], 0, 0x4b41474641543136, 8)
-            put(&sector[0], 8, 512, 2)
-            put(&sector[0], 10, 8, 4)
-            put(&sector[0], 14, 1, 4)
-            put(&sector[0], 18, 64, 4)
-            put(&sector[0], 22, 65, 4)
-            put(&sector[0], 26, 16, 4)
-            put(&sector[0], 30, 81, 4)
-            put(&sector[0], 34, self.io.clusters as u64, 4)
+        for i in 0..self.layout.data_start() as i64 {
+            status(write_sector(self.context(), i as u64, &sector[0]))?
         }
-        status(write_sector(self.context(), 0, &sector[0]))?
-        sector = [0; 512]
-        for i in 1..65 { status(write_sector(self.context(), i as u64, &sector[0]))? }
-        status(fat.jihoo_fat_write(0, 0xfff8, self.context(), read_sector, write_sector))?
-        status(fat.jihoo_fat_write(1, 0xffff, self.context(), read_sector, write_sector))?
-        for i in 0..256 { self.retire(i as u64) }
-        for i in 65..81 { status(write_sector(self.context(), i as u64, &sector[0]))? }
-        Ok(())
+        status(fat.write_link(self.layout, 0, 0xfff8, self.context(), read_sector, write_sector))?
+        status(fat.write_link(self.layout, 1, 0xffff, self.context(), read_sector, write_sector))?
+        for i in 0..self.layout.slots() as i64 { self.retire(i as u64) }
+        sector = self.header()
+        status(write_sector(self.context(), 0, &sector[0]))
     }
 
     // Build the replacement in free clusters first. A failed write or full
@@ -339,10 +398,10 @@ impl Volume {
         var offset: u64 = 0
         while offset < length {
             var cluster: u16 = 0
-            status(fat.jihoo_fat_alloc(self.io.clusters, &cluster, self.context(), read_sector, write_sector))?
+            status(fat.allocate(self.layout, self.io.clusters, &cluster, self.context(), read_sector, write_sector))?
             if previous == 0 { first = cluster }
             else {
-                let result = fat.jihoo_fat_write(previous, cluster, self.context(), read_sector, write_sector)
+                let result = fat.write_link(self.layout, previous, cluster, self.context(), read_sector, write_sector)
                 if result != 0 {
                     self.free_chain(cluster)?
                     return Err(result)
@@ -352,7 +411,7 @@ impl Volume {
             let count = min(length - offset, 4096)
             unsafe {
                 mem_copy(&workspace[0], input + offset as i64, count as i64)
-                status(self.io.write(self.io.context, 81 + (cluster as u64 - 2) * 8, 8, &workspace[0]))?
+                status(self.io.write(self.io.context, self.layout.cluster_lba(cluster), 8, &workspace[0]))?
             }
             previous = cluster
             offset += count
@@ -418,7 +477,7 @@ impl Volume {
             }
             // Moving a directory below itself would disconnect its subtree.
             var ancestor = to.parent
-            for _ in 0..256 {
+            for _ in 0..self.layout.slots() as i64 {
                 if ancestor == 0 { break }
                 if ancestor == from.index() { return Err(-2) }
                 ancestor = self.parent(ancestor)?
@@ -435,7 +494,7 @@ impl Volume {
         let other = to.slot
         let first = to.first()
         self.write_entry(slot, entry)?
-        if other == 256 { return Ok(()) }
+        if other == self.layout.slots() { return Ok(()) }
         match self.write_entry(other, [0; 32]) {
             Err(error) => {
                 self.write_entry(slot, original)?
@@ -484,7 +543,7 @@ impl Volume {
     }
 
     fn opened(self, id: FileId) -> Result([u8; 32], i32) {
-        if id.slot >= 256 || self.generations[id.slot as i64] != id.generation { return Err(-6) }
+        if id.slot >= self.layout.slots() || self.generations[id.slot as i64] != id.generation { return Err(-6) }
         let entry = self.read_entry(id.slot)?
         if entry[28] != 1 && entry[28] != 3 { return Err(-6) }
         Ok(entry)
@@ -499,7 +558,7 @@ impl Volume {
         var data = fat.FileData { first: unsafe { get(&entry[0], 22, 2) as u16 },
                                   size: unsafe { get(&entry[0], 24, 4) as u32 } }
         var workspace: [u8; 4096] = [0; 4096]
-        let code = unsafe { fat.jihoo_file_read(&data, offset, output, length, &workspace[0], &self.io, whole) }
+        let code = fat.file_read(self.layout, &data, offset, output, length, &workspace[0], &self.io, whole)
         if code < 0 { return Err(code as i32) }
         Ok(code as u64)
     }
@@ -536,7 +595,7 @@ impl Volume {
         var data = fat.FileData { first: unsafe { get(&entry[0], 22, 2) as u16 }, size: size as u32 }
         var workspace: [u8; 4096] = [0; 4096]
         var written: u64 = 0
-        let code = unsafe { fat.jihoo_file_write(&data, offset, input, length, &workspace[0], &self.io, &written) }
+        let code = fat.file_write(self.layout, &data, offset, input, length, &workspace[0], &self.io, &written)
         unsafe {
             put(&entry[0], 22, data.first as u64, 2)
             put(&entry[0], 24, data.size as u64, 4)
@@ -549,11 +608,11 @@ impl Volume {
 
     // A full consumer retries the same slot on the next call.
     fn scan_entries(self, parent: u64, start: u64, visit: fn(u64, u64, [u8], u64, u16, bool) -> bool) -> Result(u64, i32) {
-        if start > 256 { return Err(-2) }
+        if start > self.layout.slots() { return Err(-2) }
         var sector: [u8; 512] = [0; 512]
-        for slot in start as i64..256 {
+        for slot in start as i64..self.layout.slots() as i64 {
             if slot == start as i64 || slot % 16 == 0 {
-                status(read_sector(self.context(), 65 + slot as u64 / 16, &sector[0]))?
+                status(read_sector(self.context(), self.layout.root_start() + slot as u64 / 16, &sector[0]))?
             }
             let offset = slot % 16 * 32
             let record = sector[offset..offset + 32]
@@ -568,7 +627,7 @@ impl Volume {
                 return Ok(slot as u64)
             }
         }
-        Ok(256)
+        Ok(self.layout.slots())
     }
 
     pub fn scan_dir(self, path: str, start: u64, visit: fn(u64, u64, [u8], u64, u16, bool) -> bool) -> Result(u64, i32) {
