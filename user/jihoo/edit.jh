@@ -3,16 +3,19 @@
 import kaguya as os
 import hangul
 
-const LIMIT: i64 = 16 * 1024
+const LIMIT: i64 = 512 * 1024
 const MAX_ROWS: i64 = 48
 const MAX_COLS: i64 = 120
 const RIGHT: u8 = 0x80
 const LEFT: u8 = 0x81
 const DOWN: u8 = 0x82
 const UP: u8 = 0x83
+const PAGE_UP: u8 = 0x84
+const PAGE_DOWN: u8 = 0x85
 const CTRL_A: u8 = 1
 const CTRL_D: u8 = 4
 const CTRL_E: u8 = 5
+const CTRL_G: u8 = 7
 const CTRL_K: u8 = 11
 const CTRL_Q: u8 = 17
 const CTRL_S: u8 = 19
@@ -27,7 +30,7 @@ fn message(notice: Notice) -> str {
         Notice.Unchanged => "Unchanged"
         Notice.DiskFull => "Disk full. Ctrl-S to retry"
         Notice.Failed => "Save failed. Ctrl-S to retry"
-        Notice.Limit => "16 KiB limit reached"
+        Notice.Limit => "512 KiB limit reached"
         Notice.Discard => "Press Ctrl-Q again to discard changes"
     }
 }
@@ -83,7 +86,7 @@ impl Document {
             self.length += n
         }
         os.close(fd)
-        if self.length > LIMIT { fail("file exceeds 16 KiB") }
+        if self.length > LIMIT { fail("file exceeds 512 KiB") }
         var first_line = true
         var i = 0
         while i < self.length {
@@ -144,6 +147,17 @@ impl Document {
         col
     }
 
+    fn go_to(inout self, line: i64) {
+        if line == 0 { return }
+        self.cursor = 0
+        self.goal = -1
+        for _ in 1..line {
+            let end = self.end(self.cursor)
+            if end == self.length { break }
+            self.cursor = self.next(end)
+        }
+    }
+
     fn vertical(inout self, down: bool) {
         if self.goal < 0 { self.goal = self.column() }
         if down {
@@ -194,10 +208,15 @@ impl Document {
         notice
     }
 
-    fn key(inout self, key: u8) -> Notice {
-        if key == UP || key == DOWN {
+    fn key(inout self, key: u8, height: i64) -> Notice {
+        if key == UP || key == DOWN || key == PAGE_UP || key == PAGE_DOWN {
             self.active = 0
-            self.vertical(key == DOWN)
+            let distance = if key == PAGE_UP || key == PAGE_DOWN { height } else { 1 }
+            for _ in 0..distance {
+                let before = self.cursor
+                self.vertical(key == DOWN || key == PAGE_DOWN)
+                if before == self.cursor { break }
+            }
             return Notice.Normal
         }
         self.goal = -1
@@ -264,7 +283,7 @@ impl Screen {
         }
     }
 
-    fn paint(inout self, inout doc: Document, name: str, message: str) {
+    fn paint(inout self, inout doc: Document, name: str, message: str, jump: Option(i64)) {
         let height = self.rows - 3
         let width = self.cols - 8
         var row = 0
@@ -291,13 +310,14 @@ impl Screen {
         if doc.dirty { self.label(0, self.cols - 10, "* unsaved", ALERT) }
         else if doc.fresh { self.label(0, self.cols - 10, "new file", ACCENT) }
 
-        var at = 0
-        for _ in 0..doc.top { at = doc.next(doc.end(at)) }
+        var at = doc.start(doc.cursor)
+        for _ in doc.top..row { at = doc.start(at - 1) }
         for y in 1..height + 1 {
             let line = doc.top + y - 1
-            self.number(y, 4, line + 1, if line == row { ACCENT } else { MUTED })
+            let right = if line >= 99999 { 5 } else { 4 }
+            self.number(y, right, line + 1, if line == row { ACCENT } else { MUTED })
             let end = doc.end(at)
-            if doc.left > 0 && at < end { self.label(y, 5, "<", MUTED) }
+            if doc.left > 0 && at < end { self.label(y, right + 1, "<", MUTED) }
             var x = 0
             var i = at
             while i < end {
@@ -327,13 +347,17 @@ impl Screen {
         }
 
         let status = self.rows - 2
-        if message.len == 0 {
+        if jump.is_some() {
+            self.label(status, 1, "Go to line", ACCENT)
+            if jump.unwrap() != 0 { self.number(status, 17, jump.unwrap(), TEXT) }
+            self.label(status, 20, "Enter Go  Esc Cancel", MUTED)
+        } else if message.len == 0 {
             self.label(status, 1, "Ln", MUTED)
-            self.number(status, 8, row + 1, TEXT)
+            self.number(status, 9, row + 1, TEXT)
             self.label(status, 11, "Col", MUTED)
-            self.number(status, 19, col + 1, TEXT)
+            self.number(status, 20, col + 1, TEXT)
             self.label(status, 22, "Bytes", MUTED)
-            self.number(status, 32, doc.length, TEXT)
+            self.number(status, 33, doc.length, TEXT)
             self.label(status, 35, if doc.crlf { "CRLF" } else { "LF" }, MUTED)
             if self.cols >= 58 { self.label(status, 42, if doc.korean { "Korean (2-set)" } else { "English" }, ACCENT) }
         } else {
@@ -343,6 +367,8 @@ impl Screen {
         if self.cols >= 54 { self.label(status + 1, 41, "Arrows Move", TEXT) }
         if self.cols >= 72 { self.label(status + 1, 54, "Ctrl-A/E Home/End", TEXT) }
         if self.cols >= 87 { self.label(status + 1, 73, "Ctrl-D Delete", TEXT) }
+        if self.cols >= 101 { self.label(status + 1, 88, "Ctrl-G Line", TEXT) }
+        if self.cols >= 114 { self.label(status + 1, 101, "PgUp/PgDn", TEXT) }
         os.call(20, 0, 0, &self.cells[0] as i64, self.rows * self.cols, self.cols)
     }
 }
@@ -360,19 +386,34 @@ fn edit(inout doc: Document, inout screen: Screen, name: str) -> never {
     os.println("edit: Ctrl-S save, Ctrl-Q quit, Ctrl-K English/Hangul")
     os.call(9, 0, 0, 0, 0, 0)
     var notice = Notice.Normal
+    var jump: Option(i64) = None
     loop {
-        screen.paint(&doc, name, message(notice))
+        screen.paint(&doc, name, message(notice), jump)
         var key: u8 = 0
         if unsafe { os.read_fd(os.STDIN, &key, 1) } != 1 {
             os.call(9, 0, 0, 0, 0, 0)
             fail("console input stopped")
         }
-        if key == CTRL_Q {
+        if jump.is_some() {
+            let line = jump.unwrap()
+            if key == 27 || key == 3 || key == CTRL_G || key == CTRL_Q { jump = None }
+            else if key == 8 { jump = Some(line / 10) }
+            else if key >= '0' && key <= '9' && line < 100000 {
+                jump = Some(line * 10 + (key - '0') as i64)
+            } else if key == '\n' || key == '\r' {
+                doc.go_to(line)
+                jump = None
+            }
+        } else if key == CTRL_G {
+            doc.active = 0
+            notice = Notice.Normal
+            jump = Some(0)
+        } else if key == CTRL_Q {
             doc.active = 0
             if !doc.dirty || notice == Notice.Discard { break }
             notice = Notice.Discard
         } else {
-            notice = if key == CTRL_S { doc.save(name) } else { doc.key(key) }
+            notice = if key == CTRL_S { doc.save(name) } else { doc.key(key, screen.rows - 3) }
         }
     }
     os.call(9, 0, 0, 0, 0, 0)

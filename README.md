@@ -61,7 +61,7 @@ cat /lib/hello.jh > main.jh
 edit main.jh
 ```
 
-Change the greeting, press **Ctrl-S** to save and **Ctrl-Q** to quit. **Ctrl-K** switches between English and a Korean two-set keyboard in the editor. It accepts ASCII and modern Hangul in UTF-8 files up to 16 KiB. Use `run` for a temporary build or `jihoo build` to keep the executable.
+Change the greeting, press **Ctrl-S** to save and **Ctrl-Q** to quit. **Ctrl-K** switches between English and a Korean two-set keyboard in the editor. It accepts ASCII and modern Hangul in UTF-8 files up to 512 KiB. Press **Ctrl-G** and enter a line number to jump to a compiler diagnostic, or use **Page Up** and **Page Down** to move through the file. Use `run` for a temporary build or `jihoo build` to keep the executable.
 
 ```text
 run main.jh Jihoo

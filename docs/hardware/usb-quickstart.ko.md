@@ -37,7 +37,7 @@ cd work
 edit notes.txt
 ```
 
-[편집기](../screenshots/usb-hangul.png)에서 **Ctrl-K**를 누르면 위쪽에 **KO**가 표시됩니다. 두벌식으로 `gksrmf`를 누르면 한글이 입력됩니다. **Ctrl-S**로 저장하고 **Ctrl-Q**로 나옵니다. 한 파일은 최대 16KiB입니다. 셸 명령은 영문으로 입력합니다.
+[편집기](../screenshots/usb-hangul.png)에서 **Ctrl-K**를 누르면 위쪽에 **KO**가 표시됩니다. 두벌식으로 `gksrmf`를 누르면 한글이 입력됩니다. **Ctrl-S**로 저장하고 **Ctrl-Q**로 나옵니다. 한 파일은 최대 512KiB입니다. **Ctrl-G**를 누르고 줄 번호를 입력한 다음 **Enter**를 누르면 해당 줄로 이동합니다. **Page Up**과 **Page Down**으로 한 화면씩 이동할 수 있습니다. 셸 명령은 영문으로 입력합니다.
 
 ```text
 cat notes.txt

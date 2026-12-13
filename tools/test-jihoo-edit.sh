@@ -11,7 +11,7 @@ for optimization in 0 2; do
     "$JIHOO_BIN" emit-obj --lib "-O$optimization" -mno-red-zone -mgeneral-regs-only \
         user/jihoo/edit.jh -o "$name.o"
     "$JIHOO_BIN" build "-O$optimization" tools/jihoo-edit-test.jh "$name.o" -o "$name"
-    for test in new new-empty new-path max-path empty unchanged edit vertical crlf tabs discard retry failed scroll limit \
+    for test in new new-empty new-path max-path empty unchanged edit vertical crlf tabs discard retry failed scroll limit source jump pages \
         missing-parent directory not-dir trailing-slash long-dir long-path \
         missing-name long-name input-pipe output-pipe small large-screen no-size no-input \
         ko ko-reload ko-navigation ko-vertical ko-read-split ko-combinations ko-undo ko-save ko-clip ko-limit ko-full \

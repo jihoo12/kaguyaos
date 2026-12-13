@@ -35,7 +35,7 @@ sync
 shutdown
 ```
 
-The editor starts in English. Press **Ctrl-K** for Korean two-set input. Typing `gksrmf` produces 한글. Press Ctrl-K again to return to English. Ctrl-S saves and Ctrl-Q quits. The editor supports ASCII, modern Hangul syllables and compatibility jamo in UTF-8, up to 16 KiB per file. Use ASCII names. The shell command line uses the US layout. After a cold boot, try `cat work/notes.txt` and `work/hello again`.
+The editor starts in English. Press **Ctrl-K** for Korean two-set input. Typing `gksrmf` produces 한글. Press Ctrl-K again to return to English. Ctrl-S saves and Ctrl-Q quits. The editor supports ASCII, modern Hangul syllables and compatibility jamo in UTF-8, up to 512 KiB per file. Press Ctrl-G and enter a line number to jump to it. Page Up and Page Down move by one screen. Use ASCII names. The shell command line uses the US layout. After a cold boot, try `cat work/notes.txt` and `work/hello again`.
 
 The compiler and optional BusyBox run using the [static Linux ELF compatibility layer](../linux.md). Try `ls -1 | sort` with BusyBox. The USB profile has no networking, NVMe driver initialization, timer interrupts or secondary CPUs. The scheduler polls the USB controller and reads a calibrated timestamp counter. One core can stay busy. A program that never yields can monopolize the CPU. Ctrl-C during a blocking terminal read or sleep can still interrupt a Linux program. Use trusted programs and keep copies of important work.
 

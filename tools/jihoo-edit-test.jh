@@ -4,6 +4,8 @@ import std.sys
 extern fn kaguya_main(args: *u8, count: i64) -> never
 export fn kaguya_rdtsc() -> u64 { 0 }
 
+const LIMIT = 512 * 1024
+
 struct Session {
     test: String
     name: String
@@ -85,6 +87,11 @@ impl Session {
             assert(cursor == 3 * width + width - 2, "horizontal and vertical scrolling")
             assert(text.as_str()[width + 4] == '4' && text.as_str()[width * 3 + 5] == '<', "scroll offset")
         }
+        if self.test == "source" && self.position == 8 {
+            assert(text.as_str()[21 * width..21 * width + 13] == "100001 target", "six-digit line number")
+            assert(cursor == 21 * width + 7, "jump should place cursor at line start")
+            assert(text.contains("300006"), "six-digit file size")
+        }
         if text.contains("discard changes") || text.contains("retry") { assert(text.contains("* unsaved"), "missing unsaved marker") }
         self.output += text.as_str()
     }
@@ -158,7 +165,7 @@ export fn kaguya_syscall(id: i64, a: i64, b: i64, c: i64, d: i64, e: i64) -> i64
             return 1
         }
         if id == 45 {
-            assert(!s.open && make_str(a as *u8, b) == s.name.as_str() && d >= 0 && d <= 16384 && e == 0, "save ABI")
+            assert(!s.open && make_str(a as *u8, b) == s.name.as_str() && d >= 0 && d <= LIMIT && e == 0, "save ABI")
             s.saves += 1
             if s.test == "retry" && s.saves == 1 { return -5 }
             if s.test == "failed" { return -3 }
@@ -223,6 +230,24 @@ fn main() {
             s.keys = "\x82\x82\x82\x82\x82" + extra.as_str() + "\x13\x11"
             s.expected = "1\n2\n3\n4\n5\n" + extra.as_str() + "6\n"
         }
+        "source" => {
+            let prefix = "x\r\n".repeat(100000)
+            s.file = prefix.as_str() + "target"
+            s.keys = "\x07100001\n!\x13\x11"
+            s.expected = prefix.as_str() + "!target"
+            s.notice = "Go to line"
+        }
+        "jump" => {
+            s.file = "one\ntwo\nthree"
+            s.keys = "\x079\n!\x071\x1b?\x073\x082\r.\x13\x11"
+            s.expected = "one\n.two\n!?three"
+        }
+        "pages" => {
+            let page = "한글\n".repeat(21)
+            s.file = page.as_str() + "last"
+            s.keys = "\x80\x85!\x84?\x13\x11"
+            s.expected = "한?글\n" + "한글\n".repeat(20).as_str() + "la!st"
+        }
         "ko" => {
             s.keys = "\x0bgksrmf dkssudgktpdy!\x0b OS\x13\x11"
             s.expected = "한글 안녕하세요! OS"
@@ -270,22 +295,22 @@ fn main() {
             s.expected_saves = 0
         }
         "ko-limit" => {
-            s.file = "x".repeat(16381)
+            s.file = "x".repeat(LIMIT - 3)
             s.keys = "\x0brksk\x08f\x13\x11"
             s.expected = "갈" + s.file.as_str()
             s.notice = "limit reached"
         }
         "ko-full" => {
-            s.file = "x".repeat(16382)
+            s.file = "x".repeat(LIMIT - 2)
             s.keys = "\x05\x0bd\x11"
             s.expected = String.from(s.file.as_str())
             s.expected_saves = 0
             s.notice = "limit reached"
         }
         "limit" => {
-            s.file = "x".repeat(16384)
+            s.file = "x".repeat(LIMIT)
             s.keys = "!\x04y\x13\x11"
-            s.expected = "y" + "x".repeat(16383).as_str()
+            s.expected = "y" + "x".repeat(LIMIT - 1).as_str()
             s.notice = "limit reached"
         }
         _ => {
@@ -310,7 +335,7 @@ fn main() {
                 "invalid-utf8" => { s.file = "\xea\xb0\x7f"; s.notice = "UTF-8" }
                 "bad-range" => { s.file = "\xed\x9e\xa4"; s.notice = "UTF-8" }
                 "bad-cr" => { s.file = "abc\r"; s.notice = "ASCII" }
-                "too-large" => { s.file = "x".repeat(16385); s.notice = "16 KiB" }
+                "too-large" => { s.file = "x".repeat(LIMIT + 1); s.notice = "512 KiB" }
                 "open-error" => s.notice = "open file"
                 "read-error" => s.notice = "read file"
                 _ => panic("unknown case")
