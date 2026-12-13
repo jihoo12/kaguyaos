@@ -114,7 +114,10 @@ fn initial_stack(destination: space.AddressSpace, image: header.Image, name: str
         page += PAGE
     }
     stack.arguments(name, args)?
-    for value in ["PATH=/", "HOME=/", "LANG=C", "TERM=dumb", "JIHOO_PATH=/lib", "JIHOO_THREADS=1"] {
+    // A full compiler linked at Linux's usual 4 MiB extends into firmware
+    // mappings. Put guest-built programs in the private part of the PML4.
+    for value in ["PATH=/", "HOME=/", "LANG=C", "TERM=dumb", "JIHOO_PATH=/lib", "JIHOO_THREADS=1",
+                  "JIHOO_ELF_BASE=0x400000000000"] {
         let address = stack.string(value)?
         stack.word(address)?
     }
