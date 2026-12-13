@@ -1,0 +1,164 @@
+import std.env
+import std.os
+import usb_fs_check
+import usb_cache
+import filesystem
+import ramdisk
+import fat
+
+extern fn pread(fd: i32, buffer: *u8, count: u64, offset: i64) -> i64
+extern fn lseek(fd: i32, offset: i64, origin: i32) -> i64
+
+const DIR = 65 * 512
+const METADATA = 81 * 512
+const COUNT: u32 = 12
+static DATA: [u8; METADATA] = [0; METADATA]
+static CACHE: usb_cache.Cache = zeroed(usb_cache.Cache)
+static READS: i64 = 0
+static FAIL: i64 = -1
+
+fn read(ctx: *u8, lba: u64, count: u32, output: *u8) -> i32 {
+    unsafe {
+        assert(lba < 81 && count == 1 && output != null, "read outside metadata")
+        READS += 1
+        if lba as i64 == FAIL { return -4 }
+        mem_copy(output, &DATA[lba as i64 * 512], 512)
+        0
+    }
+}
+
+fn write(ctx: *u8, lba: u64, count: u32, input: *u8) -> i32 { panic("attempt to repair volume") }
+
+fn valid(clusters: u32) -> bool {
+    unsafe {
+        let raw = fat.DataIo { context: null, read: read, write: write, clusters: clusters }
+        let cached = usb_cache.attach(&CACHE, raw)
+        READS = 0
+        let ok = usb_fs_check.verify(cached).is_ok()
+        if ok { assert(READS == 81, "incomplete pass") }
+        assert(READS <= 81, "unbounded disk reads")
+        ok
+    }
+}
+
+fn reject(at: i64, bad: u8) {
+    unsafe {
+        let saved = DATA[at]
+        DATA[at] = bad
+        assert(!valid(COUNT), "accepted damaged metadata")
+        DATA[at] = saved
+    }
+}
+
+fn sample() {
+    let sectors = 81 + COUNT as u64 * 8
+    var bytes = Vec(u8).filled(sectors as i64 * 512, 0)
+    var disk = ramdisk.RamDisk { base: &bytes[0], sectors }
+    var volume = unsafe { filesystem.Volume.new(ramdisk.io(&disk)) }
+    volume.format().unwrap()
+    volume.mkdir("work").unwrap()
+    volume.mkdir("work/deep").unwrap()
+    let text: [u8; 4097] = [42; 4097]
+    volume.create("work/deep/note", &text[0], 4097).unwrap()
+    volume.create("note", &text[0], 4096).unwrap()
+    volume.create("empty", null, 0).unwrap()
+    volume.mkdir("work/123456789012345678901234567").unwrap()
+    volume.create("123456789012345678901", null, 0).unwrap()
+    unsafe { mem_copy(&DATA[0], &bytes[0], METADATA) }
+}
+
+fn records() {
+    let nested = DIR + 64
+    let root = DIR + 96
+    let empty = DIR + 128
+    unsafe {
+        DATA[root + 29] = 255; DATA[root + 30] = 255
+        assert(valid(COUNT), "old root file padding")
+        reject(DIR + 28, 4)
+        reject(DIR, 0)
+        reject(nested + 1, '/')
+        reject(nested + 29, 0)
+        reject(nested + 29, 5)
+        reject(nested + 29, 9)
+        reject(nested + 30, 1)
+        reject(DIR + 29, 1)
+        reject(DIR + 29, 2)
+        reject(DIR + 160 + 27, 'a')
+        reject(DIR + 192 + 21, 'b')
+        mem_fill(&DATA[empty], 0, 22)
+        DATA[empty] = '.'
+        assert(!valid(COUNT), "dot")
+        DATA[empty + 1] = '.'
+        assert(!valid(COUNT), "dot-dot")
+        mem_copy(&DATA[empty], "work".ptr, 4)
+        assert(!valid(COUNT), "file/directory collision")
+        mem_copy(&DATA[empty], "note".ptr, 4)
+        assert(!valid(COUNT), "duplicate file")
+        mem_copy(&DATA[empty], "empty".ptr, 5)
+        // A parent can live in the final slot. Its on-disk index is 256.
+        mem_copy(&DATA[DIR + 255 * 32], &DATA[DIR + 32], 32)
+        mem_fill(&DATA[DIR + 32], 0, 32)
+        DATA[nested + 29] = 0; DATA[nested + 30] = 1
+        assert(valid(COUNT), "last parent slot")
+        reject(DIR + 255 * 32 + 29, 2)
+    }
+}
+
+fn chains() {
+    let nested = DIR + 64
+    let root = DIR + 96
+    let empty = DIR + 128
+    reject(nested + 22, 0)
+    reject(nested + 22, 1)
+    reject(nested + 22, 14)
+    reject(nested + 27, 255)
+    reject(nested + 24, 0)
+    reject(root + 22, 3)
+    reject(empty + 22, 7)
+    reject(512 + 2 * 2, 2)
+    reject(512 + 2 * 2, 14)
+    reject(512 + 3 * 2, 0xf7)
+    unsafe {
+        DATA[512 + 3 * 2] = 0xf8
+        assert(valid(COUNT), "alternate end marker")
+        DATA[512 + 2 * 2] = 0xff; DATA[512 + 2 * 2 + 1] = 0xff
+        assert(!valid(COUNT), "premature chain end")
+        DATA[512 + 2 * 2] = 3; DATA[512 + 2 * 2 + 1] = 0
+        DATA[512 + 3 * 2] = 5; DATA[512 + 3 * 2 + 1] = 0
+        assert(!valid(COUNT), "chain exceeds file length")
+        DATA[512 + 3 * 2] = 0xff; DATA[512 + 3 * 2 + 1] = 0xff
+        DATA[512 + 13 * 2] = 0xff; DATA[512 + 13 * 2 + 1] = 0xff
+        assert(valid(COUNT), "unreferenced allocation")
+        DATA[root + 22] = 13
+        assert(valid(COUNT), "last cluster")
+    }
+}
+
+fn image(path: str) {
+    let file = os.File.open_with(path, 0, 0).unwrap()
+    let length = unsafe { lseek(file.fd(), 0, 2) }
+    assert(length >= 89 * 512 && length % 512 == 0, "expected a raw KAGFAT16 fixture")
+    assert(unsafe { pread(file.fd(), &DATA[0], METADATA, 0) } == METADATA, "metadata read")
+    assert(valid(min((length / 512 - 81) / 8, 16382) as u32), "fixture failed consistency check")
+}
+
+fn main() {
+    let bad = unsafe { zeroed(fat.DataIo) }
+    assert(usb_fs_check.verify(bad).is_err(), "missing disk")
+    sample()
+    assert(valid(COUNT), "fresh filesystem")
+    assert(!valid(0) && !valid(16383) && !valid(11), "invalid geometry")
+    for i in 0..81 {
+        unsafe { FAIL = i }
+        assert(!valid(COUNT), "ignored metadata I/O error")
+    }
+    unsafe { FAIL = -1 }
+    for i in 0..38 { reject(i, unsafe { DATA[i] ^ 1 }) }
+    reject(512, 0)
+    reject(515, 0)
+    records()
+    chains()
+    let files = env.args()
+    for i in 1..files.len() { image(files[i]) }
+    println("USB filesystem checks passed for metadata reads, names, parents and disjoint file chains")
+}
