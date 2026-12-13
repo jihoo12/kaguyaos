@@ -168,7 +168,9 @@ pub fn output(text: str) {
             if restored {
                 display.mark(SCREEN.origin_x, SCREEN.origin_y, SCREEN.width, SCREEN.height)
             } else if text.len == 1 && text[0] >= 32 && text[0] < 127 && SCREEN.y == old_y && SCREEN.x == old_x + 8 {
-                display.mark(SCREEN.origin_x + old_x, SCREEN.origin_y + old_y, min(SCREEN.width - old_x, 16), 16)
+                // Replacing the second cell of a wide glyph clears its first cell too.
+                let left = old_x - min(old_x, 8)
+                display.mark(SCREEN.origin_x + left, SCREEN.origin_y + old_y, min(SCREEN.width - left, old_x - left + 16), 16)
             } else {
                 display.mark(SCREEN.origin_x, SCREEN.origin_y + rows.0, SCREEN.width, rows.1)
             }

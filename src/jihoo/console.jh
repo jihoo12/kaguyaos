@@ -1,10 +1,12 @@
 import framebuffer
 import font.basic
+import font.hangul
 
 pub struct Console {
     pub surface: framebuffer.Framebuffer
     pub format: u32
-    wrapped: u32
+    wrapped: u16
+    pending: u16
     pub origin_x: u64
     pub origin_y: u64
     pub width: u64
@@ -25,6 +27,7 @@ pub export fn jihoo_console_init(console: *Console, surface: *framebuffer.Frameb
         console.surface = *surface
         console.format = format
         console.wrapped = 0
+        console.pending = 0
         console.origin_x = 0
         console.origin_y = 0
         console.width = surface.width
@@ -42,6 +45,7 @@ pub export fn jihoo_console_viewport(console: *Console, x: u64, y: u64, width: u
         console.width = min(width, console.surface.width - x)
         console.height = min(height, console.surface.height - y)
         console.wrapped = 0
+        console.pending = 0
         console.x = 0
         console.y = 0
     }
@@ -52,6 +56,7 @@ pub export fn jihoo_console_clear(console: *Console, color: u32) {
         framebuffer.jihoo_fill_rect(&console.surface, console.origin_x, console.origin_y,
                                     console.width, console.height, native_color(console.format, color))
         console.wrapped = 0
+        console.pending = 0
         console.x = 0
         console.y = 0
     }
@@ -60,17 +65,29 @@ pub export fn jihoo_console_clear(console: *Console, color: u32) {
 pub export fn jihoo_console_cell(console: *Console, row: u64, column: u64,
                                  character: u32, foreground: u32, background: u32) {
     unsafe {
-        if row >= console.height / 16 || column >= console.width / 8 || character >= 128 { return }
+        if row >= console.height / 16 || column >= console.width / 8 { return }
+        let wide = hangul.supported(character)
+        if character >= 128 && (!wide || column + 1 >= console.width / 8) { return }
         let x = console.origin_x + column * 8
         let y = console.origin_y + row * 16
         let bg = native_color(console.format, background)
         if character == ' ' as u32 || foreground == background {
-            framebuffer.jihoo_fill_rect(&console.surface, x, y, 8, 16, bg)
+            framebuffer.jihoo_fill_rect(&console.surface, x, y, if wide { 16 } else { 8 }, 16, bg)
             return
         }
         let fg = native_color(console.format, foreground)
         let stride = console.surface.stride as i64
         let start = console.surface.base + (y * console.surface.stride + x) as i64
+        if wide {
+            let glyph = hangul.compose(character)
+            for dy in 0..16 {
+                let line = start + dy * stride
+                for dx in 0..16 {
+                    write_volatile(line + dx, if (glyph.rows[dy] >> dx) & 1 != 0 { fg } else { bg })
+                }
+            }
+            return
+        }
         // Center the 8-row bitmap on 12 scanlines. Two blank lines on each
         // edge keep descenders clear of the underline and the following row.
         for dy in 0..16 {
@@ -103,8 +120,8 @@ unsafe fn scroll(console: *Console, rows: u64) {
     }
 }
 
-// Keep ASCII cells, including the live rows, in a fixed ring. Scrolling the
-// viewport never changes the live cursor or copies a whole framebuffer.
+// Each column takes one byte. Wide glyphs store a 14-bit index across two
+// columns. Only the leading column sets bit 7, so either half can be replaced.
 const LINES: u64 = 512
 const COLS: u64 = 512
 pub struct Scrollback {
@@ -142,9 +159,24 @@ impl Scrollback {
         self.available = min(self.available + count, LINES - self.rows)
     }
 
-    fn record(inout self, row: u64, col: u64, byte: u8) {
-        if row >= self.rows || col >= self.cols { return }
-        self.data[((self.top + row) % LINES * self.cols + col) as i64] = byte
+    fn record(inout self, screen: *Console, row: u64, col: u64, code: u32) {
+        let end = col + (if code >= 128 { 2 } else { 1 })
+        if row >= self.rows || end > self.cols { return }
+        let base = (self.top + row) % LINES * self.cols
+        let at = (base + col) as i64
+        let after = (base + end) as i64
+        if col > 0 && self.data[at - 1] >= 128 {
+            self.data[at - 1] = 0
+            jihoo_console_cell(screen, row, col - 1, 32, 0, 0)
+        }
+        if end < self.cols && self.data[after - 1] >= 128 {
+            self.data[after] = 0
+            jihoo_console_cell(screen, row, end, 32, 0, 0)
+        }
+        if code < 128 { self.data[at] = code as u8; return }
+        let index = if code >= 0xac00 { code - 0xac00 } else { 11172 + code - 0x3131 }
+        self.data[at] = 128 | (index >> 7) as u8
+        self.data[at + 1] = (index & 127) as u8
     }
 
     // 0 follows current output, 1 pages up and 2 pages down.
@@ -163,14 +195,23 @@ impl Scrollback {
         for y in 0..self.rows as i64 {
             let row = (self.top + LINES + y as u64 - next) % LINES
             let footer = next != 0 && y == self.rows as i64 - 1
-            for x in 0..self.cols as i64 {
+            var x = 0
+            while x < self.cols as i64 {
                 if footer {
                     let byte = if x < hint.len { hint[x] } else { ' ' }
                     jihoo_console_cell(screen, y as u64, x as u64, byte as u32, 0x67daca, 0x162e46)
                 } else {
-                    let byte = self.data[(row * self.cols) as i64 + x]
-                    jihoo_console_cell(screen, y as u64, x as u64, if byte == 0 { 32 } else { byte as u32 }, 0xffffff, 0)
+                    let at = (row * self.cols) as i64 + x
+                    let byte = self.data[at]
+                    var code = if byte == 0 { 32 as u32 } else { byte as u32 }
+                    if byte >= 128 && x + 1 < self.cols as i64 {
+                        let index = ((byte as u32 & 127) << 7) | self.data[at + 1] as u32
+                        code = if index < 11172 { 0xac00 + index } else { 0x3131 + index - 11172 }
+                    }
+                    jihoo_console_cell(screen, y as u64, x as u64, code, 0xffffff, 0)
+                    if byte >= 128 { x += 1 }
                 }
+                x += 1
             }
         }
         true
@@ -202,7 +243,7 @@ unsafe fn next_line(console: *Console, wrap: bool, tail: *u8, length: u64, inout
         changed.top = 0
         changed.bottom = rows * 16
     }
-    console.wrapped = if wrap { min(console.wrapped as u64 + 1, console.y / 16) as u32 } else { 0 }
+    console.wrapped = if wrap { min(console.wrapped as u64 + 1, min(console.y / 16, 65535)) as u16 } else { 0 }
 }
 
 // Invert the last two scanlines so toggling twice restores the background.
@@ -234,17 +275,34 @@ pub fn write_rows(console: *Console, bytes: *u8, length: u64) -> (u64, u64) {
     write_tracked(console, bytes, length, null)
 }
 
+// All supported non-ASCII glyphs have three-byte UTF-8 encodings. Keep the
+// first two bytes across writes, resetting on every new start or ASCII byte.
+unsafe fn decode(console: *Console, byte: u8) -> u32 {
+    let prefix = console.pending
+    console.pending = 0
+    if byte < 128 { return byte as u32 }
+    if byte == 0xe3 || (byte >= 0xea && byte <= 0xed) { console.pending = byte as u16 }
+    else if byte & 0xc0 == 0x80 && prefix != 0 {
+        if prefix <= 255 { console.pending = (prefix << 8) | byte as u16 }
+        else {
+            let code = ((prefix as u32 & 0xf00) << 4) | ((prefix as u32 & 63) << 6) | (byte as u32 & 63)
+            if hangul.supported(code) { return code }
+        }
+    }
+    0
+}
+
 pub fn write_tracked(console: *Console, bytes: *u8, length: u64, history: *Scrollback) -> (u64, u64) {
     unsafe {
         if length == 0 || console.width < 8 || console.height < 16 { return (0, 0) }
         var changed = Rows { top: console.y, bottom: console.y + 16, history }
         var i: u64 = 0
         while i < length {
-            let byte = bytes[i as i64]
+            let code = decode(console, bytes[i as i64])
             i += 1
-            if byte == '\n' { next_line(console, false, bytes + i as i64, length - i, &changed); continue }
-            if byte == '\r' { console.x = 0; console.wrapped = 0; continue }
-            if byte == 8 {
+            if code == '\n' as u32 { next_line(console, false, bytes + i as i64, length - i, &changed); continue }
+            if code == '\r' as u32 { console.x = 0; console.wrapped = 0; continue }
+            if code == 8 {
                 if console.x >= 8 { console.x -= 8 }
                 else if console.wrapped != 0 {
                     console.wrapped -= 1
@@ -254,15 +312,17 @@ pub fn write_tracked(console: *Console, bytes: *u8, length: u64, history: *Scrol
                 }
                 continue
             }
-            if byte != '\t' && (byte < 32 || byte >= 127) { continue }
-            if console.x > console.width - 8 { next_line(console, true, bytes + i as i64, length - i, &changed) }
-            if byte == '\t' {
+            if code != '\t' as u32 && (code < 32 || code == 127) { continue }
+            let width: u64 = if code >= 128 { 16 } else { 8 }
+            if console.width < width { continue }
+            if console.x > console.width - width { next_line(console, true, bytes + i as i64, length - i, &changed) }
+            if code == '\t' as u32 {
                 console.x = min((console.x / 64 + 1) * 64, console.width / 8 * 8)
                 continue
             }
-            if history != null { history.record(console.y / 16, console.x / 8, byte) }
-            jihoo_console_cell(console, console.y / 16, console.x / 8, byte as u32, 0xffffff, 0)
-            console.x += 8
+            if history != null { history.record(console, console.y / 16, console.x / 8, code) }
+            jihoo_console_cell(console, console.y / 16, console.x / 8, code, 0xffffff, 0)
+            console.x += width
         }
         (changed.top, changed.bottom - changed.top)
     }
@@ -285,8 +345,16 @@ pub export fn jihoo_console_region(console: *Console, row: u64, column: u64,
             if dy > 0xffffffffffffffff - row { break }
             if dx <= 0xffffffffffffffff - column {
                 let cell = cells + i as i64
+                let character = cell.character
+                if hangul.supported(character) {
+                    if dx + 1 >= width || i + 1 >= length || (cell + 1).character != 0 {
+                        i += 1
+                        continue
+                    }
+                    i += 1
+                }
                 jihoo_console_cell(console, row + dy, column + dx,
-                                   cell.character, cell.foreground, cell.background)
+                                   character, cell.foreground, cell.background)
             }
             i += 1
         }

@@ -2,12 +2,14 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 typedef struct { uint32_t *base; uint64_t stride, width, height; } Surface;
 typedef struct {
     Surface surface;
-    uint32_t format, wrapped;
+    uint32_t format;
+    uint16_t wrapped, pending;
     uint64_t origin_x, origin_y, width, height, x, y;
 } Console;
 typedef struct { uint32_t character, foreground, background; } Cell;
@@ -111,9 +113,105 @@ static void scrollback(void) {
     assert(test_history_page(&c, 0) == 0 && !memcmp(saved, live, sizeof(live)));
     test_history_reset(&c);
     assert(test_history_page(&c, 1) == 0);
+
+    // Crossing the ring boundary must preserve both parts of each wide cell.
+    const char korean[] = "\nA가\n글B\nㅎㅏ\n힣";
+    for (unsigned i = 0; i < 200; i++) test_history_write(&c, korean, strlen(korean));
+    const char edit[] = "\n한\bX\n글\rA\nㄱA\r괜";
+    test_history_write(&c, edit, strlen(edit));
+    // Right-half and left-half replacements clear the original glyph.
+    for (unsigned dy = 0; dy < 16; dy++) for (unsigned dx = 0; dx < 8; dx++) {
+        assert(live[(c.origin_y+16+dy)*40+c.origin_x+dx] == 0);
+        assert(live[(c.origin_y+32+dy)*40+c.origin_x+8+dx] == 0);
+    }
+    memcpy(saved, live, sizeof(saved));
+    assert(test_history_page(&c, 1) == 2);
+    assert(test_history_page(&c, 0) == 0 && !memcmp(saved, live, sizeof(live)));
+}
+
+static int compare_masks(const void *left, const void *right) {
+    return memcmp(left, right, 16 * sizeof(uint16_t));
+}
+
+static void hangul(void) {
+    static uint16_t masks[11172+51][16];
+    Surface surface = {memory+1, 40, 32, 48};
+    Console c;
+    reset();
+    jihoo_console_init(&c, &surface, 1);
+    for (unsigned i = 0; i < 11172+51; i++) {
+        uint32_t code = i < 11172 ? 0xac00+i : 0x3131+i-11172;
+        jihoo_console_cell(&c, 0, 2, code, 1, 0);
+        unsigned ink = 0;
+        for (unsigned y = 0; y < 16; y++) for (unsigned x = 0; x < 16; x++) {
+            uint32_t bit = surface.base[y*40+x+16];
+            assert(bit <= 1);
+            masks[i][y] |= bit << x;
+            ink += bit;
+        }
+        assert(ink && ink < 256);
+    }
+    qsort(masks, 11172+51, sizeof(*masks), compare_masks);
+    for (unsigned i = 1; i < 11172+51; i++) assert(compare_masks(masks[i-1], masks[i]));
+    guards();
+
+    uint32_t expected[sizeof(memory)/sizeof(*memory)];
+    for (unsigned format = 0; format < 2; format++) {
+        reset();
+        jihoo_console_init(&c, &surface, format);
+        jihoo_console_viewport(&c, 3, 4, 24, 32);
+        jihoo_console_cell(&c, 0, 1, 0xd55c, 0x123456, 0x987654); // 한
+        for (unsigned y = 0; y < 48; y++) for (unsigned x = 0; x < 32; x++) {
+            uint32_t pixel = surface.base[40*y+x];
+            if (x >= 11 && x < 27 && y >= 4 && y < 20) {
+                assert(pixel == (format ? 0x123456 : 0x563412) ||
+                       pixel == (format ? 0x987654 : 0x547698));
+            } else assert(pixel == sentinel);
+        }
+        memcpy(expected, memory, sizeof(memory));
+        reset();
+        Cell cells[] = {{0xd55c, 0x123456, 0x987654}, {0, 0, 0}};
+        jihoo_console_region(&c, 0, 1, cells, 2, 2);
+        assert(!memcmp(expected, memory, sizeof(memory)));
+        jihoo_console_cell(&c, 0, 2, 0xac00, 0, 0);
+        jihoo_console_region(&c, 1, 0, cells, 1, 2);
+        jihoo_console_region(&c, 1, 0, cells, 1, 1);
+        jihoo_console_region(&c, 1, 2, cells, 2, 2);
+        cells[1].character = 0x110000;
+        jihoo_console_region(&c, 1, 0, cells, 2, 2);
+        assert(!memcmp(expected, memory, sizeof(memory)));
+        guards();
+    }
+
+    jihoo_console_init(&c, &surface, 1);
+    jihoo_console_clear(&c, 0);
+    jihoo_console_cell(&c, 0, 0, 0xd55c, 0xffffff, 0);
+    jihoo_console_cell(&c, 0, 2, 0xae00, 0xffffff, 0);
+    memcpy(expected, memory, sizeof(memory));
+    jihoo_console_clear(&c, 0);
+    const char text[] = "한글";
+    for (unsigned i = 0; i < 6; i++) {
+        jihoo_console_byte(&c, (uint8_t)text[i]);
+        assert(c.x == (i+1)/3*16 && c.y == 0);
+    }
+    assert(!memcmp(expected, memory, sizeof(memory)));
+    jihoo_console_clear(&c, 0);
+    const char unsupported[] = "\x80\xe3\x84\xb0\xea\xaf\xbf\xed\x9e\xa4\xed\xa0\x80\xf0\x9f\x98\x80";
+    jihoo_console_write(&c, unsupported, sizeof(unsupported)-1);
+    assert(c.x == 0 && c.y == 0);
+    jihoo_console_write(&c, "\xea\xb0", 2);
+    jihoo_console_clear(&c, 0);
+    jihoo_console_byte(&c, 0x80);
+    assert(c.x == 0);
+    jihoo_console_write(&c, "\xea\xb0" "X\x80", 4);
+    assert(c.x == 8);
+    jihoo_console_write(&c, "가힣", 6);
+    assert(c.x == 16 && c.y == 16 && c.wrapped == 1);
+    guards();
 }
 
 int main(void) {
+    hangul();
     scrollback();
     Surface surface = { memory + 1, 40, 32, 48 };
     Console c;
@@ -202,6 +300,8 @@ int main(void) {
     scroll_stream("A\nB\nC\nD\nE\nend", 25, 39);
     scroll_stream("ab cd\nefg\b\b*\n\nf\nabc defghij\n\rZ", 24, 32);
     scroll_stream("1\n22\n333\n4\n5", 8, 16);
+    scroll_stream("한글\nAㅏ\nㅣB\nC가\n끝", 25, 39);
+    scroll_stream("가A\n힣", 8, 16);
     check_rows("", "", 0, 0);
     check_rows("a\n", "BC", 16, 16);
     check_rows("ab\nx", "\rZ\t", 16, 16);
@@ -211,5 +311,7 @@ int main(void) {
     check_rows("a\nxxxx", "\b\bZZ", 16, 32); // edits the previous row and wraps back
     check_rows("a\nb\nc\nabc", "Z", 0, 64); // wraps in place on the bottom row
     check_rows("a\nb\nc\nd", "\nX\nY", 0, 64);
-    puts("jihoo console: glyphs, formats, clipping, scroll, cursor, wrapped editing and cells passed");
+    check_rows("a\nbc", "글", 16, 32);
+    check_rows("한\n글\nㄱ\nㄴ", "ㅎ", 0, 64);
+    puts("jihoo console: ASCII, Hangul, UTF-8 splits, formats, clipping, scroll, cursor, wrapped editing and cells passed");
 }
