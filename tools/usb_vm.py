@@ -21,7 +21,7 @@ def machine(disk, *, snapshot=False, kvm=False, large=False, split=False, revers
     command = [
         'qemu-system-x86_64', '-bios', os.environ['OVMF_BIOS'],
         '-accel', 'kvm' if kvm else 'tcg', '-cpu', cpu,
-        '-m', '32G' if large else '512', '-smp', '12' if large else '2',
+        '-m', '32G' if large else os.environ.get('KAGUYA_MEMORY', '512'), '-smp', '12' if large else '2',
         '-no-reboot', '-vga', 'none', '-nic', 'none',
         '-device', f'VGA,xres={width},yres={height},vgamem_mb=64',
         '-device', 'qemu-xhci,id=xhci,p2=8,p3=0,msi=off,msix=off',

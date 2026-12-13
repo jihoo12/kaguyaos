@@ -39,4 +39,16 @@ for package in std jihoo; do
 done
 "$tool" insert "$image" "$source_dir/LICENSE" /lib/LICENSE
 "$tool" insert "$image" examples/hello.jh /lib/hello.jh
+if [[ "${KAGUYA_JIHOO:-}" == selfhost ]]; then
+    # Preserve module paths, including the compiler's tinyasm backend.
+    shopt -s globstar nullglob
+    for dir in "$source_dir"/compiler/**/; do
+        dest="${dir#"$source_dir"/}"
+        "$tool" mkdir "$image" "${dest%/}"
+        for file in "$dir"*.jh; do
+            "$tool" insert "$image" "$file" "$dest${file##*/}"
+        done
+    done
+    "$tool" insert "$image" examples/compare.jh /lib/compare.jh
+fi
 echo "Installed the Jihoo compiler and library in $image"

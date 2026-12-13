@@ -11,3 +11,7 @@ if ! command -v "$JIHOO_BIN" >/dev/null; then
     exit 1
 fi
 export JIHOO_LD="${JIHOO_LD:-ld.lld}"
+if [[ "${KAGUYA_JIHOO:-}" == selfhost ]]; then
+    export KAGUYA_DISK_IMAGE="${KAGUYA_DISK_IMAGE:-target/selfhost/nvme.img}"
+    export KAGUYA_MEMORY="${KAGUYA_MEMORY:-1024}"
+fi

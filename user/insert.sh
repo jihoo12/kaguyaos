@@ -17,7 +17,7 @@ done
 if [[ -n "${KAGUYA_BUSYBOX:-}" ]]; then
     target/jihoo-tools/kef-tool insert-linux "$image" "$KAGUYA_BUSYBOX" busybox
 fi
-if [[ "${KAGUYA_JIHOO:-0}" == 1 ]]; then
+if [[ "${KAGUYA_JIHOO:-0}" == 1 || "${KAGUYA_JIHOO:-0}" == selfhost ]]; then
     bash tools/install-jihoo.sh "$image"
 fi
 printf 'All programs inserted into %s\n' "$image"

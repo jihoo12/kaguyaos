@@ -11,6 +11,7 @@ for tool in mformat mmd mcopy mtype sfdisk; do
     command -v "$tool" >/dev/null || { echo "Missing $tool (install mtools and util-linux)" >&2; exit 2; }
 done
 output="$PWD/target/usb-workspace"
+if [[ "${KAGUYA_JIHOO:-}" == selfhost ]]; then output="$PWD/target/selfhost"; fi
 mkdir -p "$output"
 scratch="$(mktemp -d "$output/.build-XXXXXXXX")"
 trap 'rm -rf -- "$scratch"' EXIT
@@ -33,7 +34,7 @@ for name in init ls cat write rm edit; do
 done
 "$tool" mkdir "$data" work
 "$tool" insert "$data" examples/usb-welcome.txt welcome.txt
-if [[ "${KAGUYA_JIHOO:-1}" == 1 ]]; then
+if [[ "${KAGUYA_JIHOO:-1}" == 1 || "${KAGUYA_JIHOO:-1}" == selfhost ]]; then
     bash tools/install-jihoo.sh "$data"
     "$tool" insert "$data" examples/hello.jh work/main.jh
 fi

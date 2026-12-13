@@ -1,0 +1,26 @@
+import std.env
+import std.fs
+import std.sha256
+
+fn main() -> i32 {
+    let args = env.args()
+    if args.len() != 3 {
+        println("Usage: compare FIRST SECOND")
+        return 2
+    }
+    let Ok(first) = fs.read_bytes(args[1]) else {
+        println("Cannot read " + args[1])
+        return 2
+    }
+    let Ok(second) = fs.read_bytes(args[2]) else {
+        println("Cannot read " + args[2])
+        return 2
+    }
+    if first.as_slice() != second.as_slice() {
+        println("Files differ")
+        return 1
+    }
+    println("Identical files (" + first.len().to_string().as_str() + " bytes)")
+    println("SHA-256 " + sha256.hex(sha256.digest(first.as_slice())[..]).as_str())
+    0
+}

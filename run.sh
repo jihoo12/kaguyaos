@@ -33,7 +33,7 @@ fi
 exec qemu-system-x86_64 \
     -cpu "${KAGUYA_CPU:-qemu64,+rdrand}" \
     -smp "${KAGUYA_CPUS:-2}" \
-    -m 256 \
+    -m "${KAGUYA_MEMORY:-256}" \
     "${gpu_args[@]}" \
     -bios "${OVMF_BIOS}" \
     -drive format=raw,file=fat:ro:esp,snapshot=on \
