@@ -81,10 +81,14 @@ def update_tests(image, source, target, ranges, digest):
                 refused(apply, source_fd, target_fd, ranges, update)
         assert checksum(target_fd, ranges) == digest
 
-        assert installer['preview_update'](image, kernel, preview) == update.after
+        main = installer['main']
+        args = ['installer', '--image', str(image), '--update-workspace-efi', str(kernel),
+                '--preview-update', str(preview)]
+        no_device = Mock(side_effect=AssertionError('preview touched a device'))
+        with patch.dict(main.__globals__, identify=no_device, exclusive=no_device), patch.object(sys, 'argv', args):
+            main()
         with preview.open('rb') as output:
             assert checksum(output.fileno(), ranges) == update.after
-        main = installer['main']
         medium = installer['Medium'](Path('file-only'), 0, 123, image.stat().st_size, 'regular file')
         argv = ['installer', 'file-only', '--image', str(image), '--update-workspace-efi', str(kernel),
                 '--readback', str(readback), '--expect-updated-sha256', update.after]

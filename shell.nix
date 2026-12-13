@@ -6,6 +6,7 @@ pkgs.mkShell {
     OVMF
     python3
     mtools
+    dosfstools
     util-linux
     binutils
     llvmPackages_21.clang

@@ -39,7 +39,7 @@ The compiler and optional BusyBox run using the [static Linux ELF compatibility 
 
 ## Build and test without a device
 
-Set up [Jihoo 2 and the build tools](../tools.md#build-environment). The image builder also needs mtools and util-linux including `sfdisk`. The default sparse image is 256 MiB and works in QEMU.
+Set up [Jihoo 2 and the build tools](../tools.md#build-environment). The image builder also needs mtools and util-linux including `sfdisk`. Installer tests and kernel updates use `fsck.fat` from dosfstools. The default sparse image is 256 MiB and works in QEMU.
 
 ```sh
 ./tools/build-usb-workspace.sh
@@ -79,6 +79,27 @@ python3 tools/usb-workspace-smoke.py --image target/usb-readback.img --output ta
 ```
 
 The installer requires a writable removable USB disk with 512-byte sectors. It checks the kernel device number, disk sequence and capacity again after exclusive open. If direct access is unavailable, it requests [UDisks OpenDevice](https://storaged.org/udisks/docs/gdbus-org.freedesktop.UDisks2.Block.html) through Python's PyGObject bindings and the desktop authentication agent. The optional readback destination must be new. It contains the verified installed regions from the USB, with a sparse gap. Use `--verify` to compare a freshly installed disk to its exact image. Editing files or rebuilding generates differences. Reinstalling destroys saved work.
+
+## Update the workspace kernel on a matching drive
+
+Keep the verified installation readback as your baseline. This maintenance operation requires an exact match for the GPTs, boot area and both partitions, including all files in KAGUYA. Any edits since installation will stop the update before it writes. Keep the drive unmounted and the old image available. A power failure during a FAT update can leave the workspace unable to boot.
+
+Build and boot a preview first. The following commands operate on regular files only.
+
+```sh
+bash tools/build-jihoo-kernel.sh usb-workspace
+kernel=target/jihoo-kernel/usb-workspace/os.efi
+python3 tools/install-usb.py --image target/usb-readback.img --update-workspace-efi "$kernel" \
+    --preview-update target/usb-preview.img
+python3 tools/usb-workspace-smoke.py --image target/usb-preview.img --output target/usb-preview-test
+```
+
+Use the updated SHA256 printed by the preview command. It covers the installed regions and excludes the unallocated gap. The following command writes the changed FAT32 sectors for `EFI/KAGUYA/WORK.EFI`, verifies the result and saves a new baseline. The menu, diagnostic, temporary shell, GPTs and KAGUYA data stay unchanged.
+
+```sh
+python3 tools/install-usb.py "$drive" --image target/usb-readback.img --update-workspace-efi "$kernel" \
+    --expect-updated-sha256 REPLACE_WITH_PREVIEW_HASH --readback target/usb-updated.img
+```
 
 ## Storage and recovery
 

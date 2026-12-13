@@ -330,9 +330,11 @@ def refresh(path, medium):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('device', type=Path, help='whole disk link under /dev/disk/by-id/usb-*')
+    parser.add_argument('device', type=Path, nargs='?', help='whole disk link under /dev/disk/by-id/usb-*')
     parser.add_argument('--image', type=Path, help='source image or exact pre-update baseline')
     parser.add_argument('--readback', type=Path, help='save verified regions to a new sparse image for QEMU')
+    parser.add_argument('--preview-update', type=Path, metavar='NEW_IMAGE',
+                        help='test the WORK.EFI replacement in a new regular image without opening a drive')
     parser.add_argument('--expect-updated-sha256', metavar='HASH',
                         help='require the updated regions to match a previously tested preview')
     action = parser.add_mutually_exclusive_group()
@@ -346,6 +348,14 @@ def main():
     updating = args.update_workspace_efi is not None
     if updating and not args.image:
         parser.error('--update-workspace-efi requires --image with the original verified baseline')
+    if args.preview_update is not None:
+        if not updating or args.device or args.readback or args.expect_updated_sha256 is not None:
+            parser.error('--preview-update takes only --image and --update-workspace-efi')
+        digest = preview_update(args.image, args.update_workspace_efi, args.preview_update)
+        print(f'Preview ready. Updated SHA256: {digest}', flush=True)
+        return
+    if args.device is None:
+        parser.error('a whole USB disk link is required unless using --preview-update')
     if args.expect_updated_sha256 is not None and not updating:
         parser.error('--expect-updated-sha256 requires --update-workspace-efi')
     if args.readback and not (args.erase or args.verify or updating):
