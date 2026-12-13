@@ -32,13 +32,16 @@ def machine(disk, *, snapshot=False, kvm=False, large=False, split=False, revers
     if split:
         command += ['-device', 'qemu-xhci,id=other,p2=8,p3=0,msi=off,msix=off']
     controller = 'other' if split else 'xhci'
+    keyboards = [f'usb-kbd,bus={controller}.0,port={key_port}']
     if large:
-        # The later root port advertises another boot keyboard, as some
-        # mouse receivers do. Send monitor input to the primary keyboard.
-        command += ['-machine', 'q35', '-device', 'usb-kbd,bus=xhci.0,port=8']
+        command += ['-machine', 'q35']
+        # QEMU delivers input to the last keyboard. Exercise both the
+        # earlier and later root port across the two cold boots.
+        keyboards.insert(1 if reverse else 0, 'usb-kbd,bus=xhci.0,port=8')
         for index in range(1, 4):
             command += ['-device', f'qemu-xhci,id=spare{index},p2=2,p3=2']
-    command += ['-device', f'usb-kbd,bus={controller}.0,port={key_port}']
+    for keyboard in keyboards:
+        command += ['-device', keyboard]
     return command
 
 

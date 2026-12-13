@@ -135,6 +135,8 @@ def guest(tmp, out, name, choice, reverse=False, extra=False, split=False, large
                     else:
                         vm.wait('HARDWARE TEST READY' if choice == '1' else PROMPT)
                     vm.check_writes()
+                    if large:
+                        require('2 boot keyboard(s) ready' in vm.text(), 'Second boot keyboard was not armed')
                     yield vm
                     for forbidden in ['NVMe: Init', 'jihoo NVMe boot', 'panic:', 'EXCEPTION', '[SMP] AP ']:
                         require(forbidden not in vm.text(), f'{name}: unexpected {forbidden}')

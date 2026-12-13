@@ -1,5 +1,5 @@
 pub struct Keyboard {
-    previous: [u8; 8]
+    previous: [[u8; 8]; 64]
     buffer: [u8; 256]
     head: u64
     tail: u64
@@ -27,9 +27,11 @@ pub fn ascii(key: u8, modifiers: u8) -> u8 {
 }
 
 impl Keyboard {
-    pub fn new() -> Keyboard { Keyboard { previous: [0; 8], buffer: [0; 256], head: 0, tail: 0 } }
+    pub fn new() -> Keyboard { Keyboard { previous: [[0; 8]; 64], buffer: [0; 256], head: 0, tail: 0 } }
 
-    pub fn report(inout self, bytes: [u8; 8]) {
+    pub fn report(inout self, slot: u8, bytes: [u8; 8]) {
+        if slot == 0 || slot > 64 { return }
+        let index = slot as i64 - 1
         var rollover = false
         for i in 2..8 { if bytes[i] >= 1 && bytes[i] <= 3 { rollover = true } }
         if !rollover {
@@ -37,7 +39,7 @@ impl Keyboard {
                 let key = bytes[i]
                 if key <= 3 { continue }
                 var repeated = false
-                for j in 2..8 { if self.previous[j] == key { repeated = true } }
+                for j in 2..8 { if self.previous[index][j] == key { repeated = true } }
                 if repeated { continue }
                 let byte = ascii(key, bytes[0])
                 let next = (self.head + 1) % 256
@@ -49,7 +51,7 @@ impl Keyboard {
                 }
             }
         }
-        self.previous = bytes
+        self.previous[index] = bytes
     }
 
     pub fn has_key(self) -> bool { self.head != self.tail }

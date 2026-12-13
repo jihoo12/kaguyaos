@@ -121,7 +121,7 @@ pub fn process_events() {
                         let report = REPORTS[slot as i64 - 1] as *u8
                         var bytes: [u8; 8] = [0; 8]
                         for i in 0..8 { bytes[i] = read_volatile(report + i) }
-                        KEYS.report(bytes)
+                        KEYS.report(slot, bytes)
                         queue_report(slot)
                     } else if code == 6 { log("xHCI: Keyboard endpoint stalled; reconnect and reboot required\n") }
                 } else if parameter == ctx.expected {
@@ -346,7 +346,6 @@ fn describe(slot: u8) {
                 },
                 Ok(None) => {}
             }
-            if CONTEXT.keyboards != 0 { return }
         }
         let configuration = buffer[5]
         var interface: Option(u8) = None

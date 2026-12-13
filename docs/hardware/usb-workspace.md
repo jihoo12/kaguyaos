@@ -6,7 +6,7 @@ The workspace is an experimental offline environment for notes and Jihoo develop
 
 ## First boot
 
-Use one direct USB 2.0 mass storage drive and a boot-protocol USB keyboard. Connect both to root ports of the same xHCI controller before starting the machine. Disconnect other USB storage devices. If a wireless receiver also advertises a keyboard, use the wired keyboard alone for the first test.
+Use one direct USB 2.0 mass storage drive and a boot-protocol USB keyboard. Connect both to root ports of the same xHCI controller before starting the machine. Disconnect other USB storage devices. The temporary shell stops at the first boot keyboard, so use the wired keyboard alone for that test if a wireless receiver also advertises a keyboard. The workspace accepts input from multiple boot keyboards on the selected controller.
 
 | Key | What happens | How to exit |
 | --- | --- | --- |
@@ -56,7 +56,7 @@ The smoke test uses a private sparse copy and separate QEMU processes. It exerci
 
 When your account can access `/dev/kvm`, add `--kvm` to the launcher or either smoke script to exercise the host CPU. This covers hardware differences in system call returns and fault handling. QEMU still emulates the devices.
 
-Use `--large-workspace` to repeat the two workspace boots on Q35 with 32 GiB of guest RAM, 12 virtual CPUs, four xHCI controllers and two devices advertising a keyboard. Only the first usable keyboard on the selected controller receives input. Secondary CPUs and other controllers stay unused by kaguyaOS.
+Use `--large-workspace` to repeat the two workspace boots on Q35 with 32 GiB of guest RAM, 12 virtual CPUs, four xHCI controllers and two devices advertising a keyboard. The test types on a different keyboard on each boot. Secondary CPUs and other controllers stay unused by kaguyaOS.
 
 ## Install a fresh drive from Linux
 

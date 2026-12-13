@@ -9,7 +9,7 @@ extern void jihoo_usb_ring_init(void *, uint64_t);
 extern uint64_t jihoo_usb_enqueue(uint64_t, uint32_t, uint32_t);
 extern bool jihoo_usb_contains(uint64_t);
 extern uint32_t jihoo_usb_neutral(uint32_t);
-extern void jihoo_usb_report(const uint8_t *);
+extern void jihoo_usb_report(uint8_t, const uint8_t *);
 extern int32_t jihoo_usb_key(void);
 extern uint8_t jihoo_usb_ascii(uint8_t, uint8_t);
 extern bool jihoo_usb_take_interrupt(void);
@@ -19,7 +19,7 @@ void jihoo_dma_fence(void) { __atomic_thread_fence(__ATOMIC_SEQ_CST); fences++; 
 void kaguya_kernel_panic(const void *p, uint64_t n) { fwrite(p, 1, n, stderr); abort(); }
 void kaguya_runtime_free(void *p) { free(p); }
 static void report(uint8_t modifier, uint8_t key) {
-    uint8_t bytes[8] = {modifier,0,key,0,0,0,0,0}; jihoo_usb_report(bytes);
+    uint8_t bytes[8] = {modifier,0,key,0,0,0,0,0}; jihoo_usb_report(1, bytes);
 }
 int main(void) {
     jihoo_usb_ring_init(trbs, sizeof(trbs));
@@ -46,6 +46,16 @@ int main(void) {
     assert(jihoo_usb_ascii(50, 0) == 0 && jihoo_usb_ascii(255, 0) == 0);
     assert(jihoo_usb_ascii(75, 0) == 0x84 && jihoo_usb_ascii(78, 0) == 0x85);
     report(0, 4); assert(jihoo_usb_key() == 'a' && jihoo_usb_key() == -1);
+    const uint8_t second[8] = {2, 0, 4}, release[8] = {0};
+    jihoo_usb_report(0, second);
+    jihoo_usb_report(65, second);
+    jihoo_usb_report(255, second);
+    assert(jihoo_usb_key() == -1);
+    jihoo_usb_report(64, second);
+    jihoo_usb_report(64, second);
+    assert(jihoo_usb_key() == 'A' && jihoo_usb_key() == -1);
+    jihoo_usb_report(64, release);
+    // A receiver's release must not repeat a key held on the first keyboard.
     report(0, 4); assert(jihoo_usb_key() == -1);
     report(0, 0); report(2, 4); assert(jihoo_usb_key() == 'A');
     report(0, 1); assert(jihoo_usb_key() == -1);
