@@ -35,7 +35,10 @@ fn valid(clusters: u32) -> bool {
         let cached = usb_cache.attach(&CACHE, raw)
         READS = 0
         let ok = usb_fs_check.verify(cached).is_ok()
-        if ok { assert(READS == 81, "incomplete pass") }
+        if ok {
+            assert(READS == 81, "incomplete pass")
+            assert(usb_fs_check.verify(cached).is_ok(), "cached pass")
+        }
         assert(READS <= 81, "unbounded disk reads")
         ok
     }
@@ -134,6 +137,36 @@ fn chains() {
     }
 }
 
+fn maximum() {
+    unsafe {
+        mem_fill(&DATA[516], 0, METADATA - 516)
+        DATA[34] = 0xfe; DATA[35] = 0x3f
+        // One file occupying all 16,382 clusters, including bit 16,383.
+        for cluster in 2..16384 {
+            let next = if cluster == 16383 { 0xffff } else { cluster + 1 }
+            DATA[512 + 2 * cluster] = next as u8
+            DATA[513 + 2 * cluster] = (next >> 8) as u8
+        }
+        for i in 0..255 {
+            let offset = DIR + i * 32
+            DATA[offset] = 'a' + (i / 16) as u8
+            DATA[offset + 1] = 'a' + (i % 16) as u8
+            DATA[offset + 28] = 2
+        }
+        let file = DIR + 255 * 32
+        DATA[file] = 'x'
+        DATA[file + 22] = 2
+        DATA[file + 25] = 0xe0; DATA[file + 26] = 0xff; DATA[file + 27] = 3
+        DATA[file + 28] = 3; DATA[file + 29] = 255
+        assert(valid(16382), "maximal volume and full directory")
+        DATA[file + 24] = 1
+        assert(!valid(16382), "one byte over capacity")
+        DATA[file + 24] = 0
+        DATA[512 + 2 * 16383] = 2; DATA[513 + 2 * 16383] = 0
+        assert(!valid(16382), "cycle at last cluster")
+    }
+}
+
 fn image(path: str) {
     let file = os.File.open_with(path, 0, 0).unwrap()
     let length = unsafe { lseek(file.fd(), 0, 2) }
@@ -158,6 +191,7 @@ fn main() {
     reject(515, 0)
     records()
     chains()
+    maximum()
     let files = env.args()
     for i in 1..files.len() { image(files[i]) }
     println("USB filesystem checks passed for metadata reads, names, parents and disjoint file chains")
