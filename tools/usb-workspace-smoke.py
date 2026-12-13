@@ -4,12 +4,14 @@ import argparse
 from contextlib import contextmanager
 import hashlib
 import json
+import os
 from pathlib import Path
 import socket
 import subprocess
 import tempfile
 import time
 
+import guest_selfhost
 from usb_vm import BASE, TOOL, machine
 
 MENU = 'Choose 1, 2 or 3'
@@ -169,7 +171,7 @@ def host(command, *args):
     return subprocess.check_output([TOOL, command, *args], text=True)
 
 
-def workspace(tmp, out, files, large, kvm):
+def workspace(tmp, out, files, large, kvm, selfhost):
     compiler = 'jihoo ' in files
     note = 'saved on usb\n안녕하세요 한글'
     with guest(tmp, out, 'workspace', '3', large=large, kvm=kvm) as vm:
@@ -212,11 +214,19 @@ def workspace(tmp, out, files, large, kvm):
                 vm.command('status', '\n130\n')
         vm.command('sync', 'Storage synchronized.')
         vm.screen('development')
+        if selfhost:
+            proof = guest_selfhost.build(vm.command)
+            vm.screen('selfhost')
         vm.shutdown(persistent=True, changed=True)
     disk = tmp / 'usb.img'
     host('check-usb', disk)
     host('extract-usb', disk, 'work/usb-note', tmp / 'note')
     require((tmp / 'note').read_bytes() == note.encode(), 'Host extraction failed')
+    if selfhost:
+        for name in ('jihoo2', 'jihoo3'):
+            host('extract-usb', disk, f'qa-selfhost/{name}', tmp / name)
+            require(((tmp / name).stat().st_size, digest(tmp / name).hex()) == proof,
+                    f'Host readback of {name} disagrees with the guest')
     # Start a new QEMU process with the two root ports reversed.
     with guest(tmp, out, 'reboot', '3', reverse=True, large=large, kvm=kvm) as vm:
         require('USB: mounted boot drive KAGUYA' in vm.text(), 'USB remount failed')
@@ -225,6 +235,9 @@ def workspace(tmp, out, files, large, kvm):
         if compiler:
             vm.command('work/hello again', 'Hello, again!')
         vm.screen('reboot')
+        if selfhost:
+            guest_selfhost.after_reboot(vm.command, proof)
+            vm.screen('selfhost-reboot')
         vm.shutdown(persistent=True)
     print('Korean input, USB save, pipes, host extraction, cold reboot, reversed ports and clean shutdown passed', flush=True)
 
@@ -291,21 +304,27 @@ def isolation(tmp, out, data_start, data_length, kvm):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--image', type=Path, default=BASE / 'kaguya-usb.img')
-    parser.add_argument('--output', type=Path, default=BASE / 'smoke')
+    parser.add_argument('--image', type=Path)
+    parser.add_argument('--output', type=Path)
     parser.add_argument('--large-workspace', action='store_true',
                         help='test the two workspace boots on Q35 with 32 GiB, 12 CPUs and four controllers')
     parser.add_argument('--kvm', action='store_true',
                         help='use KVM and the host CPU for all guests')
+    parser.add_argument('--selfhost', action='store_true',
+                        help='build Jihoo twice with the compiler sources on the USB image')
     args = parser.parse_args()
-    image = args.image.resolve()
+    base = BASE.parent / 'selfhost' if args.selfhost else BASE
+    image = (args.image or base / 'kaguya-usb.img').resolve()
     require(image.is_file(), 'Expected a regular USB image')
     host('check-usb', image)
     files = host('list-usb', image)
+    if args.selfhost:
+        require('compiler/' in files.splitlines(), 'Build the image with KAGUYA_JIHOO=selfhost')
+        os.environ.setdefault('KAGUYA_MEMORY', '1024')
     layout = json.loads(subprocess.check_output(['sfdisk', '--json', image]))['partitiontable']
     data = layout['partitions'][1]
     start, size = data['start'] * 512, data['size'] * 512
-    out = args.output.resolve()
+    out = (args.output or base / 'smoke').resolve()
     out.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='kaguya-usb-') as folder:
         tmp = Path(folder)
@@ -316,7 +335,7 @@ def main():
                 fake.write(b'untouched')
                 fake.truncate(16 * 1024 * 1024)
         before = digest(tmp / 'internal.img')
-        workspace(tmp, out, files, args.large_workspace, args.kvm)
+        workspace(tmp, out, files, args.large_workspace, args.kvm, args.selfhost)
         isolation(tmp, out, start, size, args.kvm)
         for name in ['internal.img', 'extra.img']:
             require(digest(tmp / name) == before, f'Unexpected write to {name}')

@@ -16,6 +16,8 @@ import tempfile
 import threading
 import time
 
+import guest_selfhost
+
 parser = argparse.ArgumentParser()
 parser.add_argument('--shutdown', action='store_true', help='Type shutdown and require guest-initiated QEMU power off')
 parser.add_argument('--cpus', type=int, default=2, choices=range(1, 65), help='Number of emulated CPUs')
@@ -25,6 +27,7 @@ parser.add_argument('--abi', action='store_true', help='Run verify.kef compatibi
 parser.add_argument('--command', action='append', default=[], help='Run a shell command in the snapshot and print its serial output (repeatable)')
 parser.add_argument('--editor', action='store_true', help='Edit a note, save, discard a change and read back after a guest reset')
 parser.add_argument('--jihoo', action='store_true', help='Edit, build and run a Jihoo program with the guest compiler')
+parser.add_argument('--selfhost', action='store_true', help='Rebuild Jihoo twice on a disk prepared with KAGUYA_JIHOO=selfhost')
 parser.add_argument('--busybox', action='store_true', help='Exercise a static busybox ELF and mixed KEF/ELF pipelines')
 parser.add_argument('--linux', action='store_true', help='Run the Jihoo Linux ELF probe installed by tools/prepare-linux-test.sh')
 parser.add_argument('--keyboard-stress', action='store_true', help='Exercise Shift, Backspace and more than one USB ring wrap')
@@ -84,8 +87,8 @@ if args.abi and (args.hardware_test or args.no_keyboard):
     parser.error('--abi requires a shell with a keyboard and verify.kef')
 if args.command and (args.hardware_test or args.no_keyboard):
     parser.error('--command requires a shell with a keyboard')
-if (args.editor or args.jihoo or args.busybox or args.linux) and isolated:
-    parser.error('--editor, --jihoo, --busybox and --linux require a normal NVMe shell')
+if (args.editor or args.jihoo or args.selfhost or args.busybox or args.linux) and isolated:
+    parser.error('--editor, --jihoo, --selfhost, --busybox and --linux require a normal NVMe shell')
 if args.network and isolated:
     parser.error('--network requires the normal kernel')
 if args.jogak and (args.hardware_test or args.no_keyboard):
@@ -93,6 +96,9 @@ if args.jogak and (args.hardware_test or args.no_keyboard):
 if args.disk_image and isolated:
     parser.error('--disk-image requires the normal kernel')
 root = Path(__file__).resolve().parent.parent
+disk = args.disk_image or root / ('target/selfhost/nvme.img' if args.selfhost else 'nvme.img')
+if args.selfhost and not disk.is_file():
+    parser.error(f'Missing {disk}. Prepare the image with KAGUYA_JIHOO=selfhost ./user/insert.sh')
 out = args.output.resolve()
 out.mkdir(parents=True, exist_ok=True)
 with ExitStack() as resources, tempfile.TemporaryDirectory(prefix='kaguya-qmp-') as tmp:
@@ -173,11 +179,12 @@ with ExitStack() as resources, tempfile.TemporaryDirectory(prefix='kaguya-qmp-')
             parser.error('--resolution requires GOP and WIDTHxHEIGHT')
         width, height = map(int, args.resolution.split('x'))
         gpu = ['-vga', 'none', '-device', f'VGA,xres={width},yres={height},vgamem_mb=64']
-    command = ['qemu-system-x86_64', '-smp', str(args.cpus), '-m', '256', '-bios', os.environ['OVMF_BIOS'],
+    memory = os.environ.get('KAGUYA_MEMORY', '1024' if args.selfhost else '256')
+    command = ['qemu-system-x86_64', '-smp', str(args.cpus), '-m', memory, '-bios', os.environ['OVMF_BIOS'],
                '-drive', f'format=raw,file=fat:ro:{tmp / "esp"}',
                '-snapshot', '-display', 'none', '-serial', f'file:{out / "serial.log"}',
                '-qmp', f'unix:{qmp},server=on,wait=off', *gpu]
-    if not (args.editor or args.jihoo):
+    if not (args.editor or args.jihoo or args.selfhost):
         command.append('-no-reboot')
     if args.kvm:
         command += ['-accel', 'kvm', '-cpu', 'host']
@@ -185,7 +192,7 @@ with ExitStack() as resources, tempfile.TemporaryDirectory(prefix='kaguya-qmp-')
         command += ['-cpu', os.environ.get('KAGUYA_CPU', 'qemu64,+rdrand')]
     if not isolated:
         command += [
-               '-drive', f'file={args.disk_image.resolve() if args.disk_image else root / "nvme.img"},if=none,id=nvm,format=raw',
+               '-drive', f'file={disk.resolve()},if=none,id=nvm,format=raw',
                '-device', 'nvme,serial=deadbeef,drive=nvm',
                '-device', 'qemu-xhci,id=xhci,msi=off,msix=off', '-device', 'usb-kbd,bus=xhci.0',
         ]
@@ -482,6 +489,12 @@ with ExitStack() as resources, tempfile.TemporaryDirectory(prefix='kaguya-qmp-')
                     if 'println("revised")' not in shell_command('cat qa-src/test.jh'):
                         raise RuntimeError('Source change did not persist across reset')
                     print('Jihoo guest editor, argv, compile, rebuild, failed build cleanup and persistent ELF passed')
+                if args.selfhost:
+                    proof = guest_selfhost.build(shell_command)
+                    execute('screendump', {'filename': str(out / 'selfhost.png'), 'format': 'png'})
+                    reboot()
+                    guest_selfhost.after_reboot(shell_command, proof)
+                    execute('screendump', {'filename': str(out / 'selfhost-reboot.png'), 'format': 'png'})
                 if args.linux:
                     if 'expected a KEF or static Linux ELF' not in shell_command('exec qa-broken'):
                         raise RuntimeError('Malformed ELF accepted')
