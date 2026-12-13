@@ -60,7 +60,7 @@ Use UTF-8 paths of up to 255 bytes, including separators. File components have a
 
 | # | Name | Arguments | Return | Description |
 |---|------|-----------|--------|-------------|
-| 11 | `fs_format` | — | `i32` | Format KAGFAT16. The USB workspace refuses this operation with `-2` |
+| 11 | `fs_format` | — | `i32` | Format legacy KAGFAT16. The USB workspace and large NVMe volumes refuse this operation with `-2` |
 | 12 | `fs_ls` | `RDI=buf_ptr, RSI=max_entries` | `count` | List the root directory |
 | 13 | `fs_write` | `RDI=name_ptr, RSI=name_len, RDX=data_ptr, R10=data_len` | `i32` | Create or replace a file with nonempty data |
 | 14 | `fs_read` | `RDI=name_ptr, RSI=name_len, RDX=buf_ptr, R10=buf_len` | `bytes_read` | Read from offset zero. A null pointer or zero buffer length queries the size |
@@ -73,8 +73,9 @@ Use UTF-8 paths of up to 255 bytes, including separators. File components have a
 | 50 | `getcwd` | `RDI=buf_ptr, RSI=capacity` | `bytes` or error | Copy the absolute path without a trailing NUL. Returns `-2` if the buffer is too small |
 | 52 | `fs_sync` | — | `0`, `1` or `-3` | Flush the USB or NVMe write cache. Returns `0` on success, `1` for a temporary RAM disk and `-3` on failure |
 | 53 | `fs_usage` | — | Packed `u64` or `-3` | Count allocatable clusters and global directory slots. Returns `-3` if the metadata cannot be read |
+| 55 | `rename` | `RDI=from_ptr, RSI=from_len, RDX=to_ptr, R10=to_len` | `0` or error | Move a path in the mounted filesystem. Both paths resolve against the working directory. An existing target file is replaced. Open descriptors to the source follow the move |
 
-The shell uses `sync` and `df` for calls 52 and 53. The low 16 bits of `fs_usage` give the total number of 4 KiB data clusters. Bits 16–31 give the free cluster count, bits 32–47 give the free slots out of 256 across all directories, and bits 48–63 identify the storage medium (1 for RAM, 2 for NVMe, 3 for USB). RAM files still disappear on reboot. Use `shutdown` before unplugging the USB drive.
+The shell uses `sync` and `df` for calls 52 and 53. The low 16 bits of `fs_usage` give the total number of 4 KiB data clusters. Bits 16–31 give the free cluster count, bits 32–47 give the free slots across all directories, and bits 48–63 identify the storage medium (1 for RAM, 2 for NVMe, 3 for USB). NVMe volumes with 65,278 clusters have 1,024 slots. All other supported layouts have 256 slots. RAM files still disappear on reboot. Use `shutdown` before unplugging the USB drive.
 
 Calls 12 and 46 return the total entry count and copy up to the requested capacity. Each 8-byte-aligned record occupies 64 bytes. The name starts at offset 0, its length at 47, the 64-bit size at 48 and the 16-bit first cluster at 56. Directories use `0xffff` for the first cluster.
 
@@ -111,6 +112,7 @@ A TCP socket is a client stream: `connect` blocks until the handshake completes,
 | # | Name | Arguments | Return | Description |
 |---|------|-----------|--------|-------------|
 | 7 | `shutdown` | — | — | Power off the machine |
+| 54 | `reboot` | — | `-2` or `-3` on failure | Flush the large NVMe development disk and request a cold UEFI reset. Other media return `-2`. A failed preflight flush returns `-3` before device shutdown |
 | 18 | `run_ap_scheduler` | — | `-2` on polled boots | Enter the AP scheduler loop. The diskless hardware shell and USB workspace reject this call because they run without external interrupts. |
 | 42 | `active_provider` | `RDI=service, RSI=buffer, RDX=capacity` | byte count | Copy the current provider name without a trailing NUL. Service 0 is the network (`none` if offline), 1 is the display (including GOP fallback). Return `-2` for an unknown service, invalid user buffer or insufficient capacity. |
 

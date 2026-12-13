@@ -105,7 +105,12 @@ fn help() {
         os.println("  run <file.jh> [args] Compile and run a Jihoo program")
         if installed("/lib/runtime.o") { os.println("  run --kef <file.jh> [args] Build and run a native KEF") }
     }
-    if installed("/rebuild.kef") { os.println("  rebuild compiler|user  Build Jihoo or native programs in /build") }
+    if installed("/rebuild.kef") {
+        if installed("/src/probe.S") {
+            os.println("  rebuild compiler|user|kernel|all  Build in /build")
+            os.println("  reboot            Return to the system boot menu")
+        } else { os.println("  rebuild compiler|user  Build Jihoo or native programs in /build") }
+    }
     os.println("  rm <file>         Delete a file")
     if installed("/ping.kef") { os.println("  ping <host>       Test network reachability") }
     if installed("/wget.kef") { os.println("  wget <url>        Download an http:// URL to stdout") }
@@ -296,6 +301,11 @@ fn storage_command(stage: Stage) -> i64 {
         os.println(name)
         return 2
     }
+    if name == "reboot" {
+        if os.reboot() == -3 { os.println("reboot failed to flush the disk.") }
+        else { os.println("reboot requires a system development disk.") }
+        return 1
+    }
     if name == "sync" {
         match os.fs_sync() {
             0 => os.println("Storage synchronized.")
@@ -402,7 +412,7 @@ fn run_builtin(stage: Stage, history: History, previous: i64, cwd: Result(str, i
         help()
     } else if name == "run" {
         return run_source(stage)
-    } else if name == "df" || name == "sync" {
+    } else if name == "df" || name == "sync" || name == "reboot" {
         return storage_command(stage)
     } else if name == "pwd" {
         if stage.word_count != 1 { os.println("Usage: pwd"); return 2 }
@@ -610,7 +620,7 @@ fn process_command(line: str, history: History, previous: i64, cwd: Result(str, 
         }
         if name == "help" || name == "jogak" || name == "history" || name == "status" ||
             name == "clear" || name == "shutdown" || name == "mkdir" || name == "rmdir" ||
-            name == "cd" || name == "pwd" || name == "run" || name == "df" || name == "sync" {
+            name == "cd" || name == "pwd" || name == "run" || name == "df" || name == "sync" || name == "reboot" {
             if !simple {
                 os.print(name)
                 os.println(" cannot be piped or redirected")
@@ -886,7 +896,9 @@ export fn kaguya_main(args: *u8, count: i64) -> never {
             os.println("  Read 'cat welcome.txt' for examples. Ctrl-K toggles Korean in the editor.")
         } else { os.println("  NVMe storage. Use 'shutdown' when you are done.") }
         if installed("/edit.kef") { os.println("  Try 'edit notes.txt' to create a note. Ctrl-S saves, Ctrl-Q quits.") }
-        if installed("/rebuild.kef") { os.println("  Try 'rebuild user' to build the native programs in /build.") }
+        if installed("/src/probe.S") && installed("/rebuild.kef") {
+            os.println("  Try 'rebuild all', then 'reboot' and choose 2 for /build/os.efi.")
+        } else if installed("/rebuild.kef") { os.println("  Try 'rebuild user' to build the native programs in /build.") }
         else if installed("/jihoo") { os.println("  Try 'run lib/hello.jh' to compile and run the Jihoo example.") }
         if installed("/busybox") { os.println("  BusyBox is installed. Try 'ls -1 | sort' or 'date -u'.") }
     } else {

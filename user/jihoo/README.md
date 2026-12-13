@@ -1,6 +1,6 @@
 # Jihoo userspace
 
-The eight native Jihoo programs are `init`, `ls`, `cat`, `write`, `rm`, `ping`, `wget` and `edit`. They use the KEF executable format and [native syscall IDs](../../docs/syscall.md) `0..51`. `kaguya.jh` supplies syscall wrappers and panic handling. `runtime.S` supplies entry, syscall, timestamp and memory helpers.
+The eight default native Jihoo programs are `init`, `ls`, `cat`, `write`, `rm`, `ping`, `wget` and `edit`. The development profiles add `rebuild`. They use the KEF executable format and [native syscall IDs](../../docs/syscall.md) `0..55`. `kaguya.jh` supplies syscall wrappers and panic handling. `runtime.S` supplies entry, syscall, timestamp and memory helpers.
 
 ```sh
 ./user/build.sh

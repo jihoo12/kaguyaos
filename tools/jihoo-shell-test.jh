@@ -112,7 +112,7 @@ impl Shell {
     }
 
     fn storage(inout self, name: str, reply: i64, message: str) {
-        self.test(name, if name == "df" { "usage;" } else { "sync;" }, message)
+        self.test(name, if name == "df" { "usage;" } else if name == "reboot" { "reboot;" } else { "sync;" }, message)
         self.cases[self.cases.len() - 1].reply = reply
     }
 
@@ -184,9 +184,9 @@ export fn kaguya_syscall(id: i64, a: i64, b: i64, c: i64, d: i64, e: i64) -> i64
             shell.calls += if a == 1 { "page-up;" } else { "page-down;" }
             return 0
         }
-        if id == 52 || id == 53 {
+        if id == 52 || id == 53 || id == 54 {
             assert(a == 0 && b == 0 && c == 0 && d == 0 && e == 0, "storage syscall arguments")
-            shell.calls += if id == 52 { "sync;" } else { "usage;" }
+            shell.calls += if id == 52 { "sync;" } else if id == 54 { "reboot;" } else { "usage;" }
             return shell.cases[shell.index].reply
         }
         if id == 15 {
@@ -318,9 +318,13 @@ fn main() {
     shell.test("status", "", "\n0\n")
     shell.storage("sync", 1, "RAM disk is temporary. Files disappear on reboot.")
     shell.storage("sync", -3, "sync failed. Recent changes may be lost.")
+    shell.storage("reboot", -2, "reboot requires a system development disk")
+    shell.storage("reboot", -3, "reboot failed to flush")
     shell.test("status", "", "\n1\n")
     shell.test("df /", "", "Usage: df")
     shell.test("sync extra", "", "Usage: sync")
+    shell.test("reboot extra", "", "Usage: reboot")
+    shell.test("reboot | cat", "", "cannot be piped")
     shell.test("sync | cat", "", "cannot be piped")
     shell.test("df > file", "", "cannot be piped")
     shell.test("status", "", "\n2\n")
@@ -398,7 +402,7 @@ fn main() {
     shell.test("status", "", "\n126\n")
     shell.test("missing", "missing()0>1;", "Unknown: missing")
     shell.test("status", "", "\n127\n")
-    shell.test("help", "read(/edit.kef);read(/jihoo);read(/lib/runtime.o);read(/rebuild.kef);read(/ping.kef);read(/wget.kef);read(/busybox);", "Ctrl-S saves")
+    shell.test("help", "read(/edit.kef);read(/jihoo);read(/lib/runtime.o);read(/rebuild.kef);read(/src/probe.S);read(/ping.kef);read(/wget.kef);read(/busybox);", "Ctrl-S saves")
     shell.test("rebuild user ./jihoo3", "/rebuild.kef(user\0./jihoo3\0)0>1;", "")
     shell.test("exit | ls", "", "Usage: exit")
     shell.test("exit 1", "", "Usage: exit")

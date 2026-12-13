@@ -62,6 +62,12 @@ pub fn save_file(name: str, bytes: *u8, length: i64) -> i64 {
 
 pub fn fs_sync() -> i64 { call(52, 0, 0, 0, 0, 0) }
 
+pub fn reboot() -> i64 { call(54, 0, 0, 0, 0, 0) }
+
+pub fn rename(source: str, target: str) -> i64 {
+    call(55, source.ptr as i64, source.len, target.ptr as i64, target.len, 0)
+}
+
 pub struct FsUsage {
     pub medium: str
     pub used_kib: u64

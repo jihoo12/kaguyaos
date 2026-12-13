@@ -117,13 +117,24 @@ pub fn dispatch(id: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> u64 {
         runtime.region(a, b, c as *console.Cell, d, e)
         return 0
     }
-    if id == 7 {
+    if id == 7 || id == 54 {
+        if id == 54 {
+            let current = storage.volume()
+            if current == null || storage.temporary() || storage.on_usb() { return (-2 as i64) as u64 }
+            let volume = unsafe { (*current).lock() }
+            if !volume.large() { return (-2 as i64) as u64 }
+            if !storage.flush() { return (-3 as i64) as u64 }
+        }
         smp.shutdown()
         storage.shutdown()
         usb.shutdown()
         network.shutdown()
+        if id == 54 {
+            runtime.output("Reboot: requesting UEFI cold reset\n")
+            uefi.reset(uefi.RESET_COLD, 0)
+        }
         runtime.output("Shutdown: requesting UEFI power off\n")
-        uefi.reset(2, 0)
+        uefi.reset(uefi.RESET_SHUTDOWN, 0)
     }
     if id == 9 { runtime.clear(); return 0 }
     if id == 5 { runtime.serial("Task terminated with exit code " + a.to_string().as_str() + "\n"); task.exit(a) }
@@ -177,7 +188,7 @@ pub fn dispatch(id: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> u64 {
             Err(error) => error as u64
         }
     }
-    if (id >= 12 && id <= 15) || id == 29 || (id >= 45 && id <= 50) {
+    if (id >= 12 && id <= 15) || id == 29 || (id >= 45 && id <= 50) || id == 55 {
         return match file_call(id, a, b, c, d, files) { Ok(value) => value, Err(error) => error as u64 }
     }
     if id == 30 || id == 31 {
@@ -244,6 +255,11 @@ fn file_call(id: u64, a: u64, b: u64, c: u64, d: u64, files: shared.Shared(file_
         47 => files.mkdir(name)?
         48 => files.rmdir(name)?
         49 => files.chdir(name)?
+        55 => {
+            if d == 0 || d > 255 || !user_range(c, d) { return Err(-2) }
+            let target = files.native_path(unsafe { make_str(c as *u8, d as i64) })?
+            files.rename(name, target.as_str(), false)?
+        }
         _ => return Err(-2)
     }
     Ok(0)
