@@ -26,7 +26,9 @@ bash build.sh
 target/jihoo-tools/kef-tool insert "$output/nvme.img" target/jihoo-kernel/nvme-shell/user/verify.kef verify.kef
 bash tools/build-hardware-test.sh
 bash tools/build-hardware-shell.sh
-for mode in hardware-test hardware-shell; do
+bash tools/build-usb-menu.sh
+bash tools/build-jihoo-kernel.sh usb-workspace
+for mode in hardware-test hardware-shell usb-workspace; do
     printf 'net=none\ndisplay=gop\n' | cmp - "target/jihoo-kernel/$mode/jogak.profile"
 done
 # An existing unrecognized image must fail without changing even one byte.
@@ -44,4 +46,4 @@ if [[ "${1:-}" == --tests ]]; then
     done
 fi
 if [[ -s "$RUST_FORBIDDEN_LOG" ]]; then cat "$RUST_FORBIDDEN_LOG" >&2; exit 1; fi
-printf '%s\n' 'Rust-free build passed: kernel, eight programs, host image tool, both hardware images; no Rust tools invoked.'
+printf '%s\n' 'Rust-free build passed for the kernel, eight programs, image tool, hardware images, USB menu and workspace.'

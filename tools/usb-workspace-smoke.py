@@ -255,6 +255,26 @@ def isolation(tmp, out, data_start, data_length):
         vm.command('write temp unsaved')
         vm.shutdown()
     require(before == digest(disk, data_start, data_length), 'Isolated mode changed workspace')
+    # Corrupt the shell without changing any FAT metadata. The recovery
+    # environment needs to be executable even when the on-disk shell is not.
+    with disk.open('r+b') as stream:
+        stream.seek(data_start + 65 * 512)
+        entry = stream.read(32)
+        require(entry.startswith(b'init.kef\0'), 'Expected shell as the first file')
+        first = int.from_bytes(entry[22:24], 'little')
+        offset = data_start + 81 * 512 + (first - 2) * 4096
+        stream.seek(offset)
+        require(stream.read(3) == b'KEF', 'Expected a KEF in the shell cluster')
+        stream.seek(offset)
+        stream.write(b'X')
+    with guest(tmp, out, 'broken-shell', '3') as vm:
+        require('USB workspace unavailable: invalid shell' in vm.text(), 'Invalid shell accepted')
+        vm.command('df', '\nram  ')
+        vm.shutdown()
+    with disk.open('r+b') as stream:
+        stream.seek(offset)
+        stream.write(b'K')
+    require(before == digest(disk, data_start, data_length), 'Recovery rewrote bad shell')
     # Damage a live chain on the disposable copy only. Boot must fail over to RAM.
     with disk.open('r+b') as stream:
         stream.seek(data_start + 512 + 4)
@@ -268,7 +288,7 @@ def isolation(tmp, out, data_start, data_length):
         vm.screen('recovery')
         vm.shutdown()
     require(before == digest(disk, data_start, data_length), 'Recovery rewrote corrupt workspace')
-    print('Diagnostic, split controllers, temporary shell, ambiguous USB and corrupt FAT stayed isolated', flush=True)
+    print('Diagnostic, split controllers, temporary shell, ambiguous USB, bad shell and bad FAT stayed isolated', flush=True)
 
 
 def main():

@@ -111,7 +111,7 @@ A TCP socket is a client stream: `connect` blocks until the handshake completes,
 | # | Name | Arguments | Return | Description |
 |---|------|-----------|--------|-------------|
 | 7 | `shutdown` | — | — | Power off the machine |
-| 18 | `run_ap_scheduler` | — | — | Enter AP scheduler loop (never returns) |
+| 18 | `run_ap_scheduler` | — | `-2` on polled boots | Enter the AP scheduler loop. The diskless hardware shell and USB workspace reject this call because they run without external interrupts. |
 | 42 | `active_provider` | `RDI=service, RSI=buffer, RDX=capacity` | byte count | Copy the current provider name without a trailing NUL. Service 0 is the network (`none` if offline), 1 is the display (including GOP fallback). Return `-2` for an unknown service, invalid user buffer or insufficient capacity. |
 
 ---

@@ -17,16 +17,25 @@ unsafe fn word(bytes: *u8, offset: i64) -> u64 {
 
 pub export fn jihoo_parse_kef(bytes: *u8, length: u64) -> Header {
     unsafe {
-        if length < 4 { return failure(2) }
+        if bytes == null { return failure(2) }
+        parse_prefix(make_slice(bytes, min(length, 20) as i64), length)
+    }
+}
+
+// Only the first twenty bytes are needed to check a KEF before mounting.
+pub fn parse_prefix(bytes: [u8], length: u64) -> Header {
+    unsafe {
+        if bytes.len < 4 || length < 4 { return failure(2) }
         if bytes[0] != 'K' || bytes[1] != 'E' || bytes[2] != 'F' || bytes[3] > 1 {
             return failure(1)
         }
         let version = bytes[3]
-        if length < 16 || (version == 1 && length < 20) { return failure(2) }
-        let entry_offset = word(bytes, 4)
-        let code_offset = word(bytes, 8)
-        let code_size = word(bytes, 12)
-        let init_size = if version == 0 { code_size } else { word(bytes, 16) }
+        let minimum = if version == 1 { 20 } else { 16 }
+        if bytes.len < minimum || length < minimum as u64 { return failure(2) }
+        let entry_offset = word(&bytes[0], 4)
+        let code_offset = word(&bytes[0], 8)
+        let code_size = word(&bytes[0], 12)
+        let init_size = if version == 0 { code_size } else { word(&bytes[0], 16) }
         if code_size == 0 { return failure(3) }
         if init_size > code_size || entry_offset >= code_size { return failure(4) }
         if code_offset + init_size > length { return failure(5) }

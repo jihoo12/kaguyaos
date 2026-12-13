@@ -98,7 +98,10 @@ pub fn dispatch(id: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> u64 {
     }
     if id == 11 && storage.on_usb() { return (-2 as i64) as u64 }
     if id == 11 { return unsafe { match (*storage.volume()).lock().deref_mut().format() { Ok(()) => 0, Err(error) => error as u64 } } }
-    if id == 18 { loop { network.poll(); task.schedule(); unsafe { jihoo_wait_interrupt() } } }
+    if id == 18 {
+        if task.is_polled() { return (-2 as i64) as u64 }
+        loop { network.poll(); task.schedule(); unsafe { jihoo_wait_interrupt() } }
+    }
     if id == 21 || id == 22 {
         if b == 0 || b > 255 || !user_range(a, b) ||
             (id == 22 && d != 0 && c != 0 && (d > 2048 || !user_range(c, d))) { return 0xffffffffffffffff }

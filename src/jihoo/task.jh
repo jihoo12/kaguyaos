@@ -79,6 +79,7 @@ pub fn use_polled_clock(source: fnptr() -> u64) {
 }
 
 pub fn polled() { if ready() { panic("scheduler already initialized") }; unsafe { USER_FLAGS = 2 } }
+pub fn is_polled() -> bool { unsafe { USER_FLAGS & 0x200 == 0 } }
 
 pub fn ready() -> bool { unsafe { atomic_load(&READY) } }
 pub fn clock() -> u64 {

@@ -11,6 +11,8 @@ import usb
 import usb_volume
 import usb_cache
 import usb_fs_check
+import loader
+import elf_header
 
 const RAM_BASE: u64 = 0xffffb00000000000
 static RAM: ramdisk.RamDisk = zeroed(ramdisk.RamDisk)
@@ -60,9 +62,14 @@ pub fn init_usb(boot: Option([u8; 16])) -> Result((), str) {
                 return Err("damaged or unreadable KAGFAT16 metadata")
             }
         }
-        let volume = filesystem.Volume.new(io)
-        let Ok(info) = volume.stat("/init.kef") else { return Err("missing shell") }
-        if info.2 || info.1 == 0 { return Err("invalid shell") }
+        var volume = filesystem.Volume.new(io)
+        let Ok(file) = volume.open("/init.kef", false, false) else { return Err("missing shell") }
+        let Ok(size) = volume.size(file) else { return Err("unreadable shell") }
+        var header: [u8; 20] = [0; 20]
+        let Ok(bytes) = volume.read_at(file, 0, &header[0], 20) else { return Err("unreadable shell") }
+        if size > elf_header.FILE_LIMIT || loader.parse_prefix(header[0..bytes as i64], size).error != 0 {
+            return Err("invalid shell")
+        }
         let pointer = mem.alloc(shared.Shared(kernel_sync.Spinlock(filesystem.Volume)), 1)
         write(pointer, shared.Shared.new(kernel_sync.Spinlock.new(volume)))
         VOLUME = pointer
