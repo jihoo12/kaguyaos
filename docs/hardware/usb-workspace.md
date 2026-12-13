@@ -61,6 +61,23 @@ When your account can access `/dev/kvm`, add `--kvm` to the launcher or either s
 
 Use `--large-workspace` to repeat the two workspace boots on Q35 with 32 GiB of guest RAM, 12 virtual CPUs, four xHCI controllers and two devices advertising a keyboard. The test types on a different keyboard on each boot. Secondary CPUs and other controllers stay unused by kaguyaOS.
 
+### Rebuild the compiler on a virtual USB drive
+
+Use a Jihoo checkout with `JIHOO_ELF_BASE` support. This creates a separate image with the compiler sources and runs the [two guest builds](../linux.md#rebuild-jihoo-inside-kaguyaos) on a disposable copy.
+
+```sh
+KAGUYA_JIHOO=selfhost ./tools/build-usb-workspace.sh
+python3 tools/usb-workspace-smoke.py --selfhost
+```
+
+The test compares the files in the guest, checks the size and SHA-256 of each executable on the host, then verifies them again after a cold boot. Screenshots and logs are in `target/selfhost/smoke/`. Add `--kvm` when available.
+
+For an interactive session, run the following command, choose **3** and enter the same build commands in the guest. The launcher gives the VM 1 GiB of RAM and keeps changes in `target/selfhost/session.img`, separate from the ordinary USB workspace. Leave off `--session` to discard changes on exit.
+
+```sh
+python3 tools/usb_vm.py --selfhost --session
+```
+
 ## Install a fresh drive from Linux
 
 **The explicit erase step replaces every partition on the selected USB disk.** Preserve anything you need first. Use the exact whole-disk link, with no partition suffix. Unmount all its filesystems before installing. The size must match the full device because the backup GPT belongs at its last sector.

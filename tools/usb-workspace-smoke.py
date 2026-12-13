@@ -4,7 +4,6 @@ import argparse
 from contextlib import contextmanager
 import hashlib
 import json
-import os
 from pathlib import Path
 import socket
 import subprocess
@@ -12,7 +11,7 @@ import tempfile
 import time
 
 import guest_selfhost
-from usb_vm import BASE, TOOL, machine
+from usb_vm import TOOL, machine, workspace_dir
 
 MENU = 'Choose 1, 2 or 3'
 PROMPT = 'kaguya> '
@@ -96,12 +95,13 @@ class Session:
 
 
 @contextmanager
-def guest(tmp, out, name, choice, reverse=False, extra=False, split=False, large=False, kvm=False):
+def guest(tmp, out, name, choice, reverse=False, extra=False, split=False, large=False, kvm=False, selfhost=False):
     log = out / f'{name}.log'
     log.write_bytes(b'')
     qmp = tmp / 'monitor.sock'
     qmp.unlink(missing_ok=True)
-    command = machine(tmp / 'usb.img', reverse=reverse, split=split, large=large, kvm=kvm, qhd=True)
+    command = machine(tmp / 'usb.img', reverse=reverse, split=split, large=large, kvm=kvm,
+                      qhd=True, selfhost=selfhost)
     command += [
         '-display', 'none', '-serial', f'file:{log}', '-qmp', f'unix:{qmp},server=on,wait=off',
         '-drive', f'file={tmp}/internal.img,format=raw,if=none,id=internal',
@@ -174,7 +174,7 @@ def host(command, *args):
 def workspace(tmp, out, files, large, kvm, selfhost):
     compiler = 'jihoo ' in files
     note = 'saved on usb\n안녕하세요 한글'
-    with guest(tmp, out, 'workspace', '3', large=large, kvm=kvm) as vm:
+    with guest(tmp, out, 'workspace', '3', large=large, kvm=kvm, selfhost=selfhost) as vm:
         for marker in ['USB: mounted boot drive KAGUYA', 'GOP: 2560 x 1440',
                        'display: selected gop (2x)', 'USB workspace. Files persist']:
             require(marker in vm.text(), f'Missing {marker!r}')
@@ -228,7 +228,7 @@ def workspace(tmp, out, files, large, kvm, selfhost):
             require(((tmp / name).stat().st_size, digest(tmp / name).hex()) == proof,
                     f'Host readback of {name} disagrees with the guest')
     # Start a new QEMU process with the two root ports reversed.
-    with guest(tmp, out, 'reboot', '3', reverse=True, large=large, kvm=kvm) as vm:
+    with guest(tmp, out, 'reboot', '3', reverse=True, large=large, kvm=kvm, selfhost=selfhost) as vm:
         require('USB: mounted boot drive KAGUYA' in vm.text(), 'USB remount failed')
         vm.command('cat work/usb-note', '\n' + note)
         vm.command('cat work/copied', '\n' + note)
@@ -313,14 +313,13 @@ def main():
     parser.add_argument('--selfhost', action='store_true',
                         help='build Jihoo twice with the compiler sources on the USB image')
     args = parser.parse_args()
-    base = BASE.parent / 'selfhost' if args.selfhost else BASE
+    base = workspace_dir(args.selfhost)
     image = (args.image or base / 'kaguya-usb.img').resolve()
     require(image.is_file(), 'Expected a regular USB image')
     host('check-usb', image)
     files = host('list-usb', image)
     if args.selfhost:
         require('compiler/' in files.splitlines(), 'Build the image with KAGUYA_JIHOO=selfhost')
-        os.environ.setdefault('KAGUYA_MEMORY', '1024')
     layout = json.loads(subprocess.check_output(['sfdisk', '--json', image]))['partitiontable']
     data = layout['partitions'][1]
     start, size = data['start'] * 512, data['size'] * 512

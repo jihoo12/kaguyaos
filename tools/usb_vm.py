@@ -9,19 +9,24 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-BASE = ROOT / 'target/usb-workspace'
 TOOL = ROOT / 'target/jihoo-tools/kef-tool'
 
 
-def machine(disk, *, snapshot=False, kvm=False, large=False, split=False, reverse=False, qhd=False):
+def workspace_dir(selfhost):
+    return ROOT / ('target/selfhost' if selfhost else 'target/usb-workspace')
+
+
+def machine(disk, *, snapshot=False, kvm=False, large=False, split=False, reverse=False,
+            qhd=False, selfhost=False):
     disk_port, key_port = (7, 2) if reverse else (2, 7)
     cpu = 'host' if kvm else ('max' if large else 'qemu64,+rdrand')
+    memory = os.environ.get('KAGUYA_MEMORY', '1024' if selfhost else '512')
     width, height = (2560, 1440) if qhd else (1280, 720)
     path = str(disk).replace(',', ',,')
     command = [
         'qemu-system-x86_64', '-bios', os.environ['OVMF_BIOS'],
         '-accel', 'kvm' if kvm else 'tcg', '-cpu', cpu,
-        '-m', '32G' if large else os.environ.get('KAGUYA_MEMORY', '512'), '-smp', '12' if large else '2',
+        '-m', '32G' if large else memory, '-smp', '12' if large else '2',
         '-no-reboot', '-vga', 'none', '-nic', 'none',
         '-device', f'VGA,xres={width},yres={height},vgamem_mb=64',
         '-device', 'qemu-xhci,id=xhci,p2=8,p3=0,msi=off,msix=off',
@@ -67,25 +72,27 @@ def session_image(seed, session):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--image', type=Path, default=BASE / 'kaguya-usb.img',
-                        help='regular image to boot or seed a new session')
+    parser.add_argument('--image', type=Path, help='regular image to boot or seed a new session')
+    parser.add_argument('--selfhost', action='store_true',
+                        help='use the compiler image and session in target/selfhost with 1 GiB of RAM')
     parser.add_argument('--session', action='store_true',
-                        help='keep changes in target/usb-workspace/session.img across runs')
+                        help='keep changes in session.img in the selected workspace across runs')
     parser.add_argument('--kvm', action='store_true', help='use KVM and the host CPU model')
     parser.add_argument('--qhd', action='store_true', help='request 2560x1440 instead of 1280x720')
     parser.add_argument('--headless', action='store_true', help='use the QEMU monitor on stdin and serial on stdout')
     args = parser.parse_args()
     if not os.environ.get('OVMF_BIOS'):
         parser.error('Set OVMF_BIOS or enter nix develop first')
-    seed = args.image.absolute()
-    path = session_image(seed, BASE / 'session.img') if args.session else seed
+    base = workspace_dir(args.selfhost)
+    seed = (args.image or base / 'kaguya-usb.img').absolute()
+    path = session_image(seed, base / 'session.img') if args.session else seed
     check_image(path)
     with path.open('r+b' if args.session else 'rb') as disk:
         if not stat.S_ISREG(os.fstat(disk.fileno()).st_mode):
             raise ValueError('Refusing a non-file image')
         print(f'Keeping changes in {path}' if args.session else 'Disposable snapshot. Changes disappear on exit.', flush=True)
         command = machine(f'/proc/self/fd/{disk.fileno()}', snapshot=not args.session,
-                          kvm=args.kvm, qhd=args.qhd)
+                          kvm=args.kvm, qhd=args.qhd, selfhost=args.selfhost)
         if args.headless:
             command += ['-display', 'none', '-serial', 'mon:stdio']
         else:
