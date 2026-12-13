@@ -365,7 +365,8 @@ def refresh(path, medium):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    # In particular, require the complete spelling of --erase.
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument('device', type=Path, nargs='?', help='whole disk link under /dev/disk/by-id/usb-*')
     parser.add_argument('--image', type=Path, help='source image or exact pre-update baseline')
     parser.add_argument('--readback', type=Path, help='save verified regions to a new sparse image for QEMU')

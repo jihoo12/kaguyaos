@@ -172,6 +172,19 @@ def update_tests(image, source, target, ranges, digest, paired=False):
 
 
 def main():
+    cli = installer['main']
+    for short in ('--er', '--eras', '--update-workspace'):
+        args = ['installer', 'file-only', '--image', 'baseline.img', short]
+        if short == '--update-workspace':
+            args.append('WORK.EFI')
+        with patch.object(sys, 'argv', args), patch('sys.stderr'), patch.dict(cli.__globals__, identify=Mock(
+                side_effect=AssertionError('abbreviated write action reached device lookup'))):
+            try:
+                cli()
+            except SystemExit as error:
+                assert error.code == 2
+            else:
+                raise RuntimeError('Accepted an abbreviated write option')
     drive = dict(name='test', type='disk', tran='usb', rm=True, ro=False,
                  mountpoints=[], **{'log-sec': 512})
     validate = installer['validate_drive']
