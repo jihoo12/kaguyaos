@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Preflight, install or verify a built kaguyaOS USB workspace on Linux."""
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 import fcntl
 import hashlib
@@ -139,20 +139,27 @@ def chunks(fd, ranges):
             start += length
 
 
-def checksum(fd, ranges):
+def checksum(fd, ranges, readback=None):
     result = hashlib.sha256()
-    for _, data in chunks(fd, ranges):
+    for offset, data in chunks(fd, ranges):
         result.update(data)
+        if readback is not None:
+            readback.seek(offset)
+            require(readback.write(data) == len(data), 'Short write to readback image')
     return result.hexdigest()
 
 
-def transfer(image_fd, target_fd, ranges, expected, writing):
+def transfer(image_fd, target_fd, ranges, expected, writing, readback=None):
     if writing:
         for offset, data in chunks(image_fd, ranges):
             require(os.pwrite(target_fd, data, offset) == len(data), f'Short write at byte {offset}')
         os.fsync(target_fd)
         os.posix_fadvise(target_fd, 0, 0, os.POSIX_FADV_DONTNEED)
-    require(checksum(target_fd, ranges) == expected, 'USB readback mismatch')
+    require(checksum(target_fd, ranges, readback) == expected, 'USB readback mismatch')
+    if readback is not None:
+        readback.flush()
+        os.fsync(readback.fileno())
+        require(checksum(readback.fileno(), ranges) == expected, 'Saved readback image mismatch')
     print('Verified both GPT copies, the EFI partition and the complete KAGUYA partition.')
 
 
@@ -160,10 +167,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('device', type=Path, help='whole disk link under /dev/disk/by-id/usb-*')
     parser.add_argument('--image', type=Path, default=ROOT / 'target/usb-workspace/kaguya-usb.img')
+    parser.add_argument('--readback', type=Path, help='save verified regions to a new sparse image for QEMU')
     action = parser.add_mutually_exclusive_group()
     action.add_argument('--erase', action='store_true', help='replace all existing partitions and install')
     action.add_argument('--verify', action='store_true', help='compare an installed drive to the fresh image')
     args = parser.parse_args()
+    if args.readback and not (args.erase or args.verify):
+        parser.error('--readback requires --erase or --verify')
     medium = identify(args.device)
     print(f'{medium.node}  {medium.model}  {medium.size // SECTOR} sectors', flush=True)
     require(args.image.is_file(), 'Build a regular USB workspace image first')
@@ -175,9 +185,10 @@ def main():
             print('Preflight only. Nothing was written.')
             return
         with exclusive(args.device, medium, args.erase) as fd:
-            if args.erase:
-                print('Replacing USB partitions and verifying the result. Keep the drive connected.', flush=True)
-            transfer(image.fileno(), fd, ranges, expected, args.erase)
+            with args.readback.open('x+b') if args.readback else nullcontext() as saved:
+                if args.erase:
+                    print('Replacing USB partitions and verifying the result. Keep the drive connected.', flush=True)
+                transfer(image.fileno(), fd, ranges, expected, args.erase, saved)
 
 
 if __name__ == '__main__':

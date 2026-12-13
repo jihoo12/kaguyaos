@@ -47,7 +47,14 @@ def main():
         refused(copy, *args, False)
         with patch('os.pwrite', return_value=0):
             refused(copy, *args, True)
-        copy(*args, True)
+        with tempfile.TemporaryFile() as saved:
+            copy(*args, True, saved)
+            if os.fstat(saved.fileno()).st_size != size:
+                raise RuntimeError('Incorrect readback size')
+            if gap < ranges[1][0] and os.pread(saved.fileno(), 1, gap) != b'\0':
+                raise RuntimeError('Read back unallocated bytes')
+            if installer['checksum'](saved.fileno(), ranges) != digest:
+                raise RuntimeError('Invalid readback image')
         if gap < ranges[1][0] and os.pread(target.fileno(), 1, gap) != b'x':
             raise RuntimeError('Touched unallocated range')
         copy(*args, False)
