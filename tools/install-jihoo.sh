@@ -15,7 +15,11 @@ if [[ ! -f "$image" || ! -f "$source_dir/compiler/main.jh" || ! -f "$source_dir/
 fi
 bash tools/build-kef-tool.sh
 tool=target/jihoo-tools/kef-tool
-"$tool" check "$image"
+if [[ "${KAGUYA_JIHOO:-}" == system ]]; then
+    "$tool" check-large "$image"
+else
+    "$tool" check "$image"
+fi
 mkdir -p target/guest-jihoo
 "${CC:-clang}" -c -ffreestanding user/jihoo/runtime.S -o target/guest-jihoo/runtime.o
 # Use the same linker, address and release settings as a rebuild in the guest.
@@ -29,7 +33,8 @@ for package in std jihoo; do
     for file in "$source_dir/lib/$package/"*.jh; do
         name="${file##*/}"
         case "$name" in
-            *.uefi.jh|*.wasm32.jh|*.aarch64.jh|os_thread.jh) continue ;;
+            *.uefi.jh) if [[ "${KAGUYA_JIHOO:-}" != system ]]; then continue; fi ;;
+            *.wasm32.jh|*.aarch64.jh|os_thread.jh) continue ;;
             # The Linux variant exceeds KAGFAT16's 21-byte file name limit.
             # The loader falls back to the unsuffixed module name.
             os_thread.freestanding.jh) name=os_thread.jh ;;
@@ -42,7 +47,7 @@ done
 "$tool" insert "$image" user/jihoo/kaguya.jh /lib/kaguya.jh
 "$tool" insert "$image" target/guest-jihoo/runtime.o /lib/runtime.o
 "$tool" insert "$image" examples/native.jh /lib/native.jh
-if [[ "${KAGUYA_JIHOO:-}" == selfhost ]]; then
+if [[ "${KAGUYA_JIHOO:-}" == selfhost || "${KAGUYA_JIHOO:-}" == system ]]; then
     # Preserve module paths, including the compiler's tinyasm backend.
     shopt -s globstar nullglob
     for dir in "$source_dir"/compiler/**/; do
@@ -60,5 +65,8 @@ if [[ "${KAGUYA_JIHOO:-}" == selfhost ]]; then
     JIHOO_PATH="$source_dir/lib" target/guest-jihoo/jihoo build --no-cache --target kaguya \
         user/jihoo/rebuild.jh target/guest-jihoo/runtime.o -o target/guest-jihoo/rebuild.kef
     "$tool" insert "$image" target/guest-jihoo/rebuild.kef /rebuild.kef
+fi
+if [[ "${KAGUYA_JIHOO:-}" == system ]]; then
+    bash tools/install-system.sh "$image"
 fi
 echo "Installed the Jihoo compiler and library in $image"

@@ -7,6 +7,10 @@ if (( $# > 1 )) || [[ ! "${1:-524288}" =~ ^[1-9][0-9]*$ ]]; then
 fi
 sectors="${1:-524288}"
 source tools/jihoo-env.sh
+if [[ "${KAGUYA_JIHOO:-}" == system ]]; then
+    echo 'The system profile requires a separate NVMe image. Use KAGUYA_JIHOO=selfhost for USB.' >&2
+    exit 2
+fi
 for tool in mformat mmd mcopy mtype sfdisk; do
     command -v "$tool" >/dev/null || { echo "Missing $tool (install mtools and util-linux)" >&2; exit 2; }
 done

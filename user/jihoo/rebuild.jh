@@ -41,7 +41,13 @@ fn compiler() {
     invoke("/build/compare", ["/build/jihoo2", "/build/jihoo3"])
 }
 
-fn userspace(tool: str) {
+fn native(tool: str, source: str, runtime: str, output: str) {
+    os.print("Building ")
+    os.println(output)
+    invoke(tool, ["build", "--no-cache", "--target", "kaguya", source, runtime, "-o", output])
+}
+
+fn userspace(tool: str, runtime: str) {
     for (source, output) in [
         ("/user/ls.jh", "/build/ls.kef"),
         ("/user/cat.jh", "/build/cat.kef"),
@@ -53,10 +59,37 @@ fn userspace(tool: str) {
         ("/user/init.jh", "/build/init.kef"),
         ("/user/rebuild.jh", "/build/rebuild.kef")
     ] {
-        os.print("Building ")
-        os.println(output)
-        invoke(tool, ["build", "--no-cache", "--target", "kaguya", source, "/lib/runtime.o", "-o", output])
+        native(tool, source, runtime, output)
     }
+}
+
+fn system(tool: str, all: bool) {
+    os.println("Building /build/kas")
+    invoke(tool, ["build", "--no-cache", "--freestanding", "-I", "/compiler",
+                  "/tools/guest-asm/main.jh", "-o", "/build/kas"])
+    os.println("Assembling /user/runtime.S")
+    invoke("/build/kas", ["/user/runtime.S", "/build/runtime.o"])
+    if all { userspace(tool, "/build/runtime.o") }
+    native(tool, "/user/verify.jh", "/build/runtime.o", "/build/verify.kef")
+    for (source, output) in [
+        ("/src/arch.S", "/build/arch.obj"),
+        ("/src/standalone/entry.S", "/build/entry.obj"),
+        ("/src/standalone/cpu.S", "/build/cpu.obj"),
+        ("/src/standalone/task.S", "/build/task.obj"),
+        ("/src/standalone/ap.S", "/build/ap.obj"),
+        ("/src/probe.S", "/build/probe.obj")
+    ] {
+        os.print("Assembling ")
+        os.println(source)
+        invoke("/build/kas", [source, output])
+    }
+    os.println("Linking /build/os.efi")
+    invoke(tool, ["build", "--no-cache", "-O2", "-mno-red-zone", "-mgeneral-regs-only",
+                  "-I", "/drivers/net", "-I", "/drivers/display", "-I", "/src/runtime", "-I", "/src",
+                  "/src/standalone/nvme_shell.jh", "/build/arch.obj", "/build/entry.obj", "/build/cpu.obj",
+                  "/build/task.obj", "/build/ap.obj", "/build/probe.obj", "-o", "/build/os-next.efi"])
+    if os.fs_sync() != 0 { fail("cannot flush the new kernel", 1) }
+    if os.rename("/build/os-next.efi", "/build/os.efi") != 0 { fail("cannot install /build/os.efi", 1) }
 }
 
 export fn kaguya_main(args: *u8, count: i64) -> never {
@@ -65,14 +98,23 @@ export fn kaguya_main(args: *u8, count: i64) -> never {
     while end < text.len && text[end] != ' ' { end += 1 }
     let job = text[0..end]
     let path = os.trim_start(text[end..text.len])
-    if job != "user" && (job != "compiler" || path.len != 0) {
-        fail("usage: rebuild compiler | rebuild user [compiler]", 2)
+    if job != "user" && job != "kernel" && ((job != "compiler" && job != "all") || path.len != 0) {
+        fail("usage: rebuild compiler | user [compiler] | kernel [compiler] | all", 2)
+    }
+    if job == "kernel" || job == "all" {
+        let fd = os.open("/src/probe.S", os.O_READ)
+        if fd < 0 { fail("kernel builds need the system development image", 1) }
+        os.close(fd)
     }
     let result = os.mkdir("/build")
     if result != 0 && result != -18 { fail("cannot create /build", 1) }
-    if job == "compiler" { compiler() }
-    else { userspace(if path.len == 0 { "/jihoo" } else { path }) }
+    let tool = if path.len == 0 { "/jihoo" } else { path }
+    if job == "compiler" || job == "all" { compiler() }
+    if job == "user" { userspace(tool, "/lib/runtime.o") }
+    if job == "kernel" { system(tool, false) }
+    if job == "all" { system("/build/jihoo3", true) }
     if os.fs_sync() != 0 { fail("cannot flush /build", 1) }
     os.println("Build complete in /build")
+    if job == "kernel" || job == "all" { os.println("Type 'reboot' and choose 2 to try /build/os.efi.") }
     os.exit(0)
 }
