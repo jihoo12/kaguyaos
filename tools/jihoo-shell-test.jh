@@ -28,7 +28,7 @@ fn filename(i: i64) -> String {
         3 => "msg | cat"
         4 => "src"
         5 => "work notes"
-        255 => "busybox"
+        1023 => "busybox"
         _ => "file" + i.to_string().as_str()
     }
 }
@@ -44,7 +44,7 @@ fn entry(base: i64, i: i64, name: str, size: u64, directory: bool) {
 }
 
 fn directory(path: str, base: i64, capacity: i64) -> i64 {
-    assert(capacity == 256 && base % 8 == 0, "directory layout")
+    assert(capacity == 1024 && base % 8 == 0, "directory layout")
     match path {
         "src" | "src/" | "/src/" | "./src/" => {
             entry(base, 0, "main.jh", 51, false)
@@ -70,8 +70,8 @@ fn check_listing(output: String) -> never {
     let names_only = env.args()[1].starts_with("-1")
     let skip = if names_only { 0 } else { 2 }
     let lines = output.lines()
-    assert(lines.len() == skip + 256, "truncated directory listing")
-    for i in 0..256 {
+    assert(lines.len() == skip + 1024, "truncated directory listing")
+    for i in 0..1024 {
         let line = lines[skip + i]
         let name = filename(i)
         if i == 4 || i == 5 { assert(line == (name.as_str() + "/").as_str(), "missing directory suffix") }
@@ -303,6 +303,13 @@ fn main() {
                   "usb  8508 KiB used  57020 KiB free  162/256 slots free")
     shell.storage("df", (2 << 48) | (256 << 32) | (16382 << 16) | 16382,
                   "nvme  0 KiB used  65528 KiB free  256/256 slots free")
+    shell.storage("df", (2 << 48) | (1024 << 32) | (65278 << 16) | 65278,
+                  "nvme  0 KiB used  261112 KiB free  1024/1024 slots free")
+    shell.storage("df", (2 << 48) | (861 << 32) | (62278 << 16) | 65278,
+                  "nvme  12000 KiB used  249112 KiB free  861/1024 slots free")
+    shell.storage("df", (2 << 48) | (1025 << 32) | 65278, "df failed")
+    shell.storage("df", (2 << 48) | (257 << 32) | 16382, "df failed")
+    shell.storage("df", (3 << 48) | 65278, "df failed")
     shell.storage("df", (1 << 48) | 2037, "ram  8148 KiB used  0 KiB free  0/256 slots free")
     shell.storage("df", (1 << 48) | (2 << 16) | 1, "df failed")
     shell.storage("df", -3, "df failed")

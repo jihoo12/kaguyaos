@@ -9,7 +9,7 @@ pub const O_WRITE: i64 = 2
 pub const O_CREATE: i64 = 4
 pub const O_TRUNC: i64 = 8
 pub const O_APPEND: i64 = 16
-pub const MAX_FILES: i64 = 256
+pub const MAX_FILES: i64 = 1024
 pub const MAX_PATH: i64 = 255
 
 pub struct FileEntry {
@@ -67,6 +67,7 @@ pub struct FsUsage {
     pub used_kib: u64
     pub free_kib: u64
     pub free_slots: u64
+    pub total_slots: u64
 }
 
 pub fn fs_usage() -> Option(FsUsage) {
@@ -82,8 +83,14 @@ pub fn fs_usage() -> Option(FsUsage) {
         3 => "usb"
         _ => return None
     }
-    if clusters == 0 || clusters > 16382 || free > clusters || slots > MAX_FILES as u64 { return None }
-    Some(FsUsage { medium, used_kib: (clusters - free) * 4, free_kib: free * 4, free_slots: slots })
+    // The larger NVMe layout has a fixed cluster count. Legacy volumes
+    // can be smaller than 16382 clusters but always have 256 slots.
+    let total: u64 = if medium == "nvme" && clusters == 65278 { MAX_FILES as u64 }
+                     else if clusters > 0 && clusters <= 16382 { 256 }
+                     else { return None }
+    if free > clusters || slots > total { return None }
+    Some(FsUsage { medium, used_kib: (clusters - free) * 4, free_kib: free * 4,
+                   free_slots: slots, total_slots: total })
 }
 
 pub fn print_number(value: u64) {
@@ -109,7 +116,8 @@ pub fn list_dir(path: str, entries: *FileEntry, capacity: i64) -> i64 {
 }
 
 // The legacy list syscall always reads the volume root.
-pub fn list_files(inout entries: [FileEntry; MAX_FILES]) -> i64 {
+pub fn list_files(comptime N: i64, inout entries: [FileEntry; N]) -> i64 {
+    if N == 0 { return 0 }
     min(call(12, &entries[0] as i64, entries.len, 0, 0, 0), entries.len)
 }
 

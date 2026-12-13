@@ -306,7 +306,9 @@ fn storage_command(stage: Stage) -> i64 {
     os.print_number(usage.free_kib)
     os.print(" KiB free  ")
     os.print_number(usage.free_slots)
-    os.println("/256 slots free")
+    os.print("/")
+    os.print_number(usage.total_slots)
+    os.println(" slots free")
     0
 }
 
