@@ -1,0 +1,172 @@
+import file_table
+import shared
+import net_base
+import net_udp
+import net_wire as wire
+import linux_user as user
+
+type Table = shared.Shared(file_table.FileTable)
+const INET: u64 = 2
+const STREAM: u64 = 1
+const DGRAM: u64 = 2
+const CLOEXEC: u64 = 0x80000
+const NONBLOCK: u64 = 0x800
+const MSG_TRUNC: u64 = 0x20
+const MSG_WAITALL: u64 = 0x100
+const MSG_NOSIGNAL: u64 = 0x4000
+const UDP_LIMIT = 1472
+
+fn socket(files: Table, family: u64, flags: u64, protocol: u64) -> i64 {
+    if family != INET { return -97 }
+    if flags & !(CLOEXEC | NONBLOCK | 15) != 0 { return -22 }
+    if flags & NONBLOCK != 0 { return -95 }
+    let kind = flags & 15
+    if kind != STREAM && kind != DGRAM { return -94 }
+    if protocol != 0 && protocol != (if kind == STREAM { 6 as u64 } else { 17 }) { return -93 }
+    // Native socket kinds are UDP = 1, TCP = 2.
+    let fd = match files.socket(if kind == STREAM { 2 } else { 1 }) {
+        Ok(value) => value
+        Err(code) => return user.errno(code as i64)
+    }
+    if flags & CLOEXEC != 0 && files.set_cloexec(fd, true).is_err() {
+        files.close(fd)
+        return -9
+    }
+    fd as i64
+}
+
+fn endpoint(address: u64, length: u64, local: bool) -> Result(wire.Endpoint, i64) {
+    if length < 16 || length > 128 { return Err(-22) }
+    if !user.readable(address, length) { return Err(-14) }
+    var bytes: [u8; 16] = [0; 16]
+    unsafe { mem_copy(&bytes[0], address as *u8, 16) }
+    if bytes[0] != INET as u8 || bytes[1] != 0 { return Err(-97) }
+    let ip = wire.ip(bytes, 4)
+    let port = wire.get16(bytes, 2)
+    if local {
+        if ip != 0 && ip != net_base.HOST { return Err(-99) }
+    } else {
+        if port == 0 { return Err(-22) }
+        // The kernel has one external interface and no loopback device.
+        if ip == 0 || ip == net_base.HOST || bytes[4] == 127 || !net_base.ready() { return Err(-101) }
+        if bytes[4] >= 224 || ip == (net_base.HOST | 0xff000000) { return Err(-95) }
+    }
+    Ok(wire.Endpoint { ip: ip, port: port })
+}
+
+// Both socklen_t and the output structure may be unaligned. Check both
+// destinations before consuming a datagram.
+fn capacity(output: u64, size: u64, limit: u32) -> Result(u32, i64) {
+    if !user.readable(size, 4) || !user.writable(size, 4) { return Err(-14) }
+    var length: i32 = 0
+    unsafe { mem_copy(&length as *u8, size as *u8, 4) }
+    if length < 0 { return Err(-22) }
+    let count = min(length as u32, limit)
+    if !user.writable(output, count as u64) { return Err(-14) }
+    Ok(count)
+}
+
+fn put_length(size: u64, count: u32) {
+    unsafe { mem_copy(size as *u8, &count as *u8, 4) }
+}
+
+fn option(files: Table, fd: u64, level: u64, name: u64, output: u64, size: u64) -> i64 {
+    if level != 1 { return -92 }
+    let value: u32 = match name {
+        3 => if files.udp(fd).is_ok() { DGRAM as u32 } else { STREAM as u32 }
+        30 => 0 // SO_ACCEPTCONN
+        38 => if files.udp(fd).is_ok() { 17 } else { 6 }
+        39 => INET as u32
+        _ => return -92
+    }
+    let count = match capacity(output, size, 4) { Ok(n) => n, Err(code) => return code }
+    if count != 0 { unsafe { mem_copy(output as *u8, &value as *u8, count as i64) } }
+    put_length(size, count)
+    0
+}
+
+fn send(files: Table, fd: u64, data: u64, length: u64, flags: u64, address: u64, size: u64) -> i64 {
+    if flags & !MSG_NOSIGNAL != 0 { return -95 }
+    let Ok(socket) = files.udp(fd) else {
+        if address != 0 { return -95 }
+        let count = min(length, 0x7ffff000)
+        if !user.readable(data, count) { return -14 }
+        return user.errno(files.write(fd, data as *u8, count))
+    }
+    if length > UDP_LIMIT as u64 { return -90 }
+    if !user.readable(data, length) { return -14 }
+    let target: Option(wire.Endpoint) = if address == 0 { None } else {
+        match endpoint(address, size, false) { Ok(peer) => Some(peer), Err(error) => return error }
+    }
+    match net_udp.send(socket, target, unsafe { make_slice(data as *u8, length as i64) }) {
+        Ok(count) => count as i64
+        Err(-13) => -89 // EDESTADDRREQ
+        Err(error) => user.errno(error as i64)
+    }
+}
+
+fn receive(files: Table, fd: u64, data: u64, length: u64, flags: u64, address: u64, size: u64) -> i64 {
+    let Ok(socket) = files.udp(fd) else {
+        if flags & !MSG_WAITALL != 0 || address != 0 { return -95 }
+        let count = min(length, 0x7ffff000)
+        if !user.writable(data, count) { return -14 }
+        var total: u64 = 0
+        while total < count {
+            let n = files.read(fd, (data + total) as *u8, count - total)
+            if n <= 0 { return if total > 0 { total as i64 } else { user.errno(n) } }
+            total += n as u64
+            if flags & MSG_WAITALL == 0 { break }
+        }
+        return total as i64
+    }
+    if flags & !(MSG_TRUNC | MSG_WAITALL) != 0 { return -95 }
+    if !user.writable(data, min(length, UDP_LIMIT as u64)) { return -14 }
+    let room: u32 = if address == 0 { 0 } else {
+        match capacity(address, size, 16) { Ok(n) => n, Err(error) => return error }
+    }
+    if !net_base.ready() { return -101 }
+    var packet: [u8; UDP_LIMIT] = [0; UDP_LIMIT]
+    let (full, peer) = match net_udp.receive(socket, &packet[0], UDP_LIMIT as u64, None) {
+        Ok(result) => result
+        Err(error) => return user.errno(error as i64)
+    }
+    let count = min(length, full)
+    if count != 0 { unsafe { mem_copy(data as *u8, &packet[0], count as i64) } }
+    if address != 0 {
+        var bytes: [u8; 16] = [0; 16]
+        bytes[0] = INET as u8
+        wire.put16(&bytes[0], 2, peer.port)
+        wire.put_ip(&bytes[0], 4, peer.ip)
+        if room != 0 { unsafe { mem_copy(address as *u8, &bytes[0], room as i64) } }
+        put_length(size, 16)
+    }
+    if flags & MSG_TRUNC != 0 { full as i64 } else { count as i64 }
+}
+
+pub fn dispatch(id: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, files: Table) -> i64 {
+    if id == 41 { return socket(files, a, b, c) }
+    if id == 53 { return if a == INET { -95 } else { -97 } }
+    match files.kind(a) { Ok(3) => {}, Ok(_) => return -88, Err(_) => return -9 }
+    match id {
+        42 => {
+            let peer = match endpoint(b, c, false) { Ok(value) => value, Err(code) => return code }
+            match files.connect(a, peer) {
+                Ok(()) => 0
+                // endpoint() already validated the IP and port. Only a second
+                // TCP connect can now return the native invalid-state error.
+                Err(-2) => -106
+                Err(code) => user.errno(code as i64)
+            }
+        }
+        44 => send(files, a, b, c, d, e, f)
+        45 => receive(files, a, b, c, d, e, f)
+        49 => {
+            let Ok(socket) = files.udp(a) else { return -95 }
+            let local = match endpoint(b, c, true) { Ok(value) => value, Err(code) => return code }
+            match net_udp.bind(socket, local.port) { Ok(_) => 0, Err(code) => user.errno(code as i64) }
+        }
+        54 => -92
+        55 => option(files, a, b, c, d, e)
+        _ => -95
+    }
+}

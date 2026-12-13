@@ -385,6 +385,7 @@ pub fn init(index: u64) {
 
 pub fn keyboard_count() -> u64 { unsafe { if CONTEXT == null { 0 } else { CONTEXT.keyboards } } }
 pub fn has_key() -> bool { unsafe { KEYS.has_key() } }
+pub fn take_interrupt() -> bool { unsafe { KEYS.take_interrupt() } }
 pub fn get_key() -> Option(u8) { unsafe { KEYS.pop() } }
 pub fn shutdown() {
     unsafe {

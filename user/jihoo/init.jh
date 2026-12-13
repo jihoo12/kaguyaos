@@ -2,40 +2,117 @@
 
 import kaguya as os
 
-const MAX_CMD_LEN: i64 = 128
+const MAX_CMD_LEN: i64 = 512
+const MAX_ARG_BYTES: i64 = MAX_CMD_LEN + 1
 const MAX_STAGES: i64 = 8
 const MAX_WORDS: i64 = 16
+const HISTORY_SIZE: i64 = 16
+const PROMPT: str = "kaguya> "
+const RIGHT: u8 = 0x80
+const LEFT: u8 = 0x81
+const DOWN: u8 = 0x82
+const UP: u8 = 0x83
+const PAGE_UP: u8 = 0x84
+const PAGE_DOWN: u8 = 0x85
+const CTRL_A: u8 = 1
+const CTRL_C: u8 = 3
+const CTRL_E: u8 = 5
+const CTRL_L: u8 = 12
+const CTRL_U: u8 = 21
+const ESC: u8 = 27
+
+struct Line {
+    bytes: [u8; MAX_CMD_LEN]
+    length: i64
+}
+
+impl Line {
+    fn text(self) -> str { unsafe { make_str(&self.bytes[0], self.length) } }
+}
+
+struct History {
+    items: [Line; HISTORY_SIZE]
+    next: i64
+    count: i64
+}
+
+static HISTORY: History = zeroed(History)
+static ENTRIES: [os.FileEntry; os.MAX_FILES] = zeroed([os.FileEntry; os.MAX_FILES])
+
+impl History {
+    fn get(self, back: i64) -> Line {
+        self.items[(self.next + HISTORY_SIZE - back) % HISTORY_SIZE]
+    }
+
+    fn remember(inout self, line: Line) {
+        if self.count > 0 && self.get(1).text() == line.text() { return }
+        self.items[self.next] = line
+        self.next = (self.next + 1) % HISTORY_SIZE
+        self.count = min(self.count + 1, HISTORY_SIZE)
+    }
+}
 
 struct Stage {
-    words: [str; 16]
+    words: [str; MAX_WORDS]
     word_count: i64
     input: Option(str)
     output: Option(str)
     append: bool
+    applet: bool
 }
+
+// The parsed stages and their strings share storage for one foreground command.
+struct Command {
+    stages: [Stage; MAX_STAGES]
+    words: [u8; MAX_CMD_LEN]
+}
+
+static COMMAND: Command = zeroed(Command)
 
 fn empty_stage() -> Stage {
     Stage {
-        words: [""; 16]
+        words: [""; MAX_WORDS]
         word_count: 0
         input: None
         output: None
         append: false
+        applet: false
     }
+}
+
+fn installed(file: str) -> bool {
+    let fd = os.open(file, os.O_READ)
+    if fd < 0 { return false }
+    os.close(fd)
+    true
 }
 
 fn help() {
     os.println("Commands:")
     os.println("  help              Show this help")
     os.println("  jogak status      Show active network and display drivers")
-    os.println("  ls                List files")
+    os.println("  ls [-1] [dir]     List a directory (-1 prints names only)")
+    os.println("  cd [dir]          Change directory (no argument goes to /)")
+    os.println("  pwd               Show the current directory")
+    os.println("  mkdir <dir>       Create a directory")
+    os.println("  rmdir <dir>       Remove an empty directory")
     os.println("  cat <file>        Show file contents")
-    os.println("  write <file> <msg> Write msg to a file")
+    os.println("  write <path> [msg] Save text (path without spaces)")
+    if installed("/edit.kef") { os.println("  edit <file>       Edit a note. Ctrl-S saves, Ctrl-Q quits") }
+    if installed("/jihoo") { os.println("  run <file.jh> [args] Compile and run a Jihoo program") }
     os.println("  rm <file>         Delete a file")
-    os.println("  wget <url>        Download an http:// URL to stdout")
-    os.println("  exec <file> [args] Execute a KEF binary")
+    if installed("/ping.kef") { os.println("  ping <host>       Test network reachability") }
+    if installed("/wget.kef") { os.println("  wget <url>        Download an http:// URL to stdout") }
+    os.println("  exec <file> [args] Run a program by its exact filename")
+    os.println("  <file> [args]     Run an installed program directly")
+    if installed("/busybox") { os.println("  BusyBox           echo, grep, sort, wc, cp, mv and more") }
     os.println("  a | b             Pipe a's output into b")
     os.println("  cmd > f, >> f, < f Redirect output (replace/append) or input")
+    os.println("  history           List recent commands. Up/Down recalls them")
+    os.println("  status            Print the last command's exit code")
+    os.println("  Left/Right move the cursor. Tab completes file names")
+    os.println("  PgUp/PgDn scroll output")
+    os.println("  Esc clears the line. Ctrl-L clears the screen")
     os.println("  clear             Clear screen")
     os.println("  shutdown          Shut down")
 }
@@ -44,86 +121,131 @@ fn whitespace(byte: u8) -> bool {
     byte == ' ' || byte == '\t' || byte == '\r' || byte == '\n' || byte == 12
 }
 
-fn token(text: str, position: i64) -> (str, i64) {
-    var start = position
-    while start < text.len && whitespace(text[start]) { start += 1 }
-    var end = start
-    while end < text.len && !whitespace(text[end]) { end += 1 }
-    (text[start..end], end)
+fn delimiter(byte: u8) -> bool {
+    whitespace(byte) || byte == '|' || byte == '<' || byte == '>'
 }
 
-fn parse_stage(text: str) -> Result(Stage, str) {
-    var stage = empty_stage()
-    var position = 0
-    loop {
-        let (word, end) = token(text, position)
-        position = end
-        if word.len == 0 { break }
-        var kind: u8 = 0
-        var offset = 0
-        if word.starts_with(">>") {
-            kind = 'a'
-            offset = 2
-        } else if word.starts_with(">") {
-            kind = '>'
-            offset = 1
-        } else if word.starts_with("<") {
-            kind = '<'
-            offset = 1
-        } else {
-            if stage.word_count == MAX_WORDS { return Err("too many arguments") }
-            stage.words[stage.word_count] = word
-            stage.word_count += 1
+// Decode into the word's original range so later words never overwrite it.
+fn decode_word(line: str, inout at: i64, inout buffer: [u8; MAX_CMD_LEN]) -> Result(i64, str) {
+    var write_at = at
+    var quote: u8 = 0
+    while at < line.len {
+        var byte = line[at]
+        if quote == 0 && delimiter(byte) { break }
+        at += 1
+        if quote != 0 && byte == quote {
+            quote = 0
             continue
         }
-        var file = word[offset..word.len]
-        if file.len == 0 {
-            let (next, end) = token(text, position)
-            position = end
-            if next.len == 0 { return Err("missing file name after redirection") }
-            file = next
+        if quote == 0 && (byte == '\'' || byte == '"') {
+            quote = byte
+            continue
         }
-        if kind == '<' {
-            stage.input = Some(file)
+        if byte == '\\' && quote != '\'' {
+            if at == line.len { return Err("trailing backslash") }
+            if quote == 0 || line[at] == '"' || line[at] == '\\' {
+                byte = line[at]
+                at += 1
+            }
+        }
+        buffer[write_at] = byte
+        write_at += 1
+    }
+    if quote != 0 { return Err("unterminated quote") }
+    Ok(write_at)
+}
+
+fn parse(line: str, inout buffer: [u8; MAX_CMD_LEN], inout stages: [Stage; MAX_STAGES]) -> Result(i64, str) {
+    var index = 0
+    var at = 0
+    var redirect: u8 = 0
+    loop {
+        while at < line.len && whitespace(line[at]) { at += 1 }
+        if at == line.len || line[at] == '|' {
+            if redirect != 0 { return Err("missing file name after redirection") }
+            if stages[index].word_count == 0 || stages[index].words[0].len == 0 { return Err("missing command") }
+            index += 1
+            if at == line.len { return Ok(index) }
+            if index == MAX_STAGES { return Err("too many pipeline stages") }
+            at += 1
+            continue
+        }
+        if line[at] == '<' || line[at] == '>' {
+            if redirect != 0 { return Err("missing file name after redirection") }
+            redirect = line[at]
+            at += 1
+            if redirect == '>' && at < line.len && line[at] == '>' {
+                stages[index].append = true
+                at += 1
+            }
+            continue
+        }
+        let start = at
+        let end = decode_word(line, &at, &buffer)?
+        let word = unsafe { make_str(&buffer[start], end - start) }
+        if redirect != 0 && word.len == 0 { return Err("missing file name after redirection") }
+        if redirect == '<' {
+            if stages[index].input.is_some() { return Err("multiple input redirections") }
+            stages[index].input = Some(word)
+        } else if redirect == '>' {
+            if stages[index].output.is_some() { return Err("multiple output redirections") }
+            stages[index].output = Some(word)
         } else {
-            stage.output = Some(file)
-            stage.append = kind == 'a'
+            let n = stages[index].word_count
+            if n == MAX_WORDS { return Err("too many arguments") }
+            stages[index].words[n] = word
+            stages[index].word_count += 1
         }
+        redirect = 0
     }
-    if stage.word_count == 0 { return Err("missing command") }
-    Ok(stage)
 }
 
-fn resolve(stage: Stage) -> Option((str, i64)) {
+// Installed programs take priority. An explicit exec or path bypasses aliases.
+fn applet(name: str) -> bool {
+    match name {
+        "echo" | "printf" | "wc" | "head" | "tail" | "sort" | "uniq" | "grep" |
+        "cut" | "tr" | "cp" | "mv" | "tee" | "sed" | "awk" | "uname" |
+        "date" | "sleep" | "sha256sum" | "md5sum" | "base64" | "hexdump" |
+        "seq" | "stat" | "diff" | "cmp" | "basename" | "dirname" | "expr" => true
+        _ => false
+    }
+}
+
+fn use_busybox(name: str) -> bool {
+    if !applet(name) { return false }
+    let fd = os.open(name, os.O_READ)
+    if fd >= 0 { os.close(fd) }
+    fd == -6
+}
+
+fn resolve(stage: Stage) -> (str, i64) {
+    if stage.applet { return ("/busybox", 0) }
     let name = stage.words[0]
-    if name == "exec" {
-        if stage.word_count > 1 { return Some((stage.words[1], 2)) }
-        return None
-    }
+    if name == "exec" { return (stage.words[1], 2) }
     let program = match name {
-        "ls" => "ls.kef"
-        "cat" => "cat.kef"
-        "write" => "write.kef"
-        "rm" => "rm.kef"
-        "ping" => "ping.kef"
-        "wget" => "wget.kef"
-        _ => return None
+        "ls" => "/ls.kef"
+        "cat" => "/cat.kef"
+        "write" => "/write.kef"
+        "edit" => "/edit.kef"
+        "rm" => "/rm.kef"
+        "ping" => "/ping.kef"
+        "wget" => "/wget.kef"
+        "jihoo" => "/jihoo"
+        "busybox" => "/busybox"
+        _ => name
     }
-    Some((program, 1))
+    (program, 1)
 }
 
-fn join_args(inout buffer: [u8; 128], stage: Stage, first: i64) -> str {
+fn encode_args(inout buffer: [u8; MAX_ARG_BYTES], stage: Stage, first: i64) -> str {
     var length = 0
     for i in first..stage.word_count {
-        if i > first {
-            buffer[length] = ' '
-            length += 1
-        }
-        let word = stage.words[i]
-        for byte in word {
+        for byte in stage.words[i] {
             buffer[length] = byte
             length += 1
         }
+        buffer[length] = 0
+        length += 1
     }
     unsafe { make_str(&buffer[0], length) }
 }
@@ -159,70 +281,138 @@ fn jogak(stage: Stage) {
     }
 }
 
-fn run_builtin(stage: Stage) -> bool {
+fn directory_command(stage: Stage) -> i64 {
+    let name = stage.words[0]
+    let path = if name == "cd" && stage.word_count == 1 { "/" } else { stage.words[1] }
+    if stage.word_count > 2 || path.len == 0 {
+        os.print("Usage: ")
+        os.print(name)
+        os.println(if name == "cd" { " [dir]" } else { " <dir>" })
+        return 2
+    }
+    if path.len > os.MAX_PATH {
+        os.report_path_error(name, "", "paths are limited to 255 bytes")
+        return 2
+    }
+    let result = match name {
+        "mkdir" => os.mkdir(path)
+        "rmdir" => os.rmdir(path)
+        _ => os.chdir(path)
+    }
+    if result != 0 {
+        os.report_path_error(name, path, os.path_error(result))
+        return 1
+    }
+    0
+}
+
+// The compiler builds a Linux executable in a fresh directory. spawnv
+// loads the entire file, so the program can run after we remove the copy.
+fn run_source(stage: Stage) -> i64 {
+    let source = stage.words[1]
+    if stage.word_count < 2 || source.len == 0 || source.len > os.MAX_PATH || source[0] == '-' {
+        os.println("Usage: run <file.jh> [args]")
+        return 2
+    }
+    if !installed("/jihoo") {
+        os.println("Error: install the Jihoo compiler with tools/install-jihoo.sh on the host")
+        return 127
+    }
+    var path: [u8; 11] = [0; 11]
+    unsafe { mem_copy(&path[0], ".run000/app".ptr, path.len) }
+    for i in 0..256 {
+        path[4] = '0' + (i / 100) as u8
+        path[5] = '0' + (i / 10 % 10) as u8
+        path[6] = '0' + (i % 10) as u8
+        let dir = unsafe { make_str(&path[0], 7) }
+        let program = unsafe { make_str(&path[0], path.len) }
+        let created = os.mkdir(dir)
+        if created == -18 { continue }
+        if created != 0 { os.report_path_error("run", dir, os.path_error(created)); return 1 }
+        var compiler = empty_stage()
+        compiler.word_count = 5
+        compiler.words[0] = "build"
+        compiler.words[1] = "--freestanding"
+        compiler.words[2] = source
+        compiler.words[3] = "-o"
+        compiler.words[4] = program
+        var buffer: [u8; MAX_ARG_BYTES] = [0; MAX_ARG_BYTES]
+        let stdio = [os.STDIN, os.STDOUT, os.STDERR]
+        let id = os.spawnv("/jihoo", encode_args(&buffer, compiler, 0), stdio)
+        var status = if id < 0 { 126 } else { os.call(26, id, 0, 0, 0, 0) }
+        if id < 0 { os.println("Error: could not start the Jihoo compiler") }
+        var child = -1
+        if status == 0 {
+            child = os.spawnv(program, encode_args(&buffer, stage, 2), stdio)
+            if child < 0 { os.println("Error: could not load the compiled program"); status = 126 }
+        }
+        os.call(15, program.ptr as i64, program.len, 0, 0, 0)
+        if os.rmdir(dir) != 0 { os.report_path_error("run", dir, "could not remove temporary directory") }
+        if child >= 0 { status = os.call(26, child, 0, 0, 0, 0) }
+        if status == 0xdead { os.println("Error: program fault") }
+        return if status < 0 { 1 } else { status }
+    }
+    os.println("Error: no temporary directory available")
+    1
+}
+
+fn run_builtin(stage: Stage, history: History, previous: i64, cwd: Result(str, i64)) -> i64 {
     let name = stage.words[0]
     if name == "help" {
         help()
+    } else if name == "run" {
+        return run_source(stage)
+    } else if name == "pwd" {
+        if stage.word_count != 1 { os.println("Usage: pwd"); return 2 }
+        match cwd {
+            Ok(path) => os.println(path)
+            Err(code) => { os.report_path_error("pwd", "", os.path_error(code)); return 1 }
+        }
+    } else if name == "mkdir" || name == "rmdir" || name == "cd" {
+        return directory_command(stage)
     } else if name == "jogak" {
         jogak(stage)
+    } else if name == "history" {
+        for i in 0..history.count { os.println(history.get(history.count - i).text()) }
+    } else if name == "status" {
+        os.print_number(previous as u64)
+        os.println("")
+        return previous
     } else if name == "clear" {
         os.call(9, 0, 0, 0, 0, 0)
     } else if name == "shutdown" {
         os.println("Goodbye!")
         os.call(7, 0, 0, 0, 0, 0)
         loop {}
-    } else {
-        return false
     }
-    true
+    0
 }
 
-fn process_command(line: str) {
-    var stages: [Stage; 8] = [empty_stage(); 8]
-    var count = 0
-    var start = 0
-    for end in 0..line.len + 1 {
-        if end < line.len && line[end] != '|' { continue }
-        if count == MAX_STAGES {
-            os.println("Error: too many pipeline stages")
-            return
-        }
-        match parse_stage(line[start..end]) {
-            Ok(stage) => stages[count] = stage
-            Err(message) => {
-                os.print("Error: ")
-                os.println(message)
-                return
-            }
-        }
-        count += 1
-        start = end + 1
+fn report_spawn_error(stage: Stage, program: str, code: i64) {
+    if code == -6 && stage.words[0] != "exec" {
+        os.print("Unknown: ")
+        os.println(stage.words[0])
+        os.println("Type 'help' for commands.")
+        return
     }
-    let simple = count == 1 && stages[0].input.is_none() && stages[0].output.is_none()
-    if simple && run_builtin(stages[0]) { return }
-    for i in 0..count {
-        let name = stages[i].words[0]
-        if resolve(stages[i]).is_none() {
-            if name == "exec" {
-                os.println("Usage: exec <file> [args]")
-            } else if name == "help" || name == "jogak" || name == "clear" || name == "shutdown" {
-                os.print(name)
-                os.println(" cannot be piped or redirected")
-            } else {
-                os.print("Unknown: ")
-                os.println(name)
-                os.println("Type 'help' for commands.")
-            }
-            return
-        }
-    }
-    var tasks: [i64; 8] = [-1; 8]
+    os.print(match code {
+        -6 => "Error: file not found: "
+        -16 => "Error: expected a KEF or static Linux ELF: "
+        -17 => "Error: executable too large or out of memory: "
+        -2 => "Error: invalid arguments for "
+        _ => "Error: failed to execute "
+    })
+    os.println(program)
+}
+
+fn run_pipeline(stages: [Stage; MAX_STAGES], count: i64) -> i64 {
+    var tasks: [i64; MAX_STAGES] = [-1; MAX_STAGES]
     var previous: Option(i64) = None
     for i in 0..count {
         let stage = stages[i]
-        let (program, first) = resolve(stage).unwrap()
-        var args_buffer: [u8; 128] = [0; 128]
-        let args = join_args(&args_buffer, stage, first)
+        let (program, first) = resolve(stage)
+        var args_buffer: [u8; MAX_ARG_BYTES] = [0; MAX_ARG_BYTES]
+        let args = encode_args(&args_buffer, stage, first)
         var pipe: Option((i64, i64)) = None
         if i + 1 < count {
             pipe = os.pipe()
@@ -240,20 +430,20 @@ fn process_command(line: str) {
             Some(name) => open_or_report(name, os.O_READ)
             None => Some(previous.unwrap_or(os.STDIN))
         }
-        let stdout = match stage.output {
-            Some(name) => {
-                let mode = if stage.append { os.O_APPEND } else { os.O_TRUNC }
-                open_or_report(name, os.O_WRITE | os.O_CREATE | mode)
+        var stdout: Option(i64) = None
+        if stdin.is_some() {
+            stdout = match stage.output {
+                Some(name) => {
+                    let mode = if stage.append { os.O_APPEND } else { os.O_TRUNC }
+                    open_or_report(name, os.O_WRITE | os.O_CREATE | mode)
+                }
+                None => Some(pipe_write.unwrap_or(os.STDOUT))
             }
-            None => Some(pipe_write.unwrap_or(os.STDOUT))
         }
         match (stdin, stdout) {
             (Some(input), Some(output)) => {
-                tasks[i] = os.spawn(program, args, [input, output, os.STDERR])
-                if tasks[i] == -1 {
-                    os.print("Error: failed to execute ")
-                    os.println(program)
-                }
+                tasks[i] = os.spawnv(program, args, [input, output, os.STDERR])
+                if tasks[i] < 0 { report_spawn_error(stage, program, tasks[i]) }
             }
             _ => {}
         }
@@ -265,46 +455,384 @@ fn process_command(line: str) {
             Some(pair) => Some(pair.0)
             None => None
         }
+        if tasks[i] < 0 {
+            close_owned(previous)
+            break
+        }
     }
+    var status = 1
     for i in 0..count {
-        if tasks[i] != -1 { os.call(26, tasks[i], 0, 0, 0, 0) }
+        if tasks[i] >= 0 {
+            let code = os.call(26, tasks[i], 0, 0, 0, 0)
+            if i == count - 1 { status = if code < 0 { 1 } else { code } }
+            if code == 0xdead { os.println("Error: program fault") }
+        } else {
+            if tasks[i] == -6 { status = 127 }
+            if tasks[i] == -16 { status = 126 }
+            break
+        }
+    }
+    status
+}
+
+// Walk backward so ".." can cancel components of either the given path or
+// its working directory without allocating a combined path.
+struct Parts { path: str, base: str, end: i64 }
+
+impl Parts {
+    fn new(path: str, cwd: str) -> Parts {
+        Parts { path, base: if path.starts_with("/") { "" } else { cwd }, end: path.len }
+    }
+
+    fn previous(inout self) -> str {
+        var skip = 0
+        loop {
+            if self.end == 0 {
+                if self.base.len == 0 { return "" }
+                self.path = self.base
+                self.end = self.base.len
+                self.base = ""
+            }
+            while self.end > 0 && self.path[self.end - 1] == '/' { self.end -= 1 }
+            let stop = self.end
+            while self.end > 0 && self.path[self.end - 1] != '/' { self.end -= 1 }
+            let part = self.path[self.end..stop]
+            if part.len == 0 || part == "." { continue }
+            if part == ".." { skip += 1; continue }
+            if skip == 0 { return part }
+            skip -= 1
+        }
+    }
+}
+
+fn same_path(left: str, right: str, cwd: str) -> bool {
+    var a = Parts.new(left, cwd)
+    var b = Parts.new(right, cwd)
+    loop {
+        let part = a.previous()
+        if part != b.previous() { return false }
+        if part.len == 0 { return true }
+    }
+}
+
+fn basename(path: str) -> str { path[os.parent_length(path)..path.len] }
+
+fn cat_reads(target: str, stage: Stage, first: i64, cwd: str) -> bool {
+    if first == stage.word_count { return false }
+    if first + 1 == stage.word_count { return same_path(target, os.trim_start(stage.words[first]), cwd) }
+    // KEF v1 joins the remaining words with spaces, including unquoted paths.
+    var path: [u8; MAX_CMD_LEN] = [0; MAX_CMD_LEN]
+    var length = 0
+    for i in first..stage.word_count {
+        if i != first { path[length] = ' '; length += 1 }
+        for byte in stage.words[i] { path[length] = byte; length += 1 }
+    }
+    same_path(target, os.trim_start(unsafe { make_str(&path[0], length) }), cwd)
+}
+
+fn would_overwrite(target: str, stages: [Stage; MAX_STAGES], count: i64, cwd: str) -> bool {
+    for i in 0..count {
+        let (program, first) = resolve(stages[i])
+        if same_path(target, program, cwd) { return true }
+        if stages[i].input.is_some() && same_path(target, stages[i].input.unwrap(), cwd) { return true }
+        let name = basename(program)
+        if name == "cat.kef" && cat_reads(target, stages[i], first, cwd) { return true }
+        if name == "busybox" && stages[i].word_count > first && stages[i].words[first] == "cat" {
+            for j in first + 1..stages[i].word_count {
+                if same_path(target, stages[i].words[j], cwd) { return true }
+            }
+        }
+    }
+    false
+}
+
+fn process_command(line: str, history: History, previous: i64, cwd: Result(str, i64), inout command: Command) -> i64 {
+    for i in 0..MAX_STAGES { command.stages[i] = empty_stage() }
+    let count = match parse(line, &command.words, &command.stages) {
+        Ok(value) => value
+        Err(message) => {
+            os.print("Error: ")
+            os.println(message)
+            return 2
+        }
+    }
+    inout stages = &command.stages
+    let simple = count == 1 && stages[0].input.is_none() && stages[0].output.is_none()
+    for i in 0..count {
+        let name = stages[i].words[0]
+        if name == "help" || name == "jogak" || name == "history" || name == "status" ||
+            name == "clear" || name == "shutdown" || name == "mkdir" || name == "rmdir" ||
+            name == "cd" || name == "pwd" || name == "run" {
+            if !simple {
+                os.print(name)
+                os.println(" cannot be piped or redirected")
+                return 2
+            }
+            return run_builtin(stages[i], history, previous, cwd)
+        }
+        stages[i].applet = use_busybox(name)
+        let (program, first) = resolve(stages[i])
+        let file = basename(program)
+        if file == "edit.kef" && !simple {
+            os.println("edit cannot be piped or redirected")
+            return 2
+        }
+        // The KEF v1 command line loses argument boundaries. Reject ambiguous
+        // file names before write.kef can save to a different path.
+        if file == "write.kef" && first < stages[i].word_count {
+            let path = stages[i].words[first]
+            if path.len == 0 { os.println("Usage: write <path> [text]"); return 2 }
+            for byte in path {
+                if whitespace(byte) {
+                    os.println("Error: write cannot use paths with spaces. Use edit or a quoted redirection.")
+                    return 2
+                }
+            }
+        }
+        if program.len == 0 {
+            os.println("Usage: exec <file> [args]")
+            return 2
+        }
+    }
+    // Resolve all stages before checking for destructive redirections.
+    for i in 0..count {
+        if stages[i].output.is_some() {
+            let (program, _) = resolve(stages[i])
+            let target = stages[i].output.unwrap()
+            let base = match cwd {
+                Ok(path) => path
+                Err(code) => { os.report_path_error("redirect", "current directory", os.path_error(code)); return 1 }
+            }
+            if would_overwrite(target, stages, count, base) {
+                os.println("Error: refusing to overwrite input or program")
+                return 2
+            }
+            let fd = os.open(program, os.O_READ)
+            if fd < 0 {
+                report_spawn_error(stages[i], program, fd)
+                return if fd == -6 { 127 } else { 1 }
+            }
+            os.close(fd)
+        }
+    }
+    run_pipeline(stages, count)
+}
+
+fn repeat(byte: u8, count: i64) {
+    if count <= 0 { return }
+    var bytes: [u8; MAX_CMD_LEN] = [byte; MAX_CMD_LEN]
+    unsafe { os.print(make_str(&bytes[0], count)) }
+}
+
+fn redraw(line: Line, previous: i64, start: i64, cursor: i64) {
+    if start < line.length { os.print(line.text()[start..line.length]) }
+    repeat(' ', previous - line.length)
+    repeat(8, max(previous, line.length) - cursor)
+}
+
+fn last_word(line: str, inout buffer: [u8; MAX_CMD_LEN]) -> str {
+    var at = 0
+    while at < line.len {
+        if delimiter(line[at]) { at += 1; continue }
+        let start = at
+        let end = match decode_word(line, &at, &buffer) { Ok(value) => value, Err(_) => return "" }
+        if at == line.len { return unsafe { make_str(&buffer[start], end - start) } }
+    }
+    ""
+}
+
+fn needs_escape(byte: u8) -> bool {
+    delimiter(byte) || byte == '\\' || byte == '"' || byte == '\''
+}
+
+fn complete(inout line: Line, inout entries: [os.FileEntry; os.MAX_FILES]) {
+    var buffer: [u8; MAX_CMD_LEN] = [0; MAX_CMD_LEN]
+    let word = last_word(line.text(), &buffer)
+    if word.len == 0 || word.len > os.MAX_PATH { return }
+    let parent = os.parent_length(word)
+    let prefix = word[parent..word.len]
+    let directory_path = if parent == 0 { "." } else { word[0..parent] }
+    let count = os.list_dir(directory_path, &entries[0], entries.len)
+    if count <= 0 { return }
+    var matches = 0
+    var common = ""
+    var directory = false
+    for i in 0..count {
+        let name = entries[i].filename()
+        if !name.starts_with(prefix) { continue }
+        if matches == 0 { common = name; directory = entries[i].is_directory() }
+        else {
+            var same = prefix.len
+            while same < common.len && same < name.len && common[same] == name[same] { same += 1 }
+            common = common[0..same]
+        }
+        matches += 1
+    }
+    if matches == 0 || parent + common.len > os.MAX_PATH { return }
+    let suffix = common[prefix.len..common.len]
+    var needed = suffix.len
+    for byte in suffix {
+        if byte < 32 || byte >= 127 { return }
+        if needs_escape(byte) { needed += 1 }
+    }
+    if line.length + needed > MAX_CMD_LEN { return }
+    for byte in suffix {
+        if needs_escape(byte) { line.bytes[line.length] = '\\'; line.length += 1 }
+        line.bytes[line.length] = byte
+        line.length += 1
+    }
+    if matches == 1 && line.length < MAX_CMD_LEN {
+        line.bytes[line.length] = if directory { '/' } else { ' ' }
+        line.length += 1
+    }
+}
+
+fn current_directory(inout bytes: [u8; os.MAX_PATH]) -> Result(str, i64) {
+    let n = os.getcwd(&bytes[0], bytes.len)
+    if n < 0 { return Err(n) }
+    if n == 0 || n > bytes.len || bytes[0] != '/' { return Err(-2) }
+    Ok(unsafe { make_str(&bytes[0], n) })
+}
+
+fn prompt(cwd: str) {
+    if cwd.len == 0 { os.print("[?] ") }
+    else if cwd != "/" {
+        os.print("[")
+        if cwd.len > 28 {
+            os.print("...")
+            os.print(cwd[os.parent_length(cwd) - 1..cwd.len])
+        } else { os.print(cwd) }
+        os.print("] ")
+    }
+    os.print(PROMPT)
+}
+
+fn read_line(inout line: Line, history: History, cwd: str) {
+    line.length = 0
+    var draft = line
+    var back = 0
+    var cursor = 0
+    var too_long = false
+    loop {
+        var key: u8 = 0
+        if unsafe { os.read_fd(os.STDIN, &key, 1) } != 1 { continue }
+        if key == PAGE_UP || key == PAGE_DOWN {
+            os.call(51, if key == PAGE_UP { 1 } else { 2 }, 0, 0, 0, 0)
+            continue
+        }
+        if key == '\n' || key == '\r' {
+            os.print("\n")
+            if too_long {
+                os.println("Error: command too long")
+                line.length = 0
+            }
+            return
+        }
+        if key == CTRL_C {
+            os.println("^C")
+            line.length = 0
+            return
+        }
+        if key == CTRL_L {
+            os.call(9, 0, 0, 0, 0, 0)
+            prompt(cwd)
+            redraw(line, 0, 0, cursor)
+            continue
+        }
+        let previous = line.length
+        if key == '\t' && cursor == line.length && !too_long {
+            unsafe { complete(&line, &ENTRIES) }
+            cursor = line.length
+            redraw(line, previous, previous, cursor)
+            continue
+        }
+        if key == UP || key == DOWN || key == ESC || key == CTRL_U {
+            if key == UP {
+                if back == history.count { continue }
+                if back == 0 { draft = line }
+                back += 1
+                line = history.get(back)
+            } else if key == DOWN {
+                if back == 0 { continue }
+                back -= 1
+                if back == 0 { line = draft } else { line = history.get(back) }
+            } else {
+                line.length = 0
+                back = 0
+            }
+            repeat(8, cursor)
+            cursor = line.length
+            redraw(line, previous, 0, cursor)
+            too_long = false
+            continue
+        }
+        if key == LEFT || key == CTRL_A {
+            let start = if key == CTRL_A { 0 } else { max(0, cursor - 1) }
+            repeat(8, cursor - start)
+            cursor = start
+            continue
+        }
+        if key == RIGHT || key == CTRL_E {
+            let end = if key == CTRL_E { line.length } else { min(line.length, cursor + 1) }
+            if end > cursor { os.print(line.text()[cursor..end]) }
+            cursor = end
+            continue
+        }
+        if key == 8 && cursor > 0 {
+            cursor -= 1
+            os.print("\x08")
+            line.length -= 1
+            for i in cursor..line.length { line.bytes[i] = line.bytes[i + 1] }
+            redraw(line, previous, cursor, cursor)
+            too_long = false
+        } else if key >= 32 && key < 127 {
+            if line.length == MAX_CMD_LEN {
+                too_long = true
+                continue
+            }
+            var i = line.length
+            while i > cursor {
+                line.bytes[i] = line.bytes[i - 1]
+                i -= 1
+            }
+            line.bytes[cursor] = key
+            line.length += 1
+            redraw(line, previous, cursor, cursor + 1)
+            cursor += 1
+        }
+    }
+}
+
+fn shell(inout history: History) -> never {
+    var line = Line { bytes: [0; MAX_CMD_LEN], length: 0 }
+    var bytes: [u8; os.MAX_PATH] = [0; os.MAX_PATH]
+    var status = 0
+    loop {
+        let cwd = current_directory(&bytes)
+        prompt(cwd.unwrap_or(""))
+        read_line(&line, history, cwd.unwrap_or(""))
+        if os.trim_start(line.text()).len == 0 { continue }
+        history.remember(line)
+        status = unsafe { process_command(line.text(), history, status, cwd, &COMMAND) }
     }
 }
 
 export fn kaguya_main(args: *u8, count: i64) -> never {
+    let mode = if count > 0 { unsafe { make_str(args, count) } } else { "" }
+    os.call(9, 0, 0, 0, 0, 0)
     os.println("")
-    os.println("  ============================")
-    os.println("    kaguyaOS v0.1.0")
-    os.println("    Type 'help' for commands")
-    os.println("  ============================")
-    os.println("")
-    var command: [u8; 128] = [0; 128]
-    loop {
-        os.print("kaguya> ")
-        var length = 0
-        loop {
-            var key: [u8; 1] = [0; 1]
-            if unsafe { os.read_fd(os.STDIN, &key[0], 1) } != 1 { continue }
-            let byte = key[0]
-            if byte == '\n' {
-                os.print("\n")
-                break
-            }
-            if byte == 8 {
-                if length > 0 {
-                    length -= 1
-                    os.print("\x08 \x08")
-                }
-                continue
-            }
-            if byte >= 32 && byte < 127 && length < MAX_CMD_LEN - 1 {
-                command[length] = byte
-                length += 1
-                unsafe { os.print(make_str(&key[0], 1)) }
-            }
-        }
-        if length > 0 {
-            process_command(unsafe { make_str(&command[0], length) })
-        }
+    os.println("  kaguyaOS 0.1.0    Jihoo shell")
+    if mode == "ram" {
+        os.println("  Temporary RAM disk. Files disappear on reboot.")
+        os.println("  Try 'cat welcome.txt' or 'ls' to get started.")
+    } else if mode == "nvme" {
+        os.println("  NVMe storage. Use 'shutdown' when you are done.")
+        if installed("/edit.kef") { os.println("  Try 'edit notes.txt' to create a note. Ctrl-S saves, Ctrl-Q quits.") }
+        if installed("/jihoo") { os.println("  Try 'run lib/hello.jh' to compile and run the Jihoo example.") }
+        if installed("/busybox") { os.println("  BusyBox is installed. Try 'ls -1 | sort' or 'date -u'.") }
     }
+    os.println("")
+    os.println("  Type 'help' for commands. Up recalls a command. Tab completes a name.")
+    os.println("")
+    unsafe { shell(&HISTORY) }
 }

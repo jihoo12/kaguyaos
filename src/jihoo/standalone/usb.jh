@@ -53,4 +53,18 @@ pub fn poll() {
     }
 }
 
+// A blocking reader already owns the keyboard. Let it handle Ctrl-C in the
+// usual order. A timer must never wait for a CPU processing another report.
+pub fn take_interrupt() -> bool {
+    unsafe {
+        if !ENABLED || atomic_load(&WAITERS) != 0 { return false }
+        let flags = sync.jihoo_lock_try(&LOCK)
+        if flags == 0xffffffffffffffff { return false }
+        xhci.process_events()
+        let found = xhci.take_interrupt()
+        sync.jihoo_lock_release(&LOCK, flags & 0x200 != 0)
+        found
+    }
+}
+
 pub fn shutdown() { xhci.shutdown() }

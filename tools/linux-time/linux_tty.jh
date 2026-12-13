@@ -1,0 +1,4 @@
+import task
+
+pub static AT: u64 = 0xffffffffffffffff
+pub fn take_interrupt() -> bool { unsafe { task.clock() >= AT } }

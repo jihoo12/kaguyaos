@@ -1,0 +1,116 @@
+// Build this with the Jihoo Linux runtime. No KEF or kernel imports.
+import std.env
+import std.fs
+
+fn memory() {
+    unsafe {
+        let page = syscall(9, 0, 8192, 3, 0x22, -1, 0)
+        assert(page > 0 && page % 4096 == 0, "anonymous mmap")
+        let data = page as *u8
+        assert(data[0] == 0 && data[8191] == 0, "new pages contain zeroes")
+        data[8191] = 42
+        assert(syscall(10, page + 4096, 4096, 1) == 0, "read-only protection")
+        assert(syscall(228, 1, page + 4090) == -14, "write across page permissions")
+        assert(data[8191] == 42, "read after mprotect")
+        assert(syscall(10, page, 4096, 0) == 0, "no-access protection")
+        assert(syscall(1, 1, page, 1) == -14, "inaccessible input")
+        assert(syscall(10, page, 4096, 3) == 0, "restore anonymous mapping")
+        assert(syscall(11, page, 8192) == 0, "munmap")
+        assert(syscall(228, 1, page) == -14, "unmapped output")
+        let start = syscall(12, 0)
+        assert(start > 0 && syscall(12, start + 4097) == start + 4097, "byte brk")
+        *(start as *u8) = 1
+        assert(syscall(12, start) == start, "shrink brk")
+        assert(syscall(1, 1, start, 1) == -14, "released heap page")
+        assert(syscall(12, start + 1) == start + 1 && *(start as *u8) == 0, "clear heap on reuse")
+        assert(syscall(12, start) == start, "release heap")
+    }
+}
+
+fn descriptors() {
+    var pair: [i32; 2] = [0; 2]
+    var data: [u8; 4] = [0; 4]
+    unsafe {
+        assert(syscall(293, &pair[0], 0x80000) == 0, "pipe2")
+        let read_end = pair[0] as i64
+        let write_end = pair[1] as i64
+        assert(syscall(72, read_end, 1) == 1 && syscall(72, write_end, 1) == 1, "close-on-exec")
+        let extra = syscall(32, write_end)
+        assert(extra >= 0 && syscall(72, extra, 1) == 0, "dup flags")
+        assert(syscall(3, write_end) == 0, "close writer")
+        assert(syscall(1, extra, "pipe".ptr, 4) == 4, "write through duplicate")
+        assert(syscall(3, extra) == 0, "close duplicate")
+        assert(syscall(0, read_end, &data[0], 4) == 4 && make_str(&data[0], 4) == "pipe", "read pipe")
+        assert(syscall(0, read_end, &data[0], 4) == 0, "pipe eof")
+        assert(syscall(3, read_end) == 0, "close reader")
+    }
+    assert(fs.write_file("qa-linux", "from Jihoo on Linux\n").is_ok(), "std.fs write")
+    let Ok(contents) = fs.read_file("qa-linux") else { panic("std.fs read") }
+    assert(contents.as_str() == "from Jihoo on Linux\n", "std.fs contents")
+    unsafe {
+        let fd = syscall(257, -100, "qa-linux\0".ptr, 2, 0)
+        assert(fd >= 0 && syscall(74, fd) == 0 && syscall(75, fd) == 0, "sync saved file")
+        assert(syscall(3, fd) == 0 && syscall(74, fd) == -9, "sync on a closed fd")
+    }
+}
+
+fn context() {
+    var fs_base: i64 = 0
+    var check: i64 = 0
+    var now: [i64; 2] = [0; 2]
+    var size: [u16; 4] = [0; 4]
+    unsafe {
+        assert(syscall(158, 0x1003, &fs_base) == 0, "get FS")
+        assert(syscall(158, 0x1002, &now[0]) == 0, "set FS")
+        let delay = [0, 20000000]
+        assert(syscall(35, &delay[0], 0) == 0, "nanosleep")
+        assert(syscall(158, 0x1003, &check) == 0 && check == &now[0] as i64, "FS after switch")
+        assert(syscall(158, 0x1002, fs_base) == 0, "restore FS")
+        assert(syscall(228, 1, &now[0]) == 0 && (now[0] > 0 || now[1] > 0), "monotonic clock")
+        assert(syscall(16, 2, 0x5413, &size[0]) == 0 && size[0] >= 6 && size[1] >= 40, "terminal size")
+        assert(syscall(10000) == -38, "unknown Linux syscall")
+    }
+}
+
+fn request(port: str) {
+    var number = 0
+    for byte in port {
+        assert(byte >= '0' && byte <= '9', "expected port number")
+        number = number * 10 + (byte - '0') as i64
+    }
+    assert(number > 0 && number <= 65535, "port range")
+    var peer: [u8; 16] = [2, 0, (number >> 8) as u8, number as u8, 10, 0, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0]
+    let query = "GET /linux HTTP/1.0\r\nHost: 10.0.2.2\r\nConnection: close\r\n\r\n"
+    var reply: [u8; 1024] = [0; 1024]
+    unsafe {
+        let fd = syscall(41, 2, 1, 0)
+        assert(fd >= 0 && syscall(42, fd, &peer[0], 16) == 0, "TCP connect")
+        assert(syscall(44, fd, query.ptr, query.len, 0x4000, 0, 0) == query.len, "send HTTP")
+        let count = syscall(45, fd, &reply[0], reply.len, 0x100, 0, 0)
+        assert(count > 0 && count <= reply.len && make_str(&reply[0], count).ends_with("jihoo-http-body\n"), "receive HTTP")
+        assert(syscall(3, fd) == 0, "close socket")
+    }
+    println("Linux TCP client passed")
+}
+
+fn main() {
+    let args = env.args()
+    if args.len() == 2 && args[1] == "spin" {
+        println("Linux spin ready")
+        loop {}
+    }
+    if args.len() == 2 && args[1] == "sleep" {
+        var delay = [60 as i64, 0]
+        println("Linux sleep ready")
+        unsafe { syscall(35, &delay[0], 0) }
+        panic("sleep returned without interruption")
+    }
+    if args.len() == 3 && args[1] == "http" { request(args[2]); return }
+    assert(args.len() == 4 && args[0] == "linux-probe" && args[1] == "two words" &&
+           args[2] == "" && args[3] == "a|b", "argv")
+    assert(env.get("HOME") == Some("/") && env.get("LANG") == Some("C"), "envp")
+    memory()
+    descriptors()
+    context()
+    println("Linux ABI passed")
+}

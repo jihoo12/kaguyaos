@@ -1,3 +1,4 @@
+import linux_vm
 import space
 import kef
 import paging
@@ -113,5 +114,74 @@ export fn jihoo_kef_loading_check(kernel: u64) {
             frame_budget(-1)
         }
         require(frame_live() == baseline && heap_live() == 0, "failed load leaked")
+    }
+}
+
+// The template maps 4 MiB supervisor-only. Its neighbour is reserved for ELF.
+export fn jihoo_linux_space_check(kernel: u64) {
+    unsafe {
+        let original = *(kernel as *u64)
+        let baseline = frame_live()
+        for limit in 0..4 {
+            let owner = space.AddressSpace.new(kernel).unwrap()
+            frame_budget(limit)
+            require(owner.map_linux_page(0x401000, false, true) == 0, "low map OOM succeeded")
+            frame_budget(-1)
+        }
+        require(frame_live() == baseline, "partial low mapping leaked")
+        {
+            let owner = space.AddressSpace.new(kernel).unwrap()
+            let other = space.AddressSpace.new(kernel).unwrap()
+            let root = owner.root()
+            require(!owner.is_linux(), "ELF mode leaked")
+            require(owner.map_linux_page(4096, true, false) == 0, "ELF mapped low firmware")
+            require(owner.map_linux_page(0x400000, false, true) == 0, "ELF replaced supervisor mapping")
+            require(owner.map_linux_page(0x401000, true, true) == 0, "ELF mapped W+X")
+            let code = owner.map_linux_page(0x401000, false, true)
+            let data = owner.map_linux_page(0x402000, true, false)
+            require(owner.is_linux() && code != 0 && data != 0, "low ELF page load failed")
+            require(!paging.user_writable(root as *u64, 0x401fff, 2), "write spans code page")
+            require(paging.user_writable(root as *u64, 0x402000, 4096), "data not writable")
+            require(physical_of(root, 0x400000) == 0x400000, "firmware page lost")
+            require(!paging.jihoo_range_mapped(root as *u64, 0x400000, 1, true), "exposed supervisor page")
+            require(linux_vm.protect(root, 0x400000, 4096, 3) == -12, "changed supervisor permissions")
+            require(linux_vm.protect(root, 0x402000, 8192, 1) == -12, "changed partial mapping")
+            require(paging.user_writable(root as *u64, 0x402000, 1), "partial protection not atomic")
+            require(linux_vm.protect(root, 0x402000, 4096, 1) == 0, "ELF RELRO failed")
+            require(!paging.user_writable(root as *u64, 0x402000, 1), "ELF RELRO still writable")
+            require(physical_of(other.root(), 0x401000) == 0, "ELF mapping visible to another task")
+            require(other.map_linux_page(0x401000, true, false) != code, "low mapping shared")
+            require(*(kernel as *u64) == original && physical_of(kernel, 0x401000) == 0, "kernel table altered")
+            let heap = space.HEAP_START
+            require(owner.linux_brk(0) == heap, "initial brk")
+            require(owner.linux_brk(heap + 77) == heap + 77, "byte brk")
+            require(owner.linux_brk(heap + 80) == heap + 80, "brk within page")
+            require(owner.linux_brk(heap + 4097) == heap + 4097, "brk grow")
+            frame_budget(0)
+            require(owner.linux_brk(heap + 8193) == heap + 4097, "brk changed on OOM")
+            frame_budget(-1)
+            require(owner.linux_brk(heap) == heap && physical_of(root, heap) == 0, "brk shrink")
+            let base = linux_vm.BASE
+            require(linux_vm.anonymous(root, 0, 4097, 3, 0x22, 0) == base as i64, "first mmap")
+            require(linux_vm.anonymous(root, 0, 100, 0, 0x22, 0) == (base + 8192) as i64, "second mmap")
+            require(!paging.jihoo_range_mapped(root as *u64, base + 8192, 1, true), "PROT_NONE readable")
+            require(linux_vm.protect(root, base, 12288, 3) == 0, "mprotect")
+            require(paging.user_writable(root as *u64, base, 12288), "mprotect not applied")
+            *(physical_of(root, base) as *u8) = 42
+            require(linux_vm.unmap(root, base, 1) == 0, "munmap")
+            require(physical_of(root, base + 4096) != 0, "munmap overran")
+            require(linux_vm.anonymous(root, 0, 1, 3, 0x22, 0) == base as i64, "mmap hole reuse")
+            require(*(physical_of(root, base) as *u8) == 0, "stale mmap data")
+            require(linux_vm.unmap(root, 0x401000, 4096) == -22, "munmap outside arena")
+            require(linux_vm.unmap(root, base, 0xffffffffffffffff) == -22, "overflow munmap")
+            require(linux_vm.anonymous(root, 0, 4096, 7, 0x22, 0) == -13, "executable mmap")
+            require(linux_vm.unmap(root, base, 12288) == 0, "release mapping")
+            let before = frame_live()
+            frame_budget(2)
+            require(linux_vm.anonymous(root, 0, 12288, 3, 0x22, 0) == -12, "mmap OOM")
+            frame_budget(-1)
+            require(before == frame_live() && physical_of(root, base) == 0, "mmap OOM rollback")
+        }
+        require(frame_live() == baseline && heap_live() == 0, "Linux space leaked")
     }
 }

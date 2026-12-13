@@ -1,0 +1,96 @@
+import linux_tty as tty
+import linux_user as user
+import runtime
+import task
+import usb
+
+export fn test_busy() {
+    var key: u8 = 0
+    assert(tty.read(&key, 1) == -16, "second reader must not spin")
+    let p = user.start() + 1
+    assert(tty.ioctl(0x5401, p) == 0 && tty.ioctl(0x5402, p) == -16, "cannot change echo mid-line")
+}
+
+fn expect(size: u64, text: str) {
+    var data: [u8; 32] = [0; 32]
+    assert(size <= 32 && tty.read(&data[0], size) == text.len, "read count")
+    assert(unsafe { make_str(&data[0], text.len) } == text, "read content")
+}
+
+fn termios() {
+    let p = user.start() + 1
+    let t = p as *u8
+    assert(tty.ioctl(0x5413, p) == 0, "TIOCGWINSZ")
+    unsafe {
+        assert(t[0] == 25 && t[2] == 80 && t[4] == 128 && t[5] == 2 && t[6] == 144 && t[7] == 1, "window size")
+    }
+    assert(tty.ioctl(0x5413, p + 40) == -14 && tty.ioctl(0x5401, p + 12) == -14, "readonly outputs")
+    assert(tty.ioctl(0x5402, p + 28) == -14 && tty.ioctl(0x5404, p) == -25, "invalid input and flush")
+    assert(tty.ioctl(0x5401, p) == 0, "TCGETS")
+    unsafe {
+        assert(t[12] & 10 == 10 && t[17] == 3 && t[19] == 8 && t[20] == 21 && t[21] == 4, "canonical settings")
+        assert(t[35] == 0 && t[36] == 255, "36-byte ABI")
+        t[12] ^= 2
+        assert(tty.ioctl(0x5402, p) == -22, "raw mode unsupported")
+        t[12] ^= 2
+        t[35] = 1
+        assert(tty.ioctl(0x5402, p) == -22, "unsupported control settings")
+        t[35] = 0
+        t[12] ^= 8
+    }
+    assert(tty.ioctl(0x5402, p) == 0 && tty.ioctl(0x5401, p) == 0 && unsafe { t[12] & 8 == 0 }, "disable echo")
+    usb.input("hidden\x03secret\n")
+    var key: u8 = 0
+    assert(tty.read(&key, 1) == -4, "muted interrupt")
+    expect(1, "s")
+    runtime.check("")
+    unsafe { task.ID = 2 }
+    assert(tty.ioctl(0x5401, p) == 0 && unsafe { t[12] & 8 != 0 }, "echo is task-local")
+    usb.input("ok\n")
+    expect(8, "ok\n")
+    runtime.check("ok\n")
+    unsafe { task.ID = 1 }
+    assert(tty.ioctl(0x5403, p) == 0, "restore echo after drain")
+}
+
+fn main() {
+    unsafe {
+        usb.CTRL_C = true
+        assert(!tty.take_interrupt() && usb.CTRL_C, "native input untouched")
+        task.ACTIVE = true
+        assert(tty.take_interrupt() && !tty.take_interrupt(), "consume one Ctrl-C")
+        task.PENDING = true
+        usb.CTRL_C = true
+        assert(tty.take_interrupt() && usb.CTRL_C, "sibling interrupt leaves queued keys")
+        task.PENDING = false
+        usb.CTRL_C = false
+    }
+    termios()
+    usb.input("abc\x08z\rN\n")
+    assert(tty.read(null, 0) == 0, "zero read")
+    expect(2, "ab")
+    expect(8, "z\n")
+    runtime.check("abc\x08 \x08z\n")
+    expect(8, "N\n")
+    runtime.check("N\n")
+    usb.input("\x08ab\x15\tc\x7fY\x04\x04")
+    expect(8, "\tY")
+    expect(8, "")
+    runtime.check("ab\x08 \x08\x08 \x08 c\x08 \x08Y")
+    usb.input("stop\x03ok\n")
+    var byte: u8 = 0
+    assert(tty.read(&byte, 1) == -4, "Ctrl-C interrupts and discards input")
+    expect(8, "ok\n")
+    runtime.check("stop^C\nok\n")
+    var long: [u8; 4100] = ['z'; 4100]
+    long[4098] = 21
+    long[4099] = '\n'
+    usb.input(unsafe { make_str(&long[0], 4100) })
+    expect(1, "\n")
+    runtime.clear()
+    long[4098] = 'z'
+    usb.input(unsafe { make_str(&long[0], 4100) })
+    var line: [u8; 4100] = [0; 4100]
+    assert(tty.read(&line[0], 4100) == 4096 && line[4094] == 'z' && line[4095] == '\n' && line[4096] == 0, "line limit")
+    println("jihoo Linux tty passed editing, EOF, interruption, short reads, task ownership and termios")
+}

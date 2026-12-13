@@ -1,8 +1,8 @@
 # System Calls
 
-kaguyaOS uses the AMD64 fast `syscall`/`sysret` interface. Syscall number is passed in `RAX`, arguments in `RDI`–`R8`. Return value in `RAX`. Unknown syscalls return `0xffffffffffffffff`.
+These are the native KEF calls. [Linux ELF processes](linux.md) use a separate syscall table. Both use the AMD64 `syscall`/`sysret` interface. Pass the number in `RAX` and arguments in `RDI`, `RSI`, `RDX`, `R10`, `R8` and `R9`. The result replaces `RAX`. The entry code preserves argument registers. `RCX` and `R11` are clobbered. Unknown native calls return `0xffffffffffffffff`.
 
-Every process has its own address space. All pointer arguments must be mapped user-accessible in the caller's address space; kernel identity-mapped memory is rejected.
+Every process has its own address space. Buffers must be user-accessible on every page in the caller's address space. Outputs must also be writable. Kernel identity mappings are inaccessible to userspace.
 
 ---
 
@@ -29,11 +29,14 @@ Every process has its own address space. All pointer arguments must be mapped us
 | 3 | `add_task` | `RDI=entry, RSI=user_rsp` | `task_id` | Spawn a user-mode thread sharing the caller's address space |
 | 4 | `yield` | — | — | Yield (cooperative context switch) |
 | 5 | `terminate` | `RDI=exit_code` | — | Terminate current task |
-| 16 | `get_task_status` | `RDI=task_id` | `u64` | Query task state (0=Ready, 1=Running, 2=Terminated) |
+| 16 | `get_task_status` | `RDI=task_id` | `u64` | Query task state (0 ready, 1 running, 2 terminated, 3 sleeping or unknown, 4 waiting) |
 | 17 | `get_task_exit_code` | `RDI=task_id` | `u64` | Get terminated task's exit code |
-| 21 | `exec` | `RDI=name_ptr, RSI=name_len` | `task_id` | Execute a KEF binary (no arguments) |
-| 22 | `exec2` | `RDI=name_ptr, RSI=name_len, RDX=args_ptr, R10=args_len` | `task_id` | Execute a KEF binary with arguments (≤ 2 KiB, copied to the top of the child's stack) |
+| 21 | `exec` | `RDI=name_ptr, RSI=name_len` | `task_id` | Start a KEF or supported Linux ELF with no arguments and fresh console descriptors |
+| 22 | `exec2` | `RDI=name_ptr, RSI=name_len, RDX=args_ptr, R10=args_len` | `task_id` | As above with up to 2 KiB of argument text. Legacy text splits at whitespace for ELF programs |
+| 25 | `sleep` | `RDI=milliseconds` | `0` | Sleep in scheduler ticks, or yield for zero milliseconds |
 | 26 | `wait_task` | `RDI=task_id` | `exit_code` | Block current task until the target task exits |
+
+Wait results become eligible for recycling after 128 more tasks are reaped. Pending waiters keep their result. Waiting for a missing task or for oneself returns all ones.
 
 ## File descriptors
 
@@ -49,16 +52,29 @@ Each process has up to 32 descriptors. fds 0, 1 and 2 start as the console; `exe
 | 34 | `pipe` | `RDI=fds_ptr` (`[usize; 2]`, 8-byte aligned) | `0` | Create a 4 KiB pipe; stores the read end, then the write end. Reads block while it is empty and return 0 once every write end is closed; writes block while it is full and return `-9` once every read end is closed |
 | 35 | `spawn` | `RDI=name_ptr, RSI=name_len, RDX=args_ptr, R10=args_len, R8=stdio_ptr` (`[usize; 3]`, 8-byte aligned) | `task_id` | Like `exec2`, but the child's fds 0, 1 and 2 copy the caller's descriptors listed at `stdio_ptr`. Returns `0xffffffffffffffff` on failure. A copied file keeps its own offset |
 | 36 | `fd_kind` | `RDI=fd` | `kind` | `0` console, `1` file, `2` pipe, `3` socket, or `-7` if unused |
+| 43 | `spawnv` | Same as `spawn` | `task_id` or negative error | Start a KEF or supported ELF with up to 2 KiB of NUL-terminated arguments, excluding the program name. Zero bytes means no arguments. ELF preserves each argument, including empty strings. KEF v1 joins them with spaces |
 
-## Filesystem (FAT16 on NVMe)
+## Filesystem (KAGFAT16)
+
+Use UTF-8 paths of up to 255 bytes, including separators. File components have a 21-byte limit and directory names have a 27-byte limit. Relative paths start at the working directory. Leading `/` starts at the root. Repeated separators, `.` and `..` are supported. Children inherit the working directory. Native threads share it through the file table.
 
 | # | Name | Arguments | Return | Description |
 |---|------|-----------|--------|-------------|
 | 11 | `fs_format` | — | `i32` | Format the FAT16 filesystem |
-| 12 | `fs_ls` | `RDI=buf_ptr, RSI=max_entries` | `count` | List files into buffer |
-| 13 | `fs_write` | `RDI=name_ptr, RSI=name_len, RDX=data_ptr, R10=data_len` | `i32` | Create or overwrite a file |
-| 14 | `fs_read` | `RDI=name_ptr, RSI=name_len, RDX=buf_ptr, R10=buf_len` | `bytes_read` | Read a file into buffer |
+| 12 | `fs_ls` | `RDI=buf_ptr, RSI=max_entries` | `count` | List the root directory |
+| 13 | `fs_write` | `RDI=name_ptr, RSI=name_len, RDX=data_ptr, R10=data_len` | `i32` | Create or replace a file with nonempty data |
+| 14 | `fs_read` | `RDI=name_ptr, RSI=name_len, RDX=buf_ptr, R10=buf_len` | `bytes_read` | Read from offset zero. A null pointer or zero buffer length queries the size |
 | 15 | `fs_rm` | `RDI=name_ptr, RSI=name_len` | `i32` | Delete a file |
+| 45 | `replace` | Same as `fs_write` | `0` or error | Stage a replacement including an empty file and flush the NVMe volume |
+| 46 | `list_dir` | `RDI=path_ptr, RSI=path_len, RDX=buf_ptr, R10=max_entries` | `count` | List the requested directory |
+| 47 | `mkdir` | `RDI=path_ptr, RSI=path_len` | `0` or error | Create one directory |
+| 48 | `rmdir` | `RDI=path_ptr, RSI=path_len` | `0` or error | Remove an empty directory |
+| 49 | `chdir` | `RDI=path_ptr, RSI=path_len` | `0` or error | Set the current working directory |
+| 50 | `getcwd` | `RDI=buf_ptr, RSI=capacity` | `bytes` or error | Copy the absolute path without a trailing NUL. Returns `-2` if the buffer is too small |
+
+Calls 12 and 46 return the total entry count and copy up to the requested capacity. Each 8-byte-aligned record occupies 64 bytes. The name starts at offset 0, its length at 47, the 64-bit size at 48 and the 16-bit first cluster at 56. Directories use `0xffff` for the first cluster.
+
+Additional errors include `-3` I/O failure, `-16` unsupported executable, `-17` image too large or allocation failure, `-18` already exists, `-19` is a directory, `-20` expected a directory, `-21` directory not empty, `-22` path too long and `-23` directory busy.
 
 ## Terminal
 
@@ -66,6 +82,8 @@ Each process has up to 32 descriptors. fds 0, 1 and 2 start as the console; `exe
 |---|------|-----------|--------|-------------|
 | 19 | `write_cell` | `RDI=row, RSI=col, RDX=char, R10=fg, R8=bg` | — | Write a single terminal cell |
 | 20 | `write_region` | `RDI=row, RSI=col, RDX=ptr, R10=len, R8=width` | — | Write a batch of terminal cells |
+| 44 | `terminal_size` | — | `u64` | Rows in the high 32 bits, columns in the low 32 bits |
+| 51 | `scrollback` | `RDI=action` | offset in rows | 0 returns to live output, 1 pages up and 2 pages down. New text restores the live screen. Invalid actions return `-2` |
 
 ## Network
 
@@ -82,6 +100,7 @@ A TCP socket is a client stream: `connect` blocks until the handshake completes,
 | 41 | `recvfrom` | `RDI=fd, RSI=buf_ptr, RDX=len, R10=addr_ptr, R8=timeout_ms` | `bytes` | Block for one datagram, truncated to `len`. `addr_ptr` (optional, 4-byte aligned) receives `{ ip: [u8; 4], port: u16, _reserved: u16 }`. `timeout_ms` of `0` waits forever, otherwise `-11` on timeout |
 | 23 | `net_send_ping` | `RDI=dst_ip_packed` | `seq` | Send ICMP Echo Request (returns sequence number, 0 on failure) |
 | 24 | `net_recv_ping` | `RDI=buf_ptr, RSI=buf_len` | `bytes` | Receive ICMP Echo Reply (non-blocking, returns bytes copied) |
+| 27 | `resolve` | `RDI=name_ptr, RSI=name_len` | packed IPv4 | Resolve a DNS A record, or return zero on failure |
 
 ## System
 
@@ -95,8 +114,6 @@ A TCP socket is a client stream: `connect` blocks until the handshake completes,
 
 ## Notes
 
-- **Argument passing**: Syscall number in `RAX`, up to 6 args in `RDI`, `RSI`, `RDX`, `R10`, `R8`, `R9`.
-- **Clobbers**: `RCX`, `R11` and all argument registers (`RDI`, `RSI`, `RDX`, `R10`, `R8`, `R9`) are clobbered; inline-asm wrappers must declare them as outputs.
 - **String args**: Pass a pointer and length (e.g., `RDI=name_ptr, RSI=name_len`).
 - **Packed IP**: For `net_send_ping`, pack 4 bytes of IPv4 into a single `u32` (e.g., `0x0202000A` for `10.0.2.2`).
 - **Task IDs**: Returned by `add_task`, `exec`, `exec2`. Use with `wait_task`, `get_task_status`, or `get_task_exit_code`.

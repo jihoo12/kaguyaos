@@ -1,0 +1,41 @@
+import paging
+import task
+
+fn accessible(address: u64, length: u64, writing: bool) -> bool {
+    if length == 0 { return true }
+    if address == 0 || address >= 0x800000000000 || length > 0x800000000000 - address { return false }
+    let Some(owner) = task.current_space() else { return false }
+    let root = owner.root() as *u64
+    if writing { paging.user_writable(root, address, length) }
+    else { paging.jihoo_range_mapped(root, address, length, true) }
+}
+
+pub fn readable(address: u64, length: u64) -> bool { accessible(address, length, false) }
+pub fn writable(address: u64, length: u64) -> bool { accessible(address, length, true) }
+
+pub fn errno(result: i64) -> i64 {
+    if result >= 0 { return result }
+    match result {
+        -2 => -22  // EINVAL
+        -5 => -28  // ENOSPC
+        -6 => -2   // ENOENT
+        -7 => -9   // EBADF
+        -8 => -24  // EMFILE
+        -9 => -32  // EPIPE
+        -10 => -98
+        -11 => -110
+        -12 => -101
+        -13 => -107
+        -14 => -111
+        -15 => -104
+        -16 => -8
+        -17 => -27
+        -18 => -17
+        -19 => -21
+        -20 => -20 // ENOTDIR
+        -21 => -39 // ENOTEMPTY
+        -22 => -36 // ENAMETOOLONG
+        -23 => -16 // EBUSY
+        _ => -5    // EIO
+    }
+}

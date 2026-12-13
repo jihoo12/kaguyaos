@@ -1,18 +1,22 @@
+import user_layout as layout
 import address_space as raw
 import sync
+import linux_vm
 
 extern fn kaguya_runtime_alloc(size: u64, alignment: u64) -> *u8
 extern fn kaguya_runtime_free(pointer: *u8)
 
-pub const USER_START: u64 = 0x400000000000
-pub const USER_END: u64 = 0x800000000000
-pub const HEAP_START: u64 = 0x700000000000
-pub const STACK_TOP: u64 = 0x7fffffff0000
+pub const USER_START: u64 = layout.USER_START
+pub const USER_END: u64 = layout.USER_END
+pub const HEAP_START: u64 = layout.HEAP_START
+pub const STACK_TOP: u64 = layout.STACK_TOP
 
 struct Shared {
     references: u64
     root: u64
     heap_end: u64
+    stack_bottom: u64
+    linux: bool
     lock: u8
 }
 
@@ -30,12 +34,57 @@ impl AddressSpace {
                 raw.jihoo_space_destroy(root)
                 return None
             }
-            *shared = Shared { references: 1, root: root, heap_end: HEAP_START, lock: 0 }
+            *shared = Shared { references: 1, root, heap_end: HEAP_START,
+                               stack_bottom: STACK_TOP - layout.LINUX_STACK_INITIAL, linux: false, lock: 0 }
             Some(AddressSpace { shared: shared })
         }
     }
 
     pub fn root(self) -> u64 { unsafe { self.shared.root } }
+
+    pub fn is_linux(self) -> bool { unsafe { self.shared.linux } }
+
+    // Only a user data fault just below the active Linux stack can grow it.
+    // Leave all protection faults and instruction fetches to the usual handler.
+    pub fn grow_stack(self, address: u64, rsp: u64, error: u64) -> bool {
+        if !self.is_linux() || error & !2 != 4 { return false }
+        let floor = STACK_TOP - layout.LINUX_STACK_LIMIT
+        if rsp < floor || rsp >= STACK_TOP || address < floor || address >= STACK_TOP { return false }
+        if address + 128 < rsp { return false }
+        let target = address & !4095
+        // There is only one task in a Linux process. On failure its normal
+        // exit path reclaims all pages, including a partially extended stack.
+        unsafe {
+            if target >= self.shared.stack_bottom { return false }
+            while self.shared.stack_bottom > target {
+                let next = self.shared.stack_bottom - 4096
+                if self.map_page(next, true, false) == 0 { return false }
+                self.shared.stack_bottom = next
+            }
+        }
+        true
+    }
+
+    pub fn linux_brk(self, requested: u64) -> u64 {
+        unsafe {
+            let saved = sync.jihoo_lock_acquire(&self.shared.lock)
+            let end = linux_vm.brk(self.shared.root, self.shared.heap_end, requested)
+            self.shared.heap_end = end
+            sync.jihoo_lock_release(&self.shared.lock, saved & 0x200 != 0)
+            end
+        }
+    }
+
+    // Only the loader uses this API, before the space is published to a task.
+    pub fn map_linux_page(self, address: u64, writable: bool, executable: bool) -> u64 {
+        if writable && executable { return 0 }
+        unsafe { self.shared.linux = true }
+        if address >= USER_START { return self.map_page(address, writable, executable) }
+        var flags: u64 = 5
+        if writable { flags |= 2 }
+        if !executable { flags |= 0x8000000000000000 }
+        raw.low_page(self.root(), address, flags)
+    }
 
     pub fn map_page(self, address: u64, writable: bool, executable: bool) -> u64 {
         if address < USER_START || address >= USER_END || address & 4095 != 0 { return 0 }

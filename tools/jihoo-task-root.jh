@@ -1,4 +1,10 @@
 import task
+import space
+import file_table
+import filesystem
+import fat
+import kernel_sync
+import shared
 
 extern fn kaguya_kernel_panic(message: *u8, length: u64) -> never
 
@@ -10,8 +16,24 @@ fn on_panic(message: str) -> never {
 export fn jihoo_task_init() { task.init(); task.enter_idle() }
 export fn jihoo_task_add(entry: u64, bottom: u64, bytes: u64) -> u64 { task.add_kernel(entry, bottom, bytes) }
 export fn jihoo_task_schedule() { task.schedule() }
+export fn jihoo_task_current() -> u64 { task.current_id() }
 export fn jihoo_task_status(id: u64) -> u64 { task.status(id) }
 export fn jihoo_task_exit(code: u64) -> never { task.exit(code) }
 export fn jihoo_task_wait(id: u64) -> u64 { task.wait_task(id) }
 export fn jihoo_task_sleep(milliseconds: u64) { task.sleep(milliseconds) }
 export fn jihoo_task_code(id: u64) -> u64 { task.exit_code(id) }
+export fn jihoo_task_foreground() -> bool { task.foreground_linux() }
+export fn jihoo_task_interrupted() -> bool { task.interrupted() }
+export fn jihoo_task_interrupt() { task.interrupt_linux_siblings() }
+
+export fn test_no_io(context: *u8, block: u64, count: u32, data: *u8) -> i32 { panic("unexpected disk access") }
+
+export fn jihoo_task_user(kernel: u64, role: u64, linux: bool) -> u64 {
+    let owner = space.AddressSpace.new(kernel).unwrap()
+    if linux { assert(owner.map_linux_page(space.USER_START, true, false) != 0, "Linux test mapping") }
+    let volume = unsafe { filesystem.Volume.new(fat.DataIo {
+        context: null, read: test_no_io, write: test_no_io, clusters: 16
+    }) }
+    let files = file_table.FileTable.with_console(shared.Shared.new(kernel_sync.Spinlock.new(volume)))
+    task.add_user(0, 0, role, 0, owner, files)
+}

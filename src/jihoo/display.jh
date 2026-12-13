@@ -1,4 +1,5 @@
 import boot_display
+import console
 import framebuffer
 import scanout
 
@@ -57,20 +58,67 @@ pub fn present() {
     }
 }
 
+const TITLE: u32 = 0x162b40
+
+fn label(bar: *console.Console, column: u64, text: str, color: u32) {
+    for i in 0..text.len {
+        console.jihoo_console_cell(bar, 0, column + i as u64, text[i] as u32, color, TITLE)
+    }
+}
+
+fn title(x: u64, y: u64, width: u64) {
+    var bar = unsafe { zeroed(console.Console) }
+    unsafe {
+        console.jihoo_console_init(&bar, &SURFACE, 1)
+        console.jihoo_console_viewport(&bar, x, y, width, 16)
+        // A crescent cut from two offset circles.
+        for dy in 0..16 {
+            for dx in 0..16 {
+                let a = dx * 2 - 15
+                let b = dy * 2 - 15
+                if a * a + b * b <= 225 && (a - 6) * (a - 6) + (b + 5) * (b + 5) > 169 {
+                    framebuffer.jihoo_put_pixel(&SURFACE, x + dx as u64, y + dy as u64, 0xffd18a)
+                }
+            }
+        }
+    }
+    label(&bar, 3, "kaguyaOS", 0xf0f6ff)
+    label(&bar, 12, "/", 0x6986a3)
+    label(&bar, 14, "Terminal", 0xc6d9eb)
+    let provider = backend()
+    let column = width / 8 - provider.len as u64
+    if column >= 32 { label(&bar, column - 8, "Display", 0x99b4cd) }
+    label(&bar, column, provider, 0x68dfc4)
+}
+
 pub fn desktop() -> (u64, u64, u64, u64) {
     unsafe {
-        let width = min(if SURFACE.width > 128 { SURFACE.width - 128 } else { 0 }, 720)
-        let height = min(if SURFACE.height > 128 { SURFACE.height - 128 } else { 0 }, 440)
-        let x = (SURFACE.width - width) / 2; let y = (SURFACE.height - height) / 2
-        framebuffer.jihoo_fill_rect(&SURFACE, 0, 0, SURFACE.width, SURFACE.height, 0x2b2f36)
-        framebuffer.jihoo_fill_rect(&SURFACE, x, y, width, height, 0x1a1a1a)
-        if width > 4 && height > 4 { framebuffer.jihoo_fill_rect(&SURFACE, x + 2, y + 2, width - 4, height - 4, 0xe8e8e8) }
-        if width > 4 && height > 34 { framebuffer.jihoo_fill_rect(&SURFACE, x + 2, y + 2, width - 4, 32, 0x4b6eaf) }
-        let client_w = if width > 16 { width - 16 } else { 0 }
-        let client_h = if height > 50 { height - 50 } else { 0 }
-        framebuffer.jihoo_fill_rect(&SURFACE, x + 8, y + 42, client_w, client_h, 0)
-        if width >= 48 { framebuffer.jihoo_fill_rect(&SURFACE, x + width - 30, y + 10, 14, 14, 0xffffff) }
-        mark(0, 0, SURFACE.width, SURFACE.height)
-        (x + 8, y + 42, client_w, client_h)
+        let w = SURFACE.width
+        let h = SURFACE.height
+        mark(0, 0, w, h)
+        // Keep at least 40 columns and six rows on a small display.
+        if w < 384 || h < 192 {
+            framebuffer.jihoo_fill_rect(&SURFACE, 0, 0, w, h, 0)
+            if w < 320 || h < 96 { return (0, 0, 0, 0) }
+            return (0, 0, w / 8 * 8, h / 16 * 16)
+        }
+        let client_w = min((w - 64) / 8, 120) * 8
+        let client_h = min((h - 96) / 16, 38) * 16
+        let width = client_w + 32
+        let height = client_h + 64
+        let x = (w - width) / 2
+        let y = (h - height) / 2
+        for row in 0..h {
+            let r = 32 - row * 21 / h
+            let g = 57 - row * 37 / h
+            let b = 82 - row * 48 / h
+            framebuffer.jihoo_fill_rect(&SURFACE, 0, row, w, 1, ((r << 16) | (g << 8) | b) as u32)
+        }
+        framebuffer.jihoo_fill_rect(&SURFACE, x + 4, y + 6, width, height, 0x080f19)
+        framebuffer.jihoo_fill_rect(&SURFACE, x, y, width, height, 0x506a85)
+        framebuffer.jihoo_fill_rect(&SURFACE, x + 1, y + 1, width - 2, 36, TITLE)
+        framebuffer.jihoo_fill_rect(&SURFACE, x + 1, y + 38, width - 2, height - 39, 0)
+        title(x + 16, y + 11, client_w)
+        (x + 16, y + 50, client_w, client_h)
     }
 }

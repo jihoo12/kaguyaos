@@ -1,0 +1,7 @@
+import std.env
+
+fn main() {
+    let args = env.args()
+    let name = if args.len() > 1 { args[1] } else { "kaguyaOS" }
+    println("Hello, " + name + "!")
+}

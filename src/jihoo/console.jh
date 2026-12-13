@@ -4,6 +4,7 @@ import font.basic
 pub struct Console {
     pub surface: framebuffer.Framebuffer
     pub format: u32
+    wrapped: u32
     pub origin_x: u64
     pub origin_y: u64
     pub width: u64
@@ -23,6 +24,7 @@ pub export fn jihoo_console_init(console: *Console, surface: *framebuffer.Frameb
     unsafe {
         console.surface = *surface
         console.format = format
+        console.wrapped = 0
         console.origin_x = 0
         console.origin_y = 0
         console.width = surface.width
@@ -39,6 +41,7 @@ pub export fn jihoo_console_viewport(console: *Console, x: u64, y: u64, width: u
         console.origin_y = y
         console.width = min(width, console.surface.width - x)
         console.height = min(height, console.surface.height - y)
+        console.wrapped = 0
         console.x = 0
         console.y = 0
     }
@@ -48,6 +51,7 @@ pub export fn jihoo_console_clear(console: *Console, color: u32) {
     unsafe {
         framebuffer.jihoo_fill_rect(&console.surface, console.origin_x, console.origin_y,
                                     console.width, console.height, native_color(console.format, color))
+        console.wrapped = 0
         console.x = 0
         console.y = 0
     }
@@ -59,47 +63,208 @@ pub export fn jihoo_console_cell(console: *Console, row: u64, column: u64,
         if row >= console.height / 16 || column >= console.width / 8 || character >= 128 { return }
         let x = console.origin_x + column * 8
         let y = console.origin_y + row * 16
-        let fg = native_color(console.format, foreground)
         let bg = native_color(console.format, background)
-        for dy in 0..8 {
-            let bits = basic.GLYPHS[character as i64 * 8 + dy]
+        if character == ' ' as u32 || foreground == background {
+            framebuffer.jihoo_fill_rect(&console.surface, x, y, 8, 16, bg)
+            return
+        }
+        let fg = native_color(console.format, foreground)
+        let stride = console.surface.stride as i64
+        let start = console.surface.base + (y * console.surface.stride + x) as i64
+        // Center the 8-row bitmap on 12 scanlines. Two blank lines on each
+        // edge keep descenders clear of the underline and the following row.
+        for dy in 0..16 {
+            let bits = if dy < 2 || dy >= 14 { 0 as u8 }
+                       else { basic.GLYPHS[character as i64 * 8 + (dy - 2) * 2 / 3] }
+            let line = start + dy * stride
             for dx in 0..8 {
-                let color = if (bits >> dx) & 1 != 0 { fg } else { bg }
-                framebuffer.jihoo_put_pixel(&console.surface, x + dx as u64, y + dy as u64, color)
+                write_volatile(line + dx, if (bits >> dx) & 1 != 0 { fg } else { bg })
+            }
+        }
+    }
+}
+
+// Copy one scanline at a time, leaving the window frame and stride padding alone.
+unsafe fn scroll(console: *Console, rows: u64) {
+    let height = console.height / 16 * 16
+    let shift = rows * 16
+    let stride = console.surface.stride
+    let start = console.surface.base + (console.origin_y * stride + console.origin_x) as i64
+    let bytes = (console.width * 4) as i64
+    var y: u64 = 0
+    while y < height - shift {
+        let dest = start + (y * stride) as i64
+        mem_copy(dest as *u8, (dest + (shift * stride) as i64) as *u8, bytes)
+        y += 1
+    }
+    while y < height {
+        mem_fill((start + (y * stride) as i64) as *u8, 0, bytes)
+        y += 1
+    }
+}
+
+// Keep ASCII cells, including the live rows, in a fixed ring. Scrolling the
+// viewport never changes the live cursor or copies a whole framebuffer.
+const LINES: u64 = 512
+const COLS: u64 = 512
+pub struct Scrollback {
+    data: [u8; 512 * 512]
+    top: u64
+    available: u64
+    pub offset: u64
+    rows: u64
+    cols: u64
+}
+
+impl Scrollback {
+    pub fn reset(inout self, screen: *Console) {
+        self.top = 0
+        self.available = 0
+        self.offset = 0
+        unsafe {
+            self.rows = screen.height / 16
+            self.cols = screen.width / 8
+            if self.rows < 3 || self.rows >= LINES || self.cols == 0 || self.cols > COLS {
+                self.rows = 0
+                return
+            }
+            mem_fill(&self.data[0], 0, (self.cols * self.rows) as i64)
+        }
+    }
+
+    fn advance(inout self, count: u64) {
+        if self.rows == 0 { return }
+        for i in 0..count as i64 {
+            let row = (self.top + self.rows + i as u64) % LINES
+            unsafe { mem_fill(&self.data[(row * self.cols) as i64], 0, self.cols as i64) }
+        }
+        self.top = (self.top + count) % LINES
+        self.available = min(self.available + count, LINES - self.rows)
+    }
+
+    fn record(inout self, row: u64, col: u64, byte: u8) {
+        if row >= self.rows || col >= self.cols { return }
+        self.data[((self.top + row) % LINES * self.cols + col) as i64] = byte
+    }
+
+    // 0 follows current output, 1 pages up and 2 pages down.
+    pub fn page(inout self, screen: *Console, action: u64) -> bool {
+        if self.rows == 0 { return false }
+        let step = self.rows - 2
+        let next = match action {
+            0 => 0 as u64
+            1 => min(self.available, self.offset + step)
+            2 => self.offset - min(step, self.offset)
+            _ => return false
+        }
+        if next == self.offset { return false }
+        self.offset = next
+        let hint = "  Scrollback    PgUp / PgDn    Type to return"
+        for y in 0..self.rows as i64 {
+            let row = (self.top + LINES + y as u64 - next) % LINES
+            let footer = next != 0 && y == self.rows as i64 - 1
+            for x in 0..self.cols as i64 {
+                if footer {
+                    let byte = if x < hint.len { hint[x] } else { ' ' }
+                    jihoo_console_cell(screen, y as u64, x as u64, byte as u32, 0x67daca, 0x162e46)
+                } else {
+                    let byte = self.data[(row * self.cols) as i64 + x]
+                    jihoo_console_cell(screen, y as u64, x as u64, if byte == 0 { 32 } else { byte as u32 }, 0xffffff, 0)
+                }
+            }
+        }
+        true
+    }
+}
+
+struct Rows { top: u64, bottom: u64, history: *Scrollback }
+
+unsafe fn next_line(console: *Console, wrap: bool, tail: *u8, length: u64, inout changed: Rows) {
+    let rows = console.height / 16
+    console.x = 0
+    if console.y / 16 + 1 < rows {
+        console.y += 16
+        changed.bottom = max(changed.bottom, console.y + 16)
+    } else {
+        // Reserve space for upcoming newlines in the same write. Do not
+        // scroll ahead of backspace, which may move to an earlier row.
+        var lines: u64 = 1
+        var i: u64 = 0
+        while i < min(length, 1024) && lines < rows {
+            let byte = tail[i as i64]
+            if byte == 8 { break }
+            if byte == '\n' { lines += 1 }
+            i += 1
+        }
+        scroll(console, lines)
+        if changed.history != null { changed.history.advance(lines) }
+        console.y = (rows - lines) * 16
+        changed.top = 0
+        changed.bottom = rows * 16
+    }
+    console.wrapped = if wrap { min(console.wrapped as u64 + 1, console.y / 16) as u32 } else { 0 }
+}
+
+// Invert the last two scanlines so toggling twice restores the background.
+pub export fn jihoo_console_toggle_cursor(console: *Console) {
+    unsafe {
+        if console.width < 8 || console.height < 16 || console.y > console.height - 16 { return }
+        let x = console.origin_x + min(console.x, (console.width / 8 - 1) * 8)
+        let y = console.origin_y + console.y + 14
+        for dy in 0..2 {
+            let start = console.surface.base + ((y + dy as u64) * console.surface.stride + x) as i64
+            for dx in 0..8 {
+                let pixel = start + dx
+                write_volatile(pixel, read_volatile(pixel) ^ 0xffffff)
             }
         }
     }
 }
 
 pub export fn jihoo_console_byte(console: *Console, byte: u8) {
-    unsafe {
-        if byte == 10 {
-            console.x = 0
-            console.y += 16
-            return
-        }
-        if byte == 8 {
-            if console.x >= 8 { console.x -= 8 }
-            return
-        }
-        if byte >= 128 || console.width < 8 || console.height < 16 { return }
-        if console.x > console.width - 8 {
-            console.x = 0
-            console.y += 16
-        }
-        if console.y > console.height - 16 { jihoo_console_clear(console, 0) }
-        jihoo_console_cell(console, console.y / 16, console.x / 8, byte as u32, 0xffffff, 0)
-        console.x += 8
-    }
+    jihoo_console_write(console, &byte, 1)
 }
 
 pub export fn jihoo_console_write(console: *Console, bytes: *u8, length: u64) {
+    write_rows(console, bytes, length)
+}
+
+// Return the viewport-relative pixel offset and height, including both cursor rows.
+pub fn write_rows(console: *Console, bytes: *u8, length: u64) -> (u64, u64) {
+    write_tracked(console, bytes, length, null)
+}
+
+pub fn write_tracked(console: *Console, bytes: *u8, length: u64, history: *Scrollback) -> (u64, u64) {
     unsafe {
+        if length == 0 || console.width < 8 || console.height < 16 { return (0, 0) }
+        var changed = Rows { top: console.y, bottom: console.y + 16, history }
         var i: u64 = 0
         while i < length {
-            jihoo_console_byte(console, bytes[i as i64])
+            let byte = bytes[i as i64]
             i += 1
+            if byte == '\n' { next_line(console, false, bytes + i as i64, length - i, &changed); continue }
+            if byte == '\r' { console.x = 0; console.wrapped = 0; continue }
+            if byte == 8 {
+                if console.x >= 8 { console.x -= 8 }
+                else if console.wrapped != 0 {
+                    console.wrapped -= 1
+                    console.y -= 16
+                    console.x = (console.width / 8 - 1) * 8
+                    changed.top = min(changed.top, console.y)
+                }
+                continue
+            }
+            if byte != '\t' && (byte < 32 || byte >= 127) { continue }
+            if console.x > console.width - 8 { next_line(console, true, bytes + i as i64, length - i, &changed) }
+            if byte == '\t' {
+                console.x = min((console.x / 64 + 1) * 64, console.width / 8 * 8)
+                continue
+            }
+            if history != null { history.record(console.y / 16, console.x / 8, byte) }
+            jihoo_console_cell(console, console.y / 16, console.x / 8, byte as u32, 0xffffff, 0)
+            console.x += 8
         }
+        (changed.top, changed.bottom - changed.top)
     }
 }
 

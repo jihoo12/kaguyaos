@@ -1,0 +1,31 @@
+// Test the production user-memory checks with one read-only page, one
+// read/write page and one supervisor-only page around host-owned buffers.
+import paging
+
+static TABLES: [u8; 12 * 4096] = zeroed([u8; 12 * 4096])
+static NEXT: i64 = 0
+
+pub struct Space { base: u64 }
+impl Space { pub fn root(self) -> u64 { self.base } }
+
+pub fn current_space() -> Option(Space) {
+    unsafe { Some(Space { base: (&TABLES[0] as u64 + 4095) & !4095 }) }
+}
+
+fn allocate(context: *u8) -> u64 {
+    unsafe {
+        NEXT += 1
+        assert(NEXT < 11, "test page tables full")
+        current_space().unwrap().base + NEXT as u64 * 4096
+    }
+}
+
+export fn jihoo_test_user_pages(base: u64) {
+    let root = current_space().unwrap().root() as *u64
+    paging.jihoo_page_zero(root)
+    unsafe { NEXT = 0 }
+    for i, flags in [4 as u64, 6, 2] {
+        let address = base + i as u64 * 4096
+        assert(paging.jihoo_page_map(root, address, address, flags, null, allocate), "test page map failed")
+    }
+}

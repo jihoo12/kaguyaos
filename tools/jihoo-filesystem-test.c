@@ -14,6 +14,8 @@ extern int32_t jihoo_volume_check(void *);
 extern int32_t jihoo_volume_format(void *);
 extern int32_t jihoo_volume_create(void *, const void *, uint64_t, const void *, uint64_t);
 extern int32_t jihoo_volume_delete(void *, const void *, uint64_t);
+extern int32_t jihoo_volume_rename(void *, const void *, uint64_t, const void *, uint64_t, bool);
+extern int64_t jihoo_volume_read_into(void *, const void *, uint64_t, void *, uint64_t);
 extern int32_t jihoo_volume_open(void *, const void *, uint64_t, bool, bool, FileId *);
 extern int64_t jihoo_volume_read(void *, const FileId *, uint64_t, void *, uint64_t);
 extern int32_t jihoo_volume_write(void *, const FileId *, uint64_t, bool, const void *, uint64_t, uint64_t *, uint64_t *);
@@ -90,6 +92,18 @@ int main(void) {
     assert(create_file(v, "", input, 1) == -2);
     assert(create_file(v, "1234567890123456789012", input, 1) == -2);
     assert(create_file(v, "alpha", input, 9000) == 0);
+    memset(output, 0xa5, sizeof(output));
+    assert(jihoo_volume_read_into(v, "missing", 7, output, sizeof(output)) == -6);
+    assert(jihoo_volume_read_into(v, "alpha", 5, output, 8999) == -17 && output[0] == 0xa5);
+    assert(jihoo_volume_read_into(v, "alpha", 5, output, 9000) == 9000 && output[9000] == 0xa5);
+    assert(memcmp(input, output, 9000) == 0);
+    // A short FAT chain must never launch a partially copied executable.
+    uint8_t *first_fat = d.data + 512 + 4;
+    uint8_t saved_fat[2];
+    memcpy(saved_fat, first_fat, 2);
+    memset(first_fat, 0xff, 2);
+    assert(jihoo_volume_read_into(v, "alpha", 5, output, 9000) == -3);
+    memcpy(first_fat, saved_fat, 2);
     assert(jihoo_volume_read_file(v, "alpha", 5, output, sizeof(output)) == 9000);
     assert(memcmp(input, output, 9000) == 0);
     assert(open_file(v, "alpha", false, false, &id) == 0);
@@ -115,6 +129,7 @@ int main(void) {
     assert(open_file(v, "alpha", false, false, &id) == 0);
     assert(open_file(v, "alpha", false, true, &truncated) == 0);
     assert(truncated.slot == id.slot && truncated.generation == id.generation && jihoo_volume_size(v, &id) == 0);
+    assert(jihoo_volume_read_into(v, "alpha", 5, NULL, 0) == 0);
     assert(jihoo_volume_delete(v, "alpha", 5) == 0 && jihoo_volume_size(v, &id) == -6);
     assert(jihoo_volume_delete(v, "alpha", 5) == -6);
     const char *unicode = "가나다라마바123";
@@ -138,6 +153,20 @@ int main(void) {
     assert(jihoo_volume_format(v) == 0 && jihoo_volume_size(v, &old) == -6);
     assert(create_file(v, "failure", input, 30) == 0);
     assert(open_file(v, "failure", false, false, &id) == 0);
+    assert(create_file(v, "target", input + 99, 10) == 0);
+    assert(open_file(v, "target", false, false, &old) == 0);
+    assert(jihoo_volume_rename(v, "failure", 7, "target", 6, true) == -18);
+    for (unsigned failure = 1; failure <= 2; failure++) {
+        d.fail_write = d.writes + failure;
+        assert(jihoo_volume_rename(v, "failure", 7, "target", 6, false) == -3);
+        d.fail_write = UINT64_MAX;
+        assert(jihoo_volume_size(v, &id) == 30 && jihoo_volume_size(v, &old) == 10);
+        assert(jihoo_volume_read_into(v, "failure", 7, output, 30) == 30 && memcmp(output, input, 30) == 0);
+        assert(jihoo_volume_read_into(v, "target", 6, output, 10) == 10 && memcmp(output, input + 99, 10) == 0);
+    }
+    assert(jihoo_volume_rename(v, "failure", 7, "target", 6, false) == 0);
+    assert(jihoo_volume_size(v, &old) == -6 && jihoo_volume_size(v, &id) == 30);
+    assert(jihoo_volume_read_into(v, "target", 6, output, 30) == 30 && memcmp(output, input, 30) == 0);
     d.fail_read = d.reads + 1;
     memset(output, 0xa5, sizeof(output));
     assert(jihoo_volume_read(v, &id, 0, output, 20) == -3 && output[0] == 0xa5);
@@ -159,7 +188,25 @@ int main(void) {
     assert(jihoo_volume_write(v, &id, 0, false, input, 20000, &used, &written) == 0 && used == 0 && written == 16384);
     assert(jihoo_volume_size(v, &id) == 16384);
     assert(jihoo_volume_write(v, &id, 0, true, input, 1, &used, &written) == -5);
+    assert(create_file(v, "small", input+1, 8) == -5);
     assert(jihoo_volume_read_file(v, "small", 5, output, sizeof(output)) == 16384 && memcmp(input, output, 16384) == 0);
+    assert(create_file(v, "small", NULL, 0) == 0);
+    assert(jihoo_volume_size(v, &id) == -6);
+    assert(create_file(v, "small", "old", 3) == 0);
+    // Three spare clusters. Every injected allocation, link, data or
+    // directory write failure must leave the original chain available.
+    for (unsigned failure = 1; failure <= 9; failure++) {
+        uint8_t fat[512];
+        memcpy(fat, d.data + 512, sizeof(fat));
+        d.fail_write = d.writes + failure;
+        assert(create_file(v, "small", input, 9000) == -3);
+        d.fail_write = UINT64_MAX;
+        assert(jihoo_volume_read_into(v, "small", 5, output, 3) == 3);
+        assert(memcmp(output, "old", 3) == 0);
+        assert(memcmp(fat, d.data + 512, sizeof(fat)) == 0);
+    }
+    assert(create_file(v, "small", input, 9000) == 0);
+    assert(jihoo_volume_read_into(v, "small", 5, output, 9000) == 9000 && memcmp(input, output, 9000) == 0);
     jihoo_volume_close(v);
     free(d.data);
     assert(allocations == 0);

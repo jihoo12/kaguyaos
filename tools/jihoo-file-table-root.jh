@@ -3,6 +3,7 @@ import filesystem
 import fat
 import shared
 import kernel_sync
+import linux_fs
 import std.mem
 
 extern fn kaguya_kernel_panic(message: *u8, length: u64) -> never
@@ -13,6 +14,10 @@ fn on_panic(message: str) -> never {
 }
 
 type Table = shared.Shared(file_table.FileTable)
+
+export fn jihoo_linux_fs(owner: *Table, id: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> i64 {
+    unsafe { linux_fs.dispatch(id, a, b, c, d, e, 0, *owner) }
+}
 
 export fn jihoo_table_new(context: *u8, sectors: u64,
                           read_callback: fnptr(*u8, u64, u32, *u8) -> i32,
@@ -36,6 +41,24 @@ export fn jihoo_table_clone(owner: *Table) -> *Table {
         let copy = mem.alloc(Table, 1)
         write(copy, (*owner).clone())
         copy
+    }
+}
+
+export fn jihoo_table_inherit_console(owner: *Table) -> *Table {
+    unsafe {
+        let copy = mem.alloc(Table, 1)
+        write(copy, (*owner).inherit_console())
+        copy
+    }
+}
+
+export fn jihoo_table_chdir(owner: *Table, name: *u8, length: u64) -> i32 {
+    unsafe {
+        let path = match (*owner).native_path(make_str(name, length as i64)) {
+            Ok(value) => value
+            Err(code) => return code
+        }
+        match (*owner).chdir(path.as_str()) { Ok(()) => 0, Err(code) => code }
     }
 }
 

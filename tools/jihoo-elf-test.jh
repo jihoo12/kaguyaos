@@ -1,0 +1,257 @@
+import elf
+import elf_header
+import space
+import user_layout as layout
+import std.env
+import std.fs
+import std.libc
+
+const NX: u64 = 1 << 63
+const MASK: u64 = 0x000ffffffffff000
+const PERMISSIONS: u64 = NX | 7
+const CODE: i64 = 64
+const DATA: i64 = 120
+const DYNAMIC: i64 = 176
+static FRAMES: i64 = 0
+static BUDGET: i64 = -1
+static HEAP: i64 = 0
+static ENTROPY: bool = true
+
+extern fn aligned_alloc(alignment: i64, size: i64) -> *u8
+
+export fn jihoo_irq_save() -> u64 { 0 }
+export fn jihoo_irq_enable() { panic("unexpected interrupt enable") }
+export fn jihoo_pause() {}
+export fn kaguya_alloc_frame() -> u64 {
+    unsafe {
+        if BUDGET == 0 { return 0 }
+        if BUDGET > 0 { BUDGET -= 1 }
+        let pointer = aligned_alloc(4096, 4096)
+        assert(pointer != null, "host frame allocation failed")
+        mem_fill(pointer, 0, 4096)
+        FRAMES += 1
+        pointer as u64
+    }
+}
+
+export fn kaguya_free_frame(address: u64) {
+    unsafe {
+        assert(address != 0 && address & 4095 == 0 && FRAMES > 0, "bad frame release")
+        libc.free(address as *u8)
+        FRAMES -= 1
+    }
+}
+
+export fn kaguya_runtime_alloc(size: u64, alignment: u64) -> *u8 {
+    assert(alignment <= 16, "bad heap alignment")
+    unsafe { HEAP += 1; libc.malloc(size as i64) }
+}
+
+export fn kaguya_runtime_free(pointer: *u8) {
+    unsafe { HEAP -= 1; libc.free(pointer) }
+}
+
+export fn kaguya_random(output: *u8, length: u64) -> bool {
+    assert(length == 16, "bad AT_RANDOM size")
+    unsafe {
+        if !ENTROPY { return false }
+        for i in 0..16 { output[i] = (i + 17) as u8 }
+    }
+    true
+}
+
+fn clean() {
+    unsafe { assert(FRAMES == 1 && HEAP == 0, "ELF load leaked memory") }
+}
+
+fn leaf(root: u64, address: u64) -> u64 {
+    var entry = root
+    for shift in [39, 30, 21, 12] {
+        let index = ((address >> shift) & 511) as i64
+        entry = unsafe { ((entry & MASK) as *u64)[index] }
+        if entry & 1 == 0 { return 0 }
+        assert(entry & 4 != 0, "kernel-only page in ELF mapping")
+    }
+    entry
+}
+
+fn physical(root: u64, address: u64) -> *u8 {
+    let frame = leaf(root, address) & MASK
+    assert(frame != 0, "missing ELF page")
+    (frame + (address & 4095)) as *u8
+}
+
+fn check_string(root: u64, address: u64, expected: str) {
+    let bytes = physical(root, address)
+    unsafe {
+        assert(make_str(bytes, expected.len) == expected && bytes[expected.len] == 0, "bad stack string")
+    }
+}
+
+fn put(inout data: Vec(u8), offset: i64, size: i64, value: u64) {
+    for i in 0..size { data[offset + i] = (value >> (i * 8)) as u8 }
+}
+
+fn fixture(base: u64) -> Vec(u8) {
+    var file = Vec(u8).filled(0x2020, 0)
+    put(&file, 0, 8, 0x00010102464c457f)
+    put(&file, 16, 2, if base == 0 { 3 } else { 2 })
+    put(&file, 18, 2, 62)
+    put(&file, 20, 4, 1)
+    put(&file, 24, 8, base + 256)
+    put(&file, 32, 8, 64)
+    put(&file, 52, 2, 64)
+    put(&file, 54, 2, 56)
+    put(&file, 56, 2, 3)
+    put(&file, CODE, 4, 1)
+    put(&file, CODE + 4, 4, 5)
+    put(&file, CODE + 16, 8, base)
+    put(&file, CODE + 32, 8, 512)
+    put(&file, CODE + 40, 8, 4096)
+    put(&file, CODE + 48, 8, 4096)
+    file[256] = 0xcc
+    // File data crosses a page boundary. The BSS ends in a third page.
+    put(&file, DATA, 4, 1)
+    put(&file, DATA + 4, 4, 6)
+    put(&file, DATA + 8, 8, 0x1ff5)
+    put(&file, DATA + 16, 8, base + 0x2ff5)
+    put(&file, DATA + 32, 8, 24)
+    put(&file, DATA + 40, 8, 8192)
+    put(&file, DATA + 48, 8, 4096)
+    for i in 0..32 { file[0x1ff5 + i] = (i + 1) as u8 }
+    put(&file, DYNAMIC, 4, 2)
+    put(&file, DYNAMIC + 8, 8, 288)
+    put(&file, DYNAMIC + 16, 8, base + 288)
+    put(&file, DYNAMIC + 32, 8, 32)
+    put(&file, DYNAMIC + 40, 8, 32)
+    put(&file, 288, 8, 7)
+    file
+}
+
+fn accepted(kernel: u64, base: u64, args: str, expected: [str]) {
+    let file = fixture(base)
+    let process = space.AddressSpace.new(kernel).unwrap()
+    let root = process.root()
+    let image = elf.load(&file[0], file.len() as u64, process, "app", args).unwrap()
+    let start = if base == 0 { space.USER_START } else { base }
+    assert(image.entry == start + 256 && image.stack & 15 == 0, "bad entry or stack alignment")
+    assert(image.argument_count == 0 && image.arguments == 0, "unexpected KEF arguments")
+    assert(process.is_linux(), "missing Linux personality")
+    assert(leaf(root, start) & PERMISSIONS == 5, "bad RX permissions")
+    assert(leaf(root, start + 4096) == 0, "gap between ELF segments mapped")
+    for i in 2..5 {
+        assert(leaf(root, start + i as u64 * 4096) & PERMISSIONS == (NX | 7), "bad RW permissions")
+    }
+    assert(leaf(root, image.stack) & PERMISSIONS == (NX | 7), "bad stack permissions")
+    let below = space.STACK_TOP - layout.LINUX_STACK_INITIAL - 4096
+    let guard = space.STACK_TOP - layout.LINUX_STACK_LIMIT - 1
+    assert(leaf(root, below) == 0, "stack mapped before first use")
+    assert(!process.grow_stack(guard, guard + 1, 6), "stack grew beyond its limit")
+    assert(!process.grow_stack(below, below + 129, 6), "grew below the red zone")
+    for code in [0, 2, 5, 7, 20] {
+        assert(!process.grow_stack(below, below, code as u64), "accepted a non-user or protection fault")
+    }
+    assert(process.grow_stack(below - 4096, below - 4096 + 128, 6), "multi-page Linux stack growth")
+    assert(leaf(root, below) & PERMISSIONS == (NX | 7), "bad grown stack permissions")
+    assert(!process.grow_stack(below, below, 6), "grew an already mapped page")
+    unsafe { BUDGET = 1 }
+    assert(!process.grow_stack(below - 12288, below - 12288, 4), "ignored stack frame exhaustion")
+    unsafe { BUDGET = -1 }
+    unsafe {
+        assert(*physical(root, image.entry) == 0xcc, "bad entry bytes")
+        for i in 0..24 {
+            assert(*physical(root, start + 0x2ff5 + i as u64) == (i + 1) as u8, "bad initial data")
+        }
+        for i in [0x2ff4, 0x300d, 0x3010, 0x4000, 0x4ff4] {
+            assert(*physical(root, start + i as u64) == 0, "bad padding or BSS")
+        }
+        let words = physical(root, image.stack) as *u64
+        assert(words[0] == expected.len as u64 + 1, "bad argc")
+        check_string(root, words[1], "app")
+        for i, value in expected { check_string(root, words[i + 2], value) }
+        var index = expected.len + 2
+        assert(words[index] == 0, "unterminated argv")
+        index += 1
+        check_string(root, words[index], "PATH=/")
+        check_string(root, words[index + 4], "JIHOO_PATH=/lib")
+        while index < 256 && words[index] != 0 { index += 1 }
+        index += 1
+        var aux: [u64; 32] = [0; 32]
+        while index < 256 && words[index] != 0 {
+            aux[words[index] as i64] = words[index + 1]
+            index += 2
+        }
+        assert(index < 256 && words[index + 1] == 0, "unterminated auxv")
+        assert(aux[3] == start + 64 && aux[4] == 56 && aux[5] == 3, "bad AT_PHDR")
+        assert(aux[6] == 4096 && aux[9] == image.entry, "bad AT_PAGESZ or AT_ENTRY")
+        check_string(root, aux[15], "x86_64")
+        check_string(root, aux[31], "app")
+        let random = physical(root, aux[25])
+        for i in 0..16 { assert(random[i] == (i + 17) as u8, "bad AT_RANDOM") }
+    }
+}
+
+fn reject(kernel: u64, file: Vec(u8), length: u64, args: str) {
+    let process = space.AddressSpace.new(kernel).unwrap()
+    assert(elf.load(&file[0], length, process, "bad", args).is_err(), "invalid ELF accepted")
+}
+
+fn rejected(kernel: u64) {
+    let original = fixture(0)
+    let length = original.len() as u64
+    assert(!elf_header.is_elf(null, 4) && !elf_header.is_elf(&original[0], 3), "short ELF magic accepted")
+    for size in [0 as u64, 3, 4, 63, 64, 231, 0x200c, 0xffffffffffffffff] {
+        reject(kernel, original, size, "")
+    }
+    for (offset, size, value) in [
+        (0, 1, 0 as u64), (4, 1, 1), (5, 1, 2), (6, 1, 0), (7, 1, 9),
+        (16, 2, 1), (18, 2, 183), (20, 4, 0), (24, 8, 0xffffffffffffffff),
+        (24, 8, 512), (24, 8, 0x2ff5), (32, 8, 0xffffffffffffffff),
+        (52, 2, 0), (54, 2, 0), (56, 2, 0), (56, 2, 65535),
+        (CODE + 4, 4, 7), (CODE + 8, 8, 4096), (CODE + 16, 8, 0x200000000000),
+        (DATA + 8, 8, 0xffffffffffffffff), (DATA + 16, 8, 0xff5),
+        (DATA + 16, 8, 0x2ff6), (DATA + 32, 8, 8193), (DATA + 40, 8, 0xffffffffffffffff),
+        (DATA + 40, 8, 64 * 1024 * 1024), (DATA + 48, 8, 24),
+        (DYNAMIC, 4, 3), (288, 8, 1), (304, 8, 1)
+    ] {
+        var file = original.clone()
+        put(&file, offset, size, value)
+        reject(kernel, file, length, "")
+    }
+    for base in [0x100000 as u64, 0x7ff000, 0x800000, 0x1000000, space.HEAP_START, space.STACK_TOP] {
+        reject(kernel, fixture(base), length, "")
+    }
+    reject(kernel, original, length, "a\0b")
+    reject(kernel, original, length, "x".repeat(2049).as_str())
+    reject(kernel, original, length, "\0".repeat(129).as_str())
+    unsafe { ENTROPY = false }
+    reject(kernel, original, length, "")
+    unsafe { ENTROPY = true }
+    clean()
+    for budget in [1, 2, 4, 7, 12, 128] {
+        unsafe { BUDGET = budget }
+        reject(kernel, original, length, "")
+        unsafe { BUDGET = -1 }
+        clean()
+    }
+}
+
+fn actual(kernel: u64, path: str) {
+    let file = fs.read_bytes(path).unwrap()
+    let process = space.AddressSpace.new(kernel).unwrap()
+    let image = elf.load(&file[0], file.len() as u64, process, "linux", "").unwrap()
+    assert(leaf(process.root(), image.entry) & PERMISSIONS == 5, "bad executable entry")
+}
+
+fn main() {
+    let kernel = kaguya_alloc_frame()
+    accepted(kernel, 0, " \tone  two \n", ["one", "two"])
+    accepted(kernel, 0x400000, "one two\0\0three\0", ["one two", "", "three"])
+    accepted(kernel, space.USER_START + 0x200000, "", [])
+    clean()
+    rejected(kernel)
+    let args = env.args()
+    for i in 1..args.len() { actual(kernel, args[i]); clean() }
+    kaguya_free_frame(kernel)
+    println("ELF: fixed/PIE images, page permissions, BSS, argv, auxv, rejection and OOM cleanup passed")
+}

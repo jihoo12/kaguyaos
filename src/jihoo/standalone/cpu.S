@@ -10,11 +10,51 @@ jihoo_load_gdt:
     movw $16, %ax
     movw %ax, %ds
     movw %ax, %es
+    movw %ax, %ss
+    xorw %ax, %ax
     movw %ax, %fs
     movw %ax, %gs
-    movw %ax, %ss
     movw $40, %ax
     ltr %ax
+    ret
+
+.globl jihoo_enable_fpu
+jihoo_enable_fpu:
+    # Enable x87 and SSE exceptions on both the BSP and the APs.
+    movq %cr0, %rax
+    andq $~0x0c, %rax         # EM, TS
+    orq $0x22, %rax           # MP, NE
+    movq %rax, %cr0
+    movq %cr4, %rax
+    andq $~0x40000, %rax      # FXSAVE does not preserve AVX. Clear OSXSAVE.
+    orq $0x600, %rax          # OSFXSR, OSXMMEXCPT
+    movq %rax, %cr4
+    fninit
+    ret
+
+.globl jihoo_has_rdrand
+jihoo_has_rdrand:
+    pushq %rbx
+    movl $1, %eax
+    cpuid
+    movl %ecx, %eax
+    shrl $30, %eax
+    andl $1, %eax
+    popq %rbx
+    ret
+
+.globl jihoo_rdrand
+jihoo_rdrand:
+    movl $10, %eax
+1:
+    rdrand %rdx
+    jc 2f
+    decl %eax
+    jnz 1b
+    ret
+2:
+    movq %rdx, (%rcx)
+    movl $1, %eax
     ret
 
 .globl jihoo_load_idt

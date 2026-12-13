@@ -1,0 +1,127 @@
+import user_layout as layout
+
+const PAGE: u64 = 4096
+const MAX_IMAGE: u64 = 64 * 1024 * 1024
+pub const FILE_LIMIT: u64 = 8 * 1024 * 1024
+const IMAGE_END: u64 = layout.MMAP_START
+pub const PHENT: u64 = 56
+pub const PT_LOAD: u64 = 1
+const PT_DYNAMIC: u64 = 2
+const PT_INTERP: u64 = 3
+const PT_GNU_STACK: u64 = 0x6474e551
+pub const PF_X: u64 = 1
+pub const PF_W: u64 = 2
+
+pub struct Image {
+    pub bias: u64
+    pub entry: u64
+    pub phoff: u64
+    pub phnum: u64
+    pub phdr: u64
+}
+
+pub fn is_elf(bytes: *u8, length: u64) -> bool {
+    unsafe {
+        bytes != null && length >= 4 && bytes[0] == 0x7f && bytes[1] == 'E' &&
+            bytes[2] == 'L' && bytes[3] == 'F'
+    }
+}
+
+pub fn field(data: [u8], offset: i64, size: i64) -> u64 {
+    var value: u64 = 0
+    for i in 0..size { value |= data[offset + i] as u64 << (i * 8) }
+    value
+}
+
+pub fn program(data: [u8], image: Image, index: i64) -> [u8] {
+    let start = image.phoff as i64 + index * PHENT as i64
+    data[start..start + PHENT as i64]
+}
+
+fn self_contained(data: [u8], offset: u64, size: u64) -> bool {
+    if size % 16 != 0 { return false }
+    for i in 0..(size / 16) as i64 {
+        let tag = field(data, offset as i64 + i * 16, 8)
+        if tag == 0 { return true }
+        if tag == 1 { return false } // DT_NEEDED
+    }
+    false
+}
+
+// Check all segments before allocating frames. The program header table must
+// itself be mapped so libc can inspect it through AT_PHDR, including PT_TLS.
+pub fn inspect(data: [u8]) -> Result(Image, str) {
+    if data.len < 64 || !is_elf(data.ptr, data.len as u64) { return Err("invalid ELF header") }
+    if data.len as u64 > FILE_LIMIT { return Err("ELF exceeds the 8 MiB file limit") }
+    let kind = field(data, 16, 2)
+    if data[4] != 2 || data[5] != 1 || data[6] != 1 || (data[7] != 0 && data[7] != 3) ||
+        (kind != 2 && kind != 3) || field(data, 18, 2) != 62 || field(data, 20, 4) != 1 ||
+        field(data, 52, 2) != 64 || field(data, 54, 2) != PHENT {
+        return Err("expected x86-64 ELF executable")
+    }
+    let length = data.len as u64
+    let phoff = field(data, 32, 8)
+    let phnum = field(data, 56, 2)
+    let table_size = PHENT * phnum
+    if phnum == 0 || table_size > 65536 || phoff < 64 || phoff > length || table_size > length - phoff {
+        return Err("invalid ELF program header table")
+    }
+    let bias: u64 = if kind == 3 { layout.USER_START } else { 0 }
+    let entry = field(data, 24, 8)
+    if entry >= IMAGE_END - bias { return Err("invalid ELF entry") }
+    var image = Image { bias, entry: entry + bias, phoff, phnum, phdr: 0 }
+    var previous_end: u64 = 0
+    var total: u64 = 0
+    var executable = false
+    var dynamic = false
+    for i in 0..phnum as i64 {
+        let header = program(data, image, i)
+        let tag = field(header, 0, 4)
+        let flags = field(header, 4, 4)
+        if tag == PT_INTERP { return Err("ELF needs a dynamic linker") }
+        if tag == PT_GNU_STACK && flags & PF_X != 0 { return Err("ELF needs an executable stack") }
+        if tag != PT_LOAD && tag != PT_DYNAMIC { continue }
+        let offset = field(header, 8, 8)
+        let virtual = field(header, 16, 8)
+        let filesz = field(header, 32, 8)
+        let memsz = field(header, 40, 8)
+        let alignment = field(header, 48, 8)
+        if offset > length || filesz > length - offset || filesz > memsz {
+            return Err("invalid ELF segment size")
+        }
+        if tag == PT_DYNAMIC {
+            if dynamic || !self_contained(data, offset, filesz) { return Err("invalid or non-static ELF dynamic table") }
+            dynamic = true
+            continue
+        }
+        if memsz == 0 { continue }
+        if virtual >= IMAGE_END - bias { return Err("invalid ELF address") }
+        let start = virtual + bias
+        if start < layout.USER_START {
+            if start < layout.LOW_START || start >= layout.LOW_END || memsz > layout.LOW_END - start {
+                return Err("ELF address outside low user range")
+            }
+        } else if memsz > IMAGE_END - start {
+            return Err("ELF address outside high user range")
+        }
+        if flags & (PF_X | PF_W) == (PF_X | PF_W) { return Err("writable executable ELF segment") }
+        if (start ^ offset) & (PAGE - 1) != 0 ||
+            (alignment > 1 && (alignment & (alignment - 1) != 0 || (start ^ offset) & (alignment - 1) != 0)) {
+            return Err("invalid ELF alignment")
+        }
+        let first = start & !(PAGE - 1)
+        let end = (start + memsz + PAGE - 1) & !(PAGE - 1)
+        if first < previous_end { return Err("overlapping or unsorted ELF pages") }
+        if end - first > MAX_IMAGE - total { return Err("ELF image too large") }
+        total += end - first
+        previous_end = end
+        if flags & PF_X != 0 && image.entry >= start && image.entry < start + filesz {
+            executable = true
+        }
+        if image.phdr == 0 && phoff >= offset && phoff + table_size <= offset + filesz {
+            image.phdr = start + (phoff - offset)
+        }
+    }
+    if !executable || image.phdr == 0 { return Err("ELF entry or program headers not mapped") }
+    Ok(image)
+}

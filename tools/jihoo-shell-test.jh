@@ -1,0 +1,439 @@
+import std.env
+import std.sys
+
+extern fn kaguya_main(args: *u8, count: i64) -> never
+export fn kaguya_rdtsc() -> u64 { 0 }
+
+// Drive the real init, ls and write programs. Record opens, spawnv argument bytes and stdio.
+struct Case { keys: String, calls: String, message: String }
+
+struct Shell {
+    cases: Vec(Case)
+    cwd: str
+    index: i64
+    position: i64
+    calls: String
+    output: String
+    fds: [bool; 32]
+    children: i64
+}
+
+static SHELL: *Shell = null
+
+fn filename(i: i64) -> String {
+    match i {
+        0 => "welcome.txt"
+        1 => "note-one"
+        2 => "note-two"
+        3 => "msg | cat"
+        4 => "src"
+        5 => "work notes"
+        255 => "busybox"
+        _ => "file" + i.to_string().as_str()
+    }
+}
+
+fn entry(base: i64, i: i64, name: str, size: u64, directory: bool) {
+    unsafe {
+        let record = (base + i * 64) as *u8
+        mem_copy(record, name.ptr, name.len)
+        record[47] = name.len as u8
+        *((record + 48) as *u64) = size
+        *((record + 56) as *u16) = if directory { 0xffff } else { 2 }
+    }
+}
+
+fn directory(path: str, base: i64, capacity: i64) -> i64 {
+    assert(capacity == 256 && base % 8 == 0, "directory layout")
+    match path {
+        "src" | "src/" | "/src/" | "./src/" => {
+            entry(base, 0, "main.jh", 51, false)
+            entry(base, 1, "part name.jh", 78, false)
+            entry(base, 2, "lib", 0, true)
+            return 3
+        }
+        "src/lib/" | "/src/lib/" => { entry(base, 0, "math.jh", 18, false); return 1 }
+        "work notes" | "work notes/" => { entry(base, 0, "first draft", 0, false); return 1 }
+        "empty" | "-dir" => return 0
+        "welcome.txt" => return -20
+        "" | "/" | "." | "./" | "src/lib/../../" => {}
+        _ => return -6
+    }
+    for i in 0..capacity {
+        let name = filename(i)
+        entry(base, i, name.as_str(), i as u64, i == 4 || i == 5)
+    }
+    capacity
+}
+
+fn check_listing(output: String) -> never {
+    let names_only = env.args()[1].starts_with("-1")
+    let skip = if names_only { 0 } else { 2 }
+    let lines = output.lines()
+    assert(lines.len() == skip + 256, "truncated directory listing")
+    for i in 0..256 {
+        let line = lines[skip + i]
+        let name = filename(i)
+        if i == 4 || i == 5 { assert(line == (name.as_str() + "/").as_str(), "missing directory suffix") }
+        else if names_only { assert(line == name.as_str(), "expected one name per line") }
+        else {
+            assert(line.starts_with(name.as_str()) && line[26..line.len] == i.to_string().as_str(), "name or size")
+        }
+    }
+    println("Jihoo ls: full directory listing passed")
+    sys.exit(0)
+}
+
+impl Shell {
+    fn chdir(inout self, path: str) -> i64 {
+        self.calls += "chdir("
+        self.calls += path
+        self.calls += ");"
+        match path {
+            "/" => self.cwd = "/"
+            "src" => self.cwd = "/src"
+            "/work notes" => self.cwd = "/work notes"
+            "/src//lib/." => self.cwd = "/src/lib"
+            "lib" => {
+                if self.cwd != "/src" { return -6 }
+                self.cwd = "/src/lib"
+            }
+            ".." => self.cwd = if self.cwd == "/src/lib" { "/src" } else { "/" }
+            "deep" => self.cwd = "/projects/long-directory-name/subdir"
+            "lost" => self.cwd = ""
+            "welcome.txt" => return -20
+            _ => return -6
+        }
+        0
+    }
+
+    fn test(inout self, keys: str, calls: str, message: str) {
+        self.cases.push(Case { keys: String.from(keys), calls: String.from(calls), message: String.from(message) })
+    }
+
+    fn key(inout self) -> u8 {
+        if self.position > self.cases[self.index].keys.len() {
+            let current = self.cases[self.index]
+            assert(self.calls == current.calls.as_str(), "unexpected shell calls for " + current.keys.as_str() + ": " + self.calls.as_str())
+            assert(self.output.contains(current.message.as_str()), "missing shell output: " + current.message.as_str())
+            assert(self.output.ends_with("kaguya> "), "missing prompt")
+            for fd in 3..32 { assert(!self.fds[fd], "leaked descriptor") }
+            assert(self.children == 0, "unwaited child")
+            self.calls.clear()
+            self.output.clear()
+            self.position = 0
+            self.index += 1
+            if self.index == self.cases.len() {
+                println("Jihoo shell: quoting, argv, pipes, redirection, cleanup, editing and history passed")
+                sys.exit(0)
+            }
+        }
+        let keys = self.cases[self.index].keys.as_str()
+        self.position += 1
+        if self.position > keys.len { '\n' } else { keys[self.position - 1] }
+    }
+
+    fn allocate(inout self) -> i64 {
+        for fd in 3..32 {
+            if !self.fds[fd] {
+                self.fds[fd] = true
+                return fd
+            }
+        }
+        panic("out of descriptors")
+    }
+
+    fn spawn(inout self, program: str, args: str, stdio: [i64; 3]) -> i64 {
+        for fd in stdio { assert(self.fds[fd], "closed descriptor passed to child") }
+        assert(stdio[2] == 2, "stderr redirected")
+        self.calls += program
+        self.calls += "("
+        self.calls += args
+        self.calls += ")"
+        self.calls += stdio[0].to_string().as_str()
+        self.calls += ">"
+        self.calls += stdio[1].to_string().as_str()
+        self.calls += ";"
+        if program == "missing" || program == "A" { return -6 }
+        if program == "dynamic" { return -16 }
+        self.children += 1
+        self.children
+    }
+}
+
+export fn kaguya_syscall(id: i64, a: i64, b: i64, c: i64, d: i64, e: i64) -> i64 {
+    unsafe {
+        inout shell = &*SHELL
+        if id == 49 {
+            assert(b > 0 && b <= 255 && c == 0 && d == 0 && e == 0, "chdir arguments")
+            return shell.chdir(make_str(a as *u8, b))
+        }
+        if id == 50 {
+            assert(a != 0 && b >= 255 && c == 0 && d == 0 && e == 0, "getcwd arguments")
+            if shell.cwd.len == 0 { return -6 }
+            mem_copy(a as *u8, shell.cwd.ptr, shell.cwd.len)
+            return shell.cwd.len
+        }
+        if id == 51 {
+            assert((a == 1 || a == 2) && b == 0 && c == 0 && d == 0 && e == 0, "scrollback arguments")
+            shell.calls += if a == 1 { "page-up;" } else { "page-down;" }
+            return 0
+        }
+        if id == 15 {
+            shell.calls += "delete("
+            shell.calls += make_str(a as *u8, b)
+            shell.calls += ");"
+            return 0
+        }
+        if id == 46 {
+            assert(b > 0 && b <= 255 && e == 0, "list_dir arguments")
+            let path = make_str(a as *u8, b)
+            if shell.cwd == "/src" {
+                if path == "." { return directory("src", c, d) }
+                if path == "lib/" { return directory("src/lib/", c, d) }
+                if path == "../" { return directory("/", c, d) }
+            }
+            if shell.cwd == "/src/lib" && path == "." { return directory("src/lib/", c, d) }
+            return directory(path, c, d)
+        }
+        if id == 47 || id == 48 {
+            assert(b > 0 && b <= 255 && c == 0 && d == 0 && e == 0, "directory arguments")
+            let path = make_str(a as *u8, b)
+            shell.calls += if id == 47 { "mkdir(" } else { "rmdir(" }
+            shell.calls += path
+            shell.calls += ");"
+            return match path {
+                "/" => -23
+                ".run000" => -18
+                "missing" | "missing/child" => -6
+                "welcome.txt/sub" => -20
+                "src" => if id == 47 { -18 } else { -21 }
+                _ => 0
+            }
+        }
+        if id == 45 {
+            let args = env.args()
+            assert(args.len() == 6 && shell.calls.is_empty() && e == 0, "unexpected save")
+            assert(make_str(a as *u8, b) == args[4] && make_str(c as *u8, d) == args[5], "wrong save target or data")
+            shell.calls += "save"
+            return if args[4] == "missing/file" { -6 } else { 0 }
+        }
+        if id == 5 {
+            assert(shell.cases.is_empty(), "unexpected shell exit")
+            let args = env.args()
+            if args.len() >= 4 {
+                assert(a.to_string() == args[2], "unexpected exit for " + args[1])
+                assert(shell.output.contains(args[3]), "unexpected program output: " + shell.output.as_str())
+                assert((args.len() == 6) == (shell.calls == "save"), "unexpected save count")
+                sys.exit(0)
+            }
+            assert(a == 0, "ls failed")
+            check_listing(shell.output)
+        }
+        if id == 30 {
+            assert(a == 0 && c == 1, "unexpected shell read")
+            *(b as *u8) = shell.key()
+            return 1
+        }
+        if id == 31 {
+            assert(a == 1 || a == 2, "bad output descriptor")
+            shell.output += make_str(b as *u8, c)
+            return c
+        }
+        if id == 29 {
+            let name = make_str(a as *u8, b)
+            shell.calls += match c { 1 => "read(", 14 => "write(", 22 => "append(", _ => panic("invalid open flags") }
+            shell.calls += name
+            shell.calls += ");"
+            if name == "bad" || name == "missing" || name == "grep" || name == "echo" { return -6 }
+            return shell.allocate()
+        }
+        if id == 32 {
+            assert(a >= 3 && shell.fds[a], "double close or closing inherited descriptor")
+            shell.fds[a] = false
+            return 0
+        }
+        if id == 34 {
+            (a as *i64)[0] = shell.allocate()
+            (a as *i64)[1] = shell.allocate()
+            return 0
+        }
+        if id == 43 {
+            return shell.spawn(make_str(a as *u8, b), make_str(c as *u8, d), *(e as *[i64; 3]))
+        }
+        if id == 26 {
+            assert(a > 0 && shell.children > 0, "wait on missing task")
+            shell.children -= 1
+            return 0
+        }
+        if id == 9 {
+            if shell.position != 0 { shell.calls += "clear;" }
+            return 0
+        }
+        panic("unexpected syscall: " + id.to_string().as_str())
+    }
+}
+
+fn main() {
+    var shell = Shell { cases: Vec(Case).new(), cwd: "/", index: 0, position: 0,
+        calls: String.new(), output: String.new(), fds: [false; 32], children: 0 }
+    let args = env.args()
+    if args.len() >= 2 {
+        unsafe {
+            SHELL = &shell
+            kaguya_main(args[1].ptr, args[1].len)
+        }
+    }
+    for fd in 0..3 { shell.fds[fd] = true }
+    shell.test("  ", "", "")
+    shell.test("ls", "/ls.kef()0>1;", "")
+    shell.test("ls -1 src", "/ls.kef(-1\0src\0)0>1;", "")
+    shell.test("pwd", "", "\n/\nkaguya> ")
+    shell.test("pwd x", "", "Usage: pwd")
+    shell.test("cd ''", "", "Usage: cd")
+    shell.test("cd a b", "", "Usage: cd")
+    shell.test("cd missing", "chdir(missing);", "no such file or directory")
+    shell.test("cd welcome.txt", "chdir(welcome.txt);", "not a directory")
+    shell.test("status", "", "\n1\n")
+    shell.test("cd src | ls", "", "cannot be piped")
+    shell.test("pwd > pwd.txt", "", "cannot be piped")
+    shell.test("cd /src//lib/.", "chdir(/src//lib/.);", "[/src/lib] kaguya> ")
+    shell.test("pwd", "", "\n/src/lib\n")
+    shell.test("cat m\t", "/cat.kef(math.jh\0)0>1;", "[/src/lib] kaguya> ")
+    shell.test("cat ../main.jh >/src/main.jh", "", "refusing to overwrite")
+    shell.test("cat /src/./main.jh >../lib/../main.jh", "", "refusing to overwrite")
+    shell.test("cat <../main.jh | cat > /src/main.jh", "", "refusing to overwrite")
+    shell.test("cat math.jh > /src/lib/math.jh", "", "refusing to overwrite")
+    shell.test("busybox cat ../../welcome.txt >/welcome.txt", "", "refusing to overwrite")
+    shell.test("ls >../../ls.kef", "", "refusing to overwrite")
+    shell.test("ls >ls.kef", "read(/ls.kef);write(ls.kef);/ls.kef()0>3;", "")
+    shell.test("cat /file >file", "read(/cat.kef);write(file);/cat.kef(/file\0)0>3;", "")
+    shell.test("cd ..", "chdir(..);", "[/src] kaguya> ")
+    shell.test("cat m\t", "/cat.kef(main.jh\0)0>1;", "")
+    shell.test("cat l\tm\t", "/cat.kef(lib/math.jh\0)0>1;", "")
+    shell.test("cat /we\t", "/cat.kef(/welcome.txt\0)0>1;", "")
+    shell.test("cat ../we\t", "/cat.kef(../welcome.txt\0)0>1;", "")
+    shell.test("tool ./input", "tool(./input\0)0>1;", "")
+    shell.test("./tool /input", "./tool(/input\0)0>1;", "")
+    shell.test("/tool input", "/tool(input\0)0>1;", "")
+    shell.test("exec ../tool", "../tool()0>1;", "")
+    shell.test("exec ./tool >/src/tool", "", "refusing to overwrite")
+    shell.test("exec /src/tool >tool", "", "refusing to overwrite")
+    shell.test("jihoo check main.jh", "/jihoo(check\0main.jh\0)0>1;", "")
+    shell.test("busybox ls .", "/busybox(ls\0.\0)0>1;", "")
+    shell.test("run ./main.jh",
+        "read(/jihoo);mkdir(.run000);mkdir(.run001);/jihoo(build\0--freestanding\0./main.jh\0-o\0.run001/app\0)0>1;.run001/app()0>1;delete(.run001/app);rmdir(.run001);", "")
+    shell.test("c\x84\x85at x", "page-up;page-down;/cat.kef(x\0)0>1;", "")
+    shell.test("ls\x0c", "clear;/ls.kef()0>1;", "[/src] kaguya> ls")
+    shell.test("cd lib", "chdir(lib);", "[/src/lib] kaguya> ")
+    shell.test("cd '/work notes'", "chdir(/work notes);", "[/work notes] kaguya> ")
+    shell.test("cd deep", "chdir(deep);", "[.../subdir] kaguya> ")
+    shell.test("pwd", "", "\n/projects/long-directory-name/subdir\n")
+    shell.test("cd lost", "chdir(lost);", "[?] kaguya> ")
+    shell.test("pwd", "", "no such file or directory")
+    shell.test("ls >dest", "", "current directory")
+    shell.test("cd", "chdir(/);", "\nkaguya> ")
+    shell.test("mkdir 'src/my notes'", "mkdir(src/my notes);", "")
+    shell.test("rmdir ./src/lib/", "rmdir(./src/lib/);", "")
+    shell.test("mkdir src", "mkdir(src);", "already exists")
+    shell.test("status", "", "\n1\n")
+    shell.test("mkdir missing/child", "mkdir(missing/child);", "no such file or directory")
+    shell.test("mkdir welcome.txt/sub", "mkdir(welcome.txt/sub);", "not a directory")
+    shell.test("rmdir src", "rmdir(src);", "directory not empty")
+    shell.test("rmdir /", "rmdir(/);", "directory busy")
+    shell.test("mkdir", "", "Usage: mkdir")
+    shell.test("rmdir a b", "", "Usage: rmdir")
+    shell.test("mkdir a | ls", "", "cannot be piped")
+    shell.test("rmdir a > x", "", "cannot be piped")
+    shell.test("mkdir " + "a".repeat(256).as_str(), "", "255 bytes")
+    shell.test("status", "", "\n2\n")
+    shell.test("exec cat.kef notes", "cat.kef(notes\0)0>1;", "")
+    shell.test("busybox echo 'a|b' \"two  words\" ''", "/busybox(echo\0a|b\0two  words\0\0)0>1;", "")
+    shell.test("./busybox printf \"%s\\n\" foo\\ bar a\\>b c\\|d", "./busybox(printf\0%s\\n\0foo bar\0a>b\0c|d\0)0>1;", "")
+    shell.test("exec /busybox x'<'y \"a\\\"b\" '\\\\'", "/busybox(x<y\0a\"b\0\\\\\0)0>1;", "")
+    shell.test("cat<'in file'|busybox wc -c>>out", "read(/busybox);read(in file);/cat.kef()5>4;append(out);/busybox(wc\0-c\0)3>4;", "")
+    shell.test("busybox>out echo hi", "read(/busybox);write(out);/busybox(echo\0hi\0)0>3;", "")
+    shell.test("cat<bad>out|cat", "read(/cat.kef);read(bad);", "cannot open bad")
+    shell.test("missing>important", "read(missing);", "Unknown: missing")
+    shell.test("ls|cat>bad|cat", "read(/cat.kef);/ls.kef()0>4;write(bad);", "cannot open bad")
+    shell.test("ls|cat|cat|cat|cat|cat|cat|cat", "/ls.kef()0>4;/cat.kef()3>5;/cat.kef()4>5;/cat.kef()3>5;/cat.kef()4>5;/cat.kef()3>5;/cat.kef()4>5;/cat.kef()3>1;", "")
+    shell.test("ls|missing|cat", "/ls.kef()0>4;missing()3>5;", "Unknown: missing")
+    shell.test("exec missing", "missing()0>1;", "file not found")
+    shell.test("dynamic", "dynamic()0>1;", "expected a KEF or static Linux ELF")
+    shell.test("status", "", "\n126\n")
+    shell.test("missing", "missing()0>1;", "Unknown: missing")
+    shell.test("status", "", "\n127\n")
+    shell.test("help", "read(/edit.kef);read(/jihoo);read(/ping.kef);read(/wget.kef);read(/busybox);", "Ctrl-S saves")
+    shell.test("run", "", "Usage: run")
+    shell.test("run -bad", "", "Usage: run")
+    shell.test("run src/hi.jh 'two words' ''",
+        "read(/jihoo);mkdir(.run000);mkdir(.run001);/jihoo(build\0--freestanding\0src/hi.jh\0-o\0.run001/app\0)0>1;.run001/app(two words\0\0)0>1;delete(.run001/app);rmdir(.run001);", "")
+    shell.test("status", "", "\n0\n")
+    shell.test("echo 'a b'>note", "read(echo);read(/busybox);write(note);/busybox(echo\0a b\0)0>3;", "")
+    shell.test("grep x|wc", "read(grep);read(wc);/busybox(grep\0x\0)0>4;wc()3>1;", "")
+    shell.test("exec grep", "grep()0>1;", "")
+    shell.test("edit note", "/edit.kef(note\0)0>1;", "")
+    shell.test("edit note>note", "", "cannot be piped")
+    shell.test("exec /src/../edit.kef note | cat", "", "cannot be piped")
+    shell.test("edit 'work notes/plan'", "/edit.kef(work notes/plan\0)0>1;", "")
+    shell.test("write src/msg 'two words'", "/write.kef(src/msg\0two words\0)0>1;", "")
+    shell.test("write '' content", "", "Usage: write")
+    shell.test("write 'work notes/file' data", "", "paths with spaces")
+    shell.test("exec ./write.kef 'work notes/file' data", "", "paths with spaces")
+    shell.test("./src/write.kef work\\ notes/file data >out", "", "paths with spaces")
+    shell.test("cat<note>note", "", "refusing to overwrite")
+    shell.test("cat>cat.kef", "", "refusing to overwrite")
+    shell.test("cat file >>file", "", "refusing to overwrite")
+    shell.test("cat 'my note' | cat > 'my note'", "", "refusing to overwrite")
+    shell.test("busybox cat ./f >f", "", "refusing to overwrite")
+    shell.test("ls | cat >ls.kef", "", "refusing to overwrite")
+    shell.test("cat src/main.jh > /src/./main.jh", "", "refusing to overwrite")
+    shell.test("cat my file > './my file'", "", "refusing to overwrite")
+    shell.test("cat <src//./main.jh >src/lib/../main.jh", "", "refusing to overwrite")
+    shell.test("cat ./src/lib/../../f | cat >../f", "", "refusing to overwrite")
+    shell.test("exec ./src/../cat.kef ./src/a > /src/a", "", "refusing to overwrite")
+    shell.test("exec ./src/tool > src/lib/../tool", "", "refusing to overwrite")
+    shell.test("busybox cat a /src/../src/f >>src//f", "", "refusing to overwrite")
+    shell.test("cat src/a >src/lib/a", "read(/cat.kef);write(src/lib/a);/cat.kef(src/a\0)0>3;", "")
+    shell.test("exec", "", "Usage: exec")
+    shell.test("cat >", "", "missing file name after redirection")
+    shell.test("cat > | cat", "", "missing file name after redirection")
+    shell.test("cat > ''", "", "missing file name after redirection")
+    shell.test("cat >first >second", "", "multiple output redirections")
+    shell.test("cat <first <second", "", "multiple input redirections")
+    shell.test("ls |", "", "missing command")
+    shell.test("ls || cat", "", "missing command")
+    shell.test("ls | help", "", "cannot be piped or redirected")
+    shell.test("ls >ok | cat 'oops", "", "unterminated quote")
+    shell.test("ls \\", "", "trailing backslash")
+    shell.test("ls|ls|ls|ls|ls|ls|ls|ls|ls", "", "too many pipeline stages")
+    shell.test("ls 1 2 3 4 5 6 7 8 9 a b c d e f g", "", "too many arguments")
+    shell.test("Ab\x08", "A()0>1;", "Unknown: A")
+    shell.test("ct\x81a\x80 one", "/cat.kef(one\0)0>1;", "")
+    shell.test("\x83", "/cat.kef(one\0)0>1;", "")
+    shell.test("ls\x83\x82", "/ls.kef()0>1;", "")
+    shell.test("two\x01cat \x05!\x0c", "clear;/cat.kef(two!\0)0>1;", "")
+    shell.test("busybox\x1bls", "/ls.kef()0>1;", "")
+    shell.test("busybox\x15cat", "/cat.kef()0>1;", "")
+    shell.test("history", "", "\ncat one\nls\n")
+    shell.test("cat 123\x03", "", "^C")
+    shell.test("cat wel\t", "/cat.kef(welcome.txt\0)0>1;", "")
+    shell.test("bu\techo hi", "/busybox(echo\0hi\0)0>1;", "")
+    shell.test("cat n\tone", "/cat.kef(note-one\0)0>1;", "")
+    shell.test("cat m\t", "/cat.kef(msg | cat\0)0>1;", "")
+    shell.test("cat zzz\t", "/cat.kef(zzz\0)0>1;", "")
+    shell.test("cat sr\tl\tm\t", "/cat.kef(src/lib/math.jh\0)0>1;", "")
+    shell.test("cat /src/li\t\t", "/cat.kef(/src/lib/math.jh\0)0>1;", "")
+    shell.test("cat ./sr\tm\t", "/cat.kef(./src/main.jh\0)0>1;", "")
+    shell.test("cat src/p\t", "/cat.kef(src/part name.jh\0)0>1;", "")
+    shell.test("cat wo\tf\t", "/cat.kef(work notes/first draft\0)0>1;", "")
+    shell.test("cat src/lib/../../we\t", "/cat.kef(src/lib/../../welcome.txt\0)0>1;", "")
+    shell.test("cat missing/no\t", "/cat.kef(missing/no\0)0>1;", "")
+    let many = "x".repeat(510)
+    shell.test("x " + many.as_str(), "x(" + many.as_str() + "\0)0>1;", "")
+    shell.test("x y" + many.as_str(), "", "command too long")
+    unsafe {
+        SHELL = &shell
+        kaguya_main(null, 0)
+    }
+}

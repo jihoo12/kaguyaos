@@ -99,6 +99,47 @@ static void guards(void) {
     assert(gop[0]==0xdeadbeef && gop[1+40*48]==0xdeadbeef);
     for (unsigned y=0;y<48;y++) for (unsigned x=32;x<40;x++) assert(gop[1+y*40+x]==0xdeadbeef);
 }
+static void check_desktop(unsigned w, unsigned h, unsigned columns, unsigned rows, bool framed) {
+    const unsigned stride = w + 5;
+    uint32_t *screen = malloc((2 + stride * h) * sizeof(*screen));
+    assert(screen);
+    for (unsigned i = 0; i < 2 + stride * h; i++) screen[i] = 0xdeadbeef;
+    uint32_t *pixels = jihoo_display_init((uintptr_t)(screen + 1), stride, w, h, 1);
+    assert(pixels && !allocations);
+    expect_backend("gop");
+#ifdef TEST_VIRTIO_GPU
+    expect_log("display: selected gop (virtio-gpu fallback: no virtio GPU)\n");
+    pci_reads = 0;
+#else
+    expect_log("display: selected gop\n");
+#endif
+    jihoo_display_present();
+    uint64_t area[4];
+    jihoo_display_desktop(area);
+    jihoo_display_present();
+    unsigned x = area[0], y = area[1];
+    assert(area[2] == columns * 8 && area[3] == rows * 16);
+    assert(x + area[2] <= w && y + area[3] <= h);
+    if (framed) {
+        assert(x == (w - area[2])/2 && y == (h - area[3])/2 + 18);
+        assert(pixels[0] != pixels[(h-1)*w]);
+        // Three right-aligned letters for the selected GOP provider.
+        for (unsigned col = 0; col < columns; col++) {
+            bool ink = false;
+            for (unsigned dy = 0; dy < 16; dy++) for (unsigned dx = 0; dx < 8; dx++)
+                if (pixels[(y - 39 + dy) * w + x + col * 8 + dx] == 0x68dfc4) ink = true;
+            assert(ink == (col >= columns - 3));
+        }
+    }
+    for (unsigned dy = 0; dy < area[3]; dy++) for (unsigned dx = 0; dx < area[2]; dx++)
+        assert(pixels[(y+dy)*w+x+dx] == 0);
+    for (unsigned line = 0; line < h; line++) {
+        assert(!memcmp(screen+1+line*stride, pixels+line*w, w*sizeof(*pixels)));
+        for (unsigned col = w; col < stride; col++) assert(screen[1+line*stride+col] == 0xdeadbeef);
+    }
+    assert(!allocations && screen[0] == 0xdeadbeef && screen[1+stride*h] == 0xdeadbeef);
+    free(screen);
+}
 int main(void) {
     jihoo_display_mark(0, 0, 1, 1);
     jihoo_display_present();
@@ -130,6 +171,10 @@ int main(void) {
         uint64_t area[4]; jihoo_display_desktop(area); jihoo_display_present(); guards();
         assert(area[2]==0 && area[3]==0);
     }
+    check_desktop(1280, 800, 120, 38, true);
+    check_desktop(807, 605, 92, 31, true);
+    check_desktop(384, 192, 40, 6, true);
+    check_desktop(320, 160, 40, 10, false);
 #ifdef TEST_VIRTIO_GPU
     assert(!pci_reads);
     config[0] = 0x10501af4;

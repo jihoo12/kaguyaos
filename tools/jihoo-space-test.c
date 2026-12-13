@@ -6,6 +6,7 @@
 #include <string.h>
 
 extern void jihoo_space_ownership_check(uint64_t);
+extern void jihoo_linux_space_check(uint64_t);
 extern void jihoo_kef_loading_check(uint64_t);
 static void *frames[256];
 static uint64_t frame_count, heap_count;
@@ -78,6 +79,22 @@ int main(void) {
         assert(frame_count == 0 && heap_count == 0);
         assert(kernel[0] == 0x12345003);
     }
+    uint64_t *pdpt = (void *)(uintptr_t)kaguya_alloc_frame();
+    uint64_t *pd = (void *)(uintptr_t)kaguya_alloc_frame();
+    uint64_t *pt = (void *)(uintptr_t)kaguya_alloc_frame();
+    kernel[0] = (uintptr_t)pdpt | 7;
+    pdpt[0] = (uintptr_t)pd | 7;
+    pd[2] = (uintptr_t)pt | 7;
+    pt[0] = 0x400003;
+    for (unsigned i = 0; i < 5; i++) {
+        jihoo_linux_space_check((uintptr_t)kernel);
+        assert(pt[0] == 0x400003 && !pt[1] && !pt[2]);
+    }
+    kaguya_free_frame((uintptr_t)pt);
+    kaguya_free_frame((uintptr_t)pd);
+    kaguya_free_frame((uintptr_t)pdpt);
+    assert(!frame_count && !heap_count);
+    puts("Linux VM: private low pages, RELRO, brk, mmap, unmap and OOM rollback passed");
     free(kernel);
     puts("jihoo ownership/KEF: clones, last-owner cleanup, OOM, mappings, BSS, args and guards passed");
 }

@@ -6,8 +6,7 @@ import storage
 import runtime
 import frame
 import paging
-import space
-import kef
+import executable
 import file_table
 import shared
 import std.utf8
@@ -43,31 +42,27 @@ fn user_range(pointer: u64, length: u64) -> bool {
     }
 }
 
-pub fn spawn(name: str, arguments: str, files: shared.Shared(file_table.FileTable)) -> u64 {
-    task.collect()
-    let bytes = unsafe { (*storage.volume()).lock().read_file(name) }
-    match bytes {
-        Ok(data) => {
-            if data.len() == 0 { return 0xffffffffffffffff }
-            let address_space = match space.AddressSpace.new(memory.root()) { Some(value) => value, None => return 0xffffffffffffffff }
-            match kef.load(unsafe { &data[0] }, data.len() as u64, address_space, arguments) {
-                Ok(image) => {
-                    println("[kef] loaded " + (data.len() as u64).to_string().as_str() + " bytes, " + frame.jihoo_pool_in_use().to_string().as_str() + " frames in use")
-                    task.add_user(image.entry, image.stack, image.arguments, image.argument_count, address_space, files)
-                }
-                Err(_) => 0xffffffffffffffff
-            }
-        }
-        Err(_) => 0xffffffffffffffff
+fn user_output(pointer: u64, length: u64) -> bool {
+    if pointer == 0 || pointer >= 0x800000000000 || length > 0x800000000000 - pointer { return false }
+    match task.current_space() {
+        Some(owner) => paging.user_writable(owner.root() as *u64, pointer, length)
+        None => false
     }
 }
 
+pub fn spawn(name: str, arguments: str, files: shared.Shared(file_table.FileTable)) -> u64 {
+    let id = executable.launch(name, arguments, false, files)
+    if id < 0 { 0xffffffffffffffff } else { id as u64 }
+}
+
 pub fn dispatch(id: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> u64 {
+    if id == 51 { return runtime.scrollback(a) }
+    if id == 44 { return runtime.terminal_size() }
     if id == 42 {
         if a > 1 { return (-2 as i64) as u64 }
         let provider = if a == 0 { network.backend() } else { display.backend() }
         let length = provider.len as u64
-        if c < length || !user_range(b, length) { return (-2 as i64) as u64 }
+        if c < length || !user_output(b, length) { return (-2 as i64) as u64 }
         unsafe { mem_copy(b as *u8, provider.ptr, provider.len) }
         return length
     }
@@ -79,7 +74,7 @@ pub fn dispatch(id: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> u64 {
         return 0
     }
     if id == 3 {
-        if !user_range(a, 1) || b < 8 || !user_range(b - 8, 8) { return 0xffffffffffffffff }
+        if !user_range(a, 1) || b < 8 || !user_output(b - 8, 8) { return 0xffffffffffffffff }
         let owner = match task.current_space() { Some(value) => value, None => return 0xffffffffffffffff }
         let files = match task.current_files() { Some(value) => value, None => return 0xffffffffffffffff }
         return task.add_user(a, b, 0, 0, owner, files)
@@ -90,34 +85,14 @@ pub fn dispatch(id: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> u64 {
         return if usb.available(&byte, 1) == 0 { 0 } else { byte as u64 }
     }
     if id == 11 { return unsafe { match (*storage.volume()).lock().deref_mut().format() { Ok(()) => 0, Err(error) => error as u64 } } }
-    if id == 13 || id == 14 {
-        if b == 0 || b > 47 || !user_range(a, b) { return (-2 as i64) as u64 }
-        let name = unsafe { make_str(a as *u8, b as i64) }
-        if utf8.validate(name).is_err() { return (-2 as i64) as u64 }
-        if id == 13 {
-            if d == 0 || !user_range(c, d) { return (-2 as i64) as u64 }
-            return unsafe { match (*storage.volume()).lock().deref_mut().create(name, c as *u8, d) { Ok(()) => 0, Err(error) => error as u64 } }
-        }
-        return unsafe { match (*storage.volume()).lock().read_file(name) {
-            Ok(data) => {
-                if c == 0 || d == 0 { return data.len() as u64 }
-                let count = min(d, data.len() as u64)
-                if !user_range(c, count) { return (-2 as i64) as u64 }
-                if count != 0 { mem_copy(c as *u8, &data[0], count as i64) }
-                count
-            }
-            Err(error) => error as u64
-        } }
-    }
     if id == 18 { loop { network.poll(); task.schedule(); unsafe { jihoo_wait_interrupt() } } }
     if id == 21 || id == 22 {
         if b == 0 || b > 255 || !user_range(a, b) ||
             (id == 22 && d != 0 && c != 0 && (d > 2048 || !user_range(c, d))) { return 0xffffffffffffffff }
         let name = unsafe { make_str(a as *u8, b as i64) }
-        if utf8.validate(name).is_err() { return 0xffffffffffffffff }
         let arguments = unsafe { if id == 21 || c == 0 || d == 0 { "" } else { make_str(c as *u8, d as i64) } }
-        let files = unsafe { file_table.FileTable.with_console((*storage.volume()).clone()) }
-        return spawn(name, arguments, files)
+        let Some(files) = task.current_files() else { return 0xffffffffffffffff }
+        return spawn(name, arguments, files.inherit_console())
     }
     if id == 19 { runtime.cell(a, b, c as u32, d as u32, e as u32); return 0 }
     if id == 20 {
@@ -135,18 +110,11 @@ pub fn dispatch(id: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> u64 {
         uefi.reset(2, 0)
     }
     if id == 9 { runtime.clear(); return 0 }
-    if id == 12 { return list(a, b) }
-    if id == 15 {
-        if b == 0 || b > 47 || !user_range(a, b) { return (-2 as i64) as u64 }
-        let name = unsafe { make_str(a as *u8, b as i64) }
-        if utf8.validate(name).is_err() { return (-2 as i64) as u64 }
-        return unsafe { match (*storage.volume()).lock().deref_mut().delete(name) { Ok(()) => 0, Err(error) => error as u64 } }
-    }
-    if id == 5 { println("Task terminated with exit code " + a.to_string().as_str()); task.exit(a) }
+    if id == 5 { runtime.serial("Task terminated with exit code " + a.to_string().as_str() + "\n"); task.exit(a) }
     if id == 4 { network.poll(); task.schedule(); return 0 }
     if id == 23 { return if a <= 0xffffffff { net_base.ping(a as u32) as u64 } else { 0 } }
     if id == 24 {
-        if b == 0 || !user_range(a, b) { return 0 }
+        if b == 0 || !user_output(a, b) { return 0 }
         network.poll()
         return net_base.pop_echo(a as *u8, b)
     }
@@ -181,8 +149,8 @@ pub fn dispatch(id: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> u64 {
         return match net_udp.send(socket, peer, unsafe { make_slice(b as *u8, c as i64) }) { Ok(count) => count, Err(error) => error as u64 }
     }
     if id == 41 {
-        if c != 0 && !user_range(b, c) { return (-2 as i64) as u64 }
-        if d != 0 && (d & 3 != 0 || !user_range(d, 8)) { return (-2 as i64) as u64 }
+        if c != 0 && !user_output(b, c) { return (-2 as i64) as u64 }
+        if d != 0 && (d & 3 != 0 || !user_output(d, 8)) { return (-2 as i64) as u64 }
         let socket = match files.udp(a) { Ok(value) => value, Err(error) => return error as u64 }
         let timeout: Option(u64) = if e == 0 { None } else { Some(e / 10 + if e % 10 != 0 { 1 } else { 0 }) }
         return match net_udp.receive(socket, b as *u8, c, timeout) {
@@ -193,27 +161,24 @@ pub fn dispatch(id: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> u64 {
             Err(error) => error as u64
         }
     }
-    if id == 29 {
-        if b == 0 || b > 255 || !user_range(a, b) { return (-2 as i64) as u64 }
-        let name = unsafe { make_str(a as *u8, b as i64) }
-        if utf8.validate(name).is_err() { return (-2 as i64) as u64 }
-        return match files.open(name, c) { Ok(fd) => fd, Err(error) => error as u64 }
+    if (id >= 12 && id <= 15) || id == 29 || (id >= 45 && id <= 50) {
+        return match file_call(id, a, b, c, d, files) { Ok(value) => value, Err(error) => error as u64 }
     }
     if id == 30 || id == 31 {
         if c == 0 { return 0 }
-        if !user_range(b, c) { return (-2 as i64) as u64 }
+        if id == 30 && !user_output(b, c) || id == 31 && !user_range(b, c) { return (-2 as i64) as u64 }
         return (if id == 30 { files.read(a, b as *u8, c) } else { files.write(a, b as *u8, c) }) as u64
     }
     if id == 32 { return match files.close(a) { Ok(()) => 0, Err(error) => error as u64 } }
     if id == 33 { return match files.seek(a, b as i64, c) { Ok(offset) => offset, Err(error) => error as u64 } }
     if id == 34 {
-        if a & 7 != 0 || !user_range(a, 16) { return (-2 as i64) as u64 }
+        if a & 7 != 0 || !user_output(a, 16) { return (-2 as i64) as u64 }
         return match files.pipe() {
             Ok((reader, writer)) => { unsafe { (a as *u64)[0] = reader; (a as *u64)[1] = writer }; 0 }
             Err(error) => error as u64
         }
     }
-    if id == 35 {
+    if id == 35 || id == 43 {
         if b == 0 || b > 255 || d > 2048 || !user_range(a, b) ||
             (d != 0 && !user_range(c, d)) || e & 7 != 0 || !user_range(e, 24) { return 0xffffffffffffffff }
         unsafe {
@@ -221,7 +186,7 @@ pub fn dispatch(id: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> u64 {
             let child = match files.inherit([stdio[0], stdio[1], stdio[2]]) { Ok(value) => value, Err(_) => return 0xffffffffffffffff }
             let arguments = if d == 0 { "" } else { make_str(c as *u8, d as i64) }
             let name = make_str(a as *u8, b as i64)
-            if utf8.validate(name).is_err() { return 0xffffffffffffffff }
+            if id == 43 { return executable.launch(name, arguments, true, child) as u64 }
             return spawn(name, arguments, child)
         }
     }
@@ -229,29 +194,63 @@ pub fn dispatch(id: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> u64 {
     0xffffffffffffffff
 }
 
-fn list(pointer: u64, capacity: u64) -> u64 {
-    let entries = unsafe { (*storage.volume()).lock().list() }
-    match entries {
-        Ok(files) => {
-            if pointer != 0 && capacity != 0 {
-                if pointer & 7 != 0 || capacity > 0x7fffffffffffffff / 64 || !user_range(pointer, capacity * 64) { return (-2 as i64) as u64 }
-                unsafe {
-                    for i in 0..min(capacity, files.len() as u64) as i64 {
-                        let entry = (pointer + i as u64 * 64) as *u8
-                        mem_fill(entry, 0, 64)
-                        let name = files[i].name.as_str()
-                        let length = min(name.len, 47)
-                        mem_copy(entry, name.ptr, length)
-                        entry[47] = length as u8
-                        write((entry + 48) as *u64, files[i].size)
-                        write((entry + 56) as *u16, files[i].first_cluster)
-                    }
-                }
-            }
-            files.len() as u64
-        }
-        Err(error) => error as u64
+fn file_call(id: u64, a: u64, b: u64, c: u64, d: u64, files: shared.Shared(file_table.FileTable)) -> Result(u64, i32) {
+    if id == 12 { return list("/", a, b) }
+    if id == 50 {
+        let path = files.directory_path(None)?
+        let length = path.len() as u64
+        if b < length || !user_output(a, length) { return Err(-2) }
+        unsafe { mem_copy(a as *u8, path.as_str().ptr, path.len()) }
+        return Ok(length)
     }
+    if b == 0 || b > 255 || !user_range(a, b) { return Err(-2) }
+    let input = unsafe { make_str(a as *u8, b as i64) }
+    if id == 29 { return files.open(input, c) }
+    let path = files.native_path(input)?
+    let name = path.as_str()
+    match id {
+        13 | 45 => {
+            if (id == 13 && d == 0) || (d != 0 && !user_range(c, d)) { return Err(-2) }
+            unsafe { (*storage.volume()).lock().deref_mut().create(name, c as *u8, d) }?
+            if id == 45 && !storage.flush() { return Err(-3) }
+        }
+        14 => {
+            var volume = unsafe { (*storage.volume()).lock() }
+            let file = volume.deref_mut().open(name, false, false)?
+            let size = volume.size(file)?
+            if c == 0 || d == 0 { return Ok(size) }
+            let count = min(d, size)
+            if !user_output(c, count) { return Err(-2) }
+            return volume.read_at(file, 0, c as *u8, count)
+        }
+        15 => files.unlink(name)?
+        46 => return list(name, c, d)
+        47 => files.mkdir(name)?
+        48 => files.rmdir(name)?
+        49 => files.chdir(name)?
+        _ => return Err(-2)
+    }
+    Ok(0)
+}
+
+fn list(path: str, pointer: u64, capacity: u64) -> Result(u64, i32) {
+    let files = unsafe { (*storage.volume()).lock().list_dir(path) }?
+    if pointer != 0 && capacity != 0 {
+        if pointer & 7 != 0 || capacity > 0x7fffffffffffffff / 64 || !user_output(pointer, capacity * 64) { return Err(-2) }
+        unsafe {
+            for i in 0..min(capacity, files.len() as u64) as i64 {
+                let entry = (pointer + i as u64 * 64) as *u8
+                mem_fill(entry, 0, 64)
+                let name = files[i].name.as_str()
+                let length = min(name.len, 47)
+                mem_copy(entry, name.ptr, length)
+                entry[47] = length as u8
+                write((entry + 48) as *u64, files[i].size)
+                write((entry + 56) as *u16, files[i].first_cluster)
+            }
+        }
+    }
+    Ok(files.len() as u64)
 }
 
 pub fn shell(polled: bool) -> never {
@@ -268,7 +267,8 @@ pub fn shell(polled: bool) -> never {
         task.enter_idle()
         if !storage.temporary() { smp.start() }
         let files = file_table.FileTable.with_console((*storage.volume()).clone())
-        if spawn("init.kef", "", files) == 0xffffffffffffffff { panic("shell load failed") }
+        let mode = if storage.temporary() { "ram" } else { "nvme" }
+        if spawn("init.kef", mode, files) == 0xffffffffffffffff { panic("shell load failed") }
         loop {
             usb.poll()
             network.poll()

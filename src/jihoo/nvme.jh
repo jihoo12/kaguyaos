@@ -144,6 +144,15 @@ pub fn transfer(writing: bool, lba: u64, count: u32, buffer: *u8) -> i32 {
     }
 }
 
+pub fn flush() -> bool {
+    unsafe {
+        let saved = sync.jihoo_lock_acquire(&LOCK)
+        let complete = READY && !FAILED && execute(&IO, queue.Command.new(0, 101, 1), 101)
+        sync.jihoo_lock_release(&LOCK, saved & 0x200 != 0)
+        complete
+    }
+}
+
 pub fn shutdown() {
     unsafe {
         if BASE == 0 || !READY { return }

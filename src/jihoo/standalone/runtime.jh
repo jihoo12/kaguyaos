@@ -11,8 +11,12 @@ extern fn jihoo_halt() -> never
 static LOCK: u8 = 0
 static LIVE: u64 = 0
 static SCREEN_LOCK: u8 = 0
+static SERIAL_LOCK: u8 = 0
 static SCREEN_READY: bool = false
+static CURSOR_VISIBLE: bool = false
 static SCREEN: console.Console = zeroed(console.Console)
+static HISTORY: console.Scrollback = zeroed(console.Scrollback)
+static TRACK_OUTPUT: bool = false
 
 fn acquire() -> u64 {
     unsafe { sync.jihoo_lock_acquire(&LOCK) }
@@ -55,6 +59,9 @@ pub fn clear() {
         let flags = sync.jihoo_lock_acquire(&SCREEN_LOCK)
         if SCREEN_READY {
             console.jihoo_console_clear(&SCREEN, 0)
+            HISTORY.reset(&SCREEN)
+            TRACK_OUTPUT = true
+            CURSOR_VISIBLE = false
             display.mark(SCREEN.origin_x, SCREEN.origin_y, SCREEN.width, SCREEN.height)
             display.present()
         }
@@ -67,8 +74,11 @@ pub fn init_display(base: u64, stride: u64, width: u64, height: u64, format: u32
         Some(surface) => unsafe {
             let flags = sync.jihoo_lock_acquire(&SCREEN_LOCK)
             console.jihoo_console_init(&SCREEN, &surface, 1)
+            CURSOR_VISIBLE = false
             let area = display.desktop()
             console.jihoo_console_viewport(&SCREEN, area.0, area.1, area.2, area.3)
+            HISTORY.reset(&SCREEN)
+            TRACK_OUTPUT = true
             display.present()
             sync.jihoo_lock_release(&SCREEN_LOCK, flags & 0x200 != 0)
         }
@@ -76,10 +86,36 @@ pub fn init_display(base: u64, stride: u64, width: u64, height: u64, format: u32
     }
 }
 
+pub fn scrollback(action: u64) -> u64 {
+    if action > 2 { return (-2 as i64) as u64 }
+    unsafe {
+        let flags = sync.jihoo_lock_acquire(&SCREEN_LOCK)
+        if SCREEN_READY && TRACK_OUTPUT && HISTORY.page(&SCREEN, action) {
+            if HISTORY.offset == 0 && CURSOR_VISIBLE { console.jihoo_console_toggle_cursor(&SCREEN) }
+            display.mark(SCREEN.origin_x, SCREEN.origin_y, SCREEN.width, SCREEN.height)
+            display.present()
+        }
+        let offset = HISTORY.offset
+        sync.jihoo_lock_release(&SCREEN_LOCK, flags & 0x200 != 0)
+        offset
+    }
+}
+
+// Directly addressed color cells belong to full-screen programs. A subsequent
+// clear starts a new text history without retaining the editor's content.
+unsafe fn direct_drawing() {
+    if TRACK_OUTPUT {
+        if !HISTORY.page(&SCREEN, 0) && CURSOR_VISIBLE { console.jihoo_console_toggle_cursor(&SCREEN) }
+        CURSOR_VISIBLE = false
+        TRACK_OUTPUT = false
+    }
+}
+
 pub fn cell(row: u64, column: u64, character: u32, foreground: u32, background: u32) {
     unsafe {
         let flags = sync.jihoo_lock_acquire(&SCREEN_LOCK)
         if SCREEN_READY {
+            direct_drawing()
             console.jihoo_console_cell(&SCREEN, row, column, character, foreground, background)
             display.mark(SCREEN.origin_x, SCREEN.origin_y, SCREEN.width, SCREEN.height)
             display.present()
@@ -92,6 +128,7 @@ pub fn region(row: u64, column: u64, cells: *console.Cell, length: u64, width: u
     unsafe {
         let flags = sync.jihoo_lock_acquire(&SCREEN_LOCK)
         if SCREEN_READY {
+            direct_drawing()
             console.jihoo_console_region(&SCREEN, row, column, cells, length, width)
             display.mark(SCREEN.origin_x, SCREEN.origin_y, SCREEN.width, SCREEN.height)
             display.present()
@@ -106,18 +143,35 @@ pub fn init_console(base: *u32, stride: u64, width: u64, height: u64, format: u3
         let flags = sync.jihoo_lock_acquire(&SCREEN_LOCK)
         console.jihoo_console_init(&SCREEN, &surface, format)
         console.jihoo_console_clear(&SCREEN, 0)
+        HISTORY.reset(&SCREEN)
+        TRACK_OUTPUT = true
+        CURSOR_VISIBLE = false
         SCREEN_READY = true
         sync.jihoo_lock_release(&SCREEN_LOCK, flags & 0x200 != 0)
     }
 }
 
 pub fn output(text: str) {
+    if text.len == 0 { return }
     serial(text)
     unsafe {
         let flags = sync.jihoo_lock_acquire(&SCREEN_LOCK)
         if SCREEN_READY {
-            console.jihoo_console_write(&SCREEN, text.ptr, text.len as u64)
-            display.mark(SCREEN.origin_x, SCREEN.origin_y, SCREEN.width, SCREEN.height)
+            let old_x = SCREEN.x
+            let old_y = SCREEN.y
+            let restored = TRACK_OUTPUT && HISTORY.page(&SCREEN, 0)
+            if !restored && CURSOR_VISIBLE { console.jihoo_console_toggle_cursor(&SCREEN) }
+            let history = if TRACK_OUTPUT { &HISTORY } else { null }
+            let rows = console.write_tracked(&SCREEN, text.ptr, text.len as u64, history)
+            CURSOR_VISIBLE = text[text.len - 1] != '\n'
+            if CURSOR_VISIBLE { console.jihoo_console_toggle_cursor(&SCREEN) }
+            if restored {
+                display.mark(SCREEN.origin_x, SCREEN.origin_y, SCREEN.width, SCREEN.height)
+            } else if text.len == 1 && text[0] >= 32 && text[0] < 127 && SCREEN.y == old_y && SCREEN.x == old_x + 8 {
+                display.mark(SCREEN.origin_x + old_x, SCREEN.origin_y + old_y, min(SCREEN.width - old_x, 16), 16)
+            } else {
+                display.mark(SCREEN.origin_x, SCREEN.origin_y + rows.0, SCREEN.width, rows.1)
+            }
             display.present()
         }
         sync.jihoo_lock_release(&SCREEN_LOCK, flags & 0x200 != 0)
@@ -125,14 +179,23 @@ pub fn output(text: str) {
 }
 
 pub fn serial(text: str) {
-    for byte in text {
+    // Keep short log messages together on SMP, but periodically release the
+    // interrupt-disabling lock for large user writes.
+    var start = 0
+    while start < text.len {
+        let end = min(start + 512, text.len)
         unsafe {
-            for _ in 0..100000 {
-                if io.jihoo_inb(0x3fd) & 0x20 != 0 { break }
-                jihoo_pause()
+            let flags = sync.jihoo_lock_acquire(&SERIAL_LOCK)
+            for i in start..end {
+                for _ in 0..100000 {
+                    if io.jihoo_inb(0x3fd) & 0x20 != 0 { break }
+                    jihoo_pause()
+                }
+                io.jihoo_outb(0x3f8, text[i])
             }
-            io.jihoo_outb(0x3f8, byte)
+            sync.jihoo_lock_release(&SERIAL_LOCK, flags & 0x200 != 0)
         }
+        start = end
     }
 }
 
@@ -150,4 +213,14 @@ export fn kaguya_kernel_panic(bytes: *u8, length: u64) -> never {
     serial(unsafe { make_str(bytes, length as i64) })
     serial("\n")
     unsafe { jihoo_halt() }
+}
+
+pub fn terminal_size() -> u64 {
+    unsafe {
+        let flags = sync.jihoo_lock_acquire(&SCREEN_LOCK)
+        let columns = SCREEN.width / 8
+        let rows = SCREEN.height / 16
+        sync.jihoo_lock_release(&SCREEN_LOCK, flags & 0x200 != 0)
+        (rows << 32) | columns
+    }
 }

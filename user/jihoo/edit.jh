@@ -1,0 +1,322 @@
+#![freestanding]
+
+import kaguya as os
+
+const LIMIT: i64 = 16 * 1024
+const MAX_ROWS: i64 = 48
+const MAX_COLS: i64 = 120
+const RIGHT: u8 = 0x80
+const LEFT: u8 = 0x81
+const DOWN: u8 = 0x82
+const UP: u8 = 0x83
+const CTRL_A: u8 = 1
+const CTRL_D: u8 = 4
+const CTRL_E: u8 = 5
+const CTRL_Q: u8 = 17
+const CTRL_S: u8 = 19
+
+#[derive(Eq)]
+enum Notice { Normal, Saved, Unchanged, DiskFull, Failed, Limit, Discard }
+
+fn message(notice: Notice) -> str {
+    match notice {
+        Notice.Normal => ""
+        Notice.Saved => "Saved"
+        Notice.Unchanged => "Unchanged"
+        Notice.DiskFull => "Disk full. Ctrl-S to retry"
+        Notice.Failed => "Save failed. Ctrl-S to retry"
+        Notice.Limit => "16 KiB limit reached"
+        Notice.Discard => "Press Ctrl-Q again to discard changes"
+    }
+}
+
+struct Document {
+    bytes: [u8; LIMIT + 1]
+    length: i64
+    cursor: i64
+    goal: i64
+    top: i64
+    left: i64
+    crlf: bool
+    fresh: bool
+    dirty: bool
+}
+
+static DOCUMENT: Document = zeroed(Document)
+
+fn fail(message: str) -> never {
+    os.write_fd(os.STDERR, "edit: ")
+    os.write_fd(os.STDERR, message)
+    os.write_fd(os.STDERR, "\n")
+    os.exit(1)
+}
+
+fn next_column(column: i64, byte: u8) -> i64 {
+    if byte == '\t' { column + 4 - column % 4 } else { column + 1 }
+}
+
+impl Document {
+    fn load(inout self, name: str) {
+        self.goal = -1
+        let fd = os.open(name, os.O_READ)
+        if fd == -6 {
+            let parent = os.parent_length(name)
+            if parent > 0 {
+                var entry = unsafe { zeroed(os.FileEntry) }
+                let code = os.list_dir(name[0..parent], &entry, 1)
+                if code < 0 { fail(os.path_error(code)) }
+            }
+            self.fresh = true
+            return
+        }
+        if fd == -19 || fd == -20 || fd == -22 { fail(os.path_error(fd)) }
+        if fd < 0 { fail("cannot open file") }
+        while self.length <= LIMIT {
+            let room = self.bytes.len - self.length
+            let n = unsafe { os.read_fd(fd, &self.bytes[self.length], room) }
+            if n < 0 || n > room { os.close(fd); fail("cannot read file") }
+            if n == 0 { break }
+            self.length += n
+        }
+        os.close(fd)
+        if self.length > LIMIT { fail("file exceeds 16 KiB") }
+        var first_line = true
+        for i in 0..self.length {
+            let byte = self.bytes[i]
+            if byte == '\n' { first_line = false; continue }
+            if byte == '\r' && i + 1 < self.length && self.bytes[i + 1] == '\n' {
+                if first_line { self.crlf = true }
+                continue
+            }
+            if byte != '\t' && (byte < 32 || byte > 126) { fail("expected ASCII text with LF or CRLF lines") }
+        }
+    }
+
+    fn save(inout self, name: str) -> Notice {
+        if !self.dirty && !self.fresh { return Notice.Unchanged }
+        let code = os.save_file(name, &self.bytes[0], self.length)
+        if code == -5 { return Notice.DiskFull }
+        if code != 0 { return Notice.Failed }
+        self.fresh = false
+        self.dirty = false
+        Notice.Saved
+    }
+
+    // The cursor never sits between the two bytes of a CRLF line ending.
+    fn previous(self, at: i64) -> i64 {
+        if at >= 2 && self.bytes[at - 2] == '\r' { return at - 2 }
+        max(at - 1, 0)
+    }
+
+    fn next(self, at: i64) -> i64 {
+        if at == self.length { return at }
+        if self.bytes[at] == '\r' { at + 2 } else { at + 1 }
+    }
+
+    fn start(self, at: i64) -> i64 {
+        var i = at
+        while i > 0 && self.bytes[i - 1] != '\n' { i -= 1 }
+        i
+    }
+
+    fn end(self, at: i64) -> i64 {
+        var i = at
+        while i < self.length && self.bytes[i] != '\r' && self.bytes[i] != '\n' { i += 1 }
+        i
+    }
+
+    fn column(self) -> i64 {
+        var col = 0
+        for i in self.start(self.cursor)..self.cursor { col = next_column(col, self.bytes[i]) }
+        col
+    }
+
+    fn vertical(inout self, down: bool) {
+        if self.goal < 0 { self.goal = self.column() }
+        if down {
+            let end = self.end(self.cursor)
+            if end == self.length { return }
+            self.cursor = self.next(end)
+        } else {
+            let start = self.start(self.cursor)
+            if start == 0 { return }
+            self.cursor = self.start(start - 1)
+        }
+        let limit = self.end(self.cursor)
+        var col = 0
+        while self.cursor < limit {
+            col = next_column(col, self.bytes[self.cursor])
+            if col > self.goal { break }
+            self.cursor += 1
+        }
+    }
+
+    fn key(inout self, key: u8) -> Notice {
+        if key == UP || key == DOWN { self.vertical(key == DOWN); return Notice.Normal }
+        self.goal = -1
+        if key == LEFT { self.cursor = self.previous(self.cursor); return Notice.Normal }
+        if key == RIGHT { self.cursor = self.next(self.cursor); return Notice.Normal }
+        if key == CTRL_A { self.cursor = self.start(self.cursor); return Notice.Normal }
+        if key == CTRL_E { self.cursor = self.end(self.cursor); return Notice.Normal }
+        let byte = if key == '\r' { '\n' } else { key }
+        var start = self.cursor
+        var end = start
+        var count = 0
+        if byte == 8 { start = self.previous(start) }
+        else if byte == CTRL_D { end = self.next(end) }
+        else if byte == '\n' && self.crlf { count = 2 }
+        else if byte == '\n' || byte == '\t' || (byte >= 32 && byte <= 126) { count = 1 }
+        if start == end && count == 0 { return Notice.Normal }
+        let length = self.length - (end - start) + count
+        if length > LIMIT { return Notice.Limit }
+        unsafe { mem_copy(&self.bytes[start + count], &self.bytes[end], self.length - end) }
+        if count == 2 { self.bytes[start] = '\r' }
+        if count != 0 { self.bytes[start + count - 1] = byte }
+        self.cursor = start + count
+        self.length = length
+        self.dirty = true
+        Notice.Normal
+    }
+}
+
+const TEXT: u32 = 0xe3ebf5
+const MUTED: u32 = 0x859bb5
+const ACCENT: u32 = 0x68dfc4
+const ALERT: u32 = 0xffbd70
+const BAR: u32 = 0x15314a
+
+struct Cell { character: u32, foreground: u32, background: u32 }
+struct Screen {
+    cells: [Cell; MAX_ROWS * MAX_COLS]
+    rows: i64
+    cols: i64
+}
+static SCREEN: Screen = zeroed(Screen)
+
+impl Screen {
+    fn label(inout self, row: i64, column: i64, text: str, color: u32) {
+        for i in 0..min(text.len, self.cols - column) {
+            let at = row * self.cols + column + i
+            self.cells[at].character = text[i] as u32
+            self.cells[at].foreground = color
+        }
+    }
+
+    fn number(inout self, row: i64, right: i64, value: i64, color: u32) {
+        var n = value
+        var i = row * self.cols + right
+        loop {
+            self.cells[i].character = '0' as u32 + (n % 10) as u32
+            self.cells[i].foreground = color
+            n /= 10
+            if n == 0 { break }
+            i -= 1
+        }
+    }
+
+    fn paint(inout self, inout doc: Document, name: str, message: str) {
+        let height = self.rows - 3
+        let width = self.cols - 8
+        var row = 0
+        for i in 0..doc.cursor { if doc.bytes[i] == '\n' { row += 1 } }
+        let col = doc.column()
+        doc.top = min(row, max(doc.top, row - height + 1))
+        doc.left = min(col, max(doc.left, col - width + 1))
+
+        for y in 0..self.rows {
+            let background = if y == 0 || y == self.rows - 1 { BAR } else { 0 }
+            for x in 0..self.cols {
+                self.cells[y * self.cols + x] = Cell { character: 32, foreground: TEXT, background }
+            }
+        }
+        self.label(0, 1, "EDIT", ACCENT)
+        let room = self.cols - 18
+        if name.len <= room { self.label(0, 7, name, TEXT) }
+        else {
+            self.label(0, 7, "...", MUTED)
+            self.label(0, 10, name[name.len - room + 3..name.len], TEXT)
+        }
+        if doc.dirty { self.label(0, self.cols - 10, "* unsaved", ALERT) }
+        else if doc.fresh { self.label(0, self.cols - 10, "new file", ACCENT) }
+
+        var at = 0
+        for _ in 0..doc.top { at = doc.next(doc.end(at)) }
+        for y in 1..height + 1 {
+            let line = doc.top + y - 1
+            self.number(y, 4, line + 1, if line == row { ACCENT } else { MUTED })
+            let end = doc.end(at)
+            if doc.left > 0 && at < end { self.label(y, 5, "<", MUTED) }
+            var x = 0
+            for i in at..end {
+                if x >= doc.left + width { self.label(y, self.cols - 1, ">", MUTED); break }
+                let byte = doc.bytes[i]
+                if x >= doc.left && byte != '\t' {
+                    self.cells[y * self.cols + 7 + x - doc.left].character = byte as u32
+                }
+                x = next_column(x, byte)
+            }
+            if end == doc.length { break }
+            at = doc.next(end)
+        }
+        let cursor = (row - doc.top + 1) * self.cols + 7 + col - doc.left
+        self.cells[cursor].foreground = 0
+        self.cells[cursor].background = ACCENT
+
+        let status = self.rows - 2
+        if message.len == 0 {
+            self.label(status, 1, "Ln", MUTED)
+            self.number(status, 8, row + 1, TEXT)
+            self.label(status, 11, "Col", MUTED)
+            self.number(status, 19, col + 1, TEXT)
+            self.label(status, 22, "Bytes", MUTED)
+            self.number(status, 32, doc.length, TEXT)
+            self.label(status, 35, if doc.crlf { "CRLF" } else { "LF" }, MUTED)
+        } else {
+            self.label(status, 1, message, if doc.dirty { ALERT } else { ACCENT })
+        }
+        self.label(status + 1, 1, "Ctrl-S Save  Ctrl-Q Quit  Arrows Move", TEXT)
+        if self.cols >= 60 { self.label(status + 1, 40, "Ctrl-A/E Home/End", TEXT) }
+        if self.cols >= 76 { self.label(status + 1, 60, "Ctrl-D Delete", TEXT) }
+        os.call(20, 0, 0, &self.cells[0] as i64, self.rows * self.cols, self.cols)
+    }
+}
+
+fn edit(inout doc: Document, inout screen: Screen, name: str) -> never {
+    if os.call(36, os.STDIN, 0, 0, 0, 0) != 0 || os.call(36, os.STDOUT, 0, 0, 0, 0) != 0 {
+        fail("requires console input and output")
+    }
+    let size = os.terminal_size()
+    if size <= 0 { fail("terminal size unavailable") }
+    screen.rows = min(size >> 32, MAX_ROWS)
+    screen.cols = min(size & 0xffffffff, MAX_COLS)
+    if screen.rows < 6 || screen.cols < 40 { fail("requires at least 40 columns and 6 rows") }
+    doc.load(name)
+    os.println("edit: Ctrl-S save, Ctrl-Q quit")
+    os.call(9, 0, 0, 0, 0, 0)
+    var notice = Notice.Normal
+    loop {
+        screen.paint(&doc, name, message(notice))
+        var key: u8 = 0
+        if unsafe { os.read_fd(os.STDIN, &key, 1) } != 1 {
+            os.call(9, 0, 0, 0, 0, 0)
+            fail("console input stopped")
+        }
+        if key == CTRL_Q {
+            if !doc.dirty || notice == Notice.Discard { break }
+            notice = Notice.Discard
+        } else {
+            notice = if key == CTRL_S { doc.save(name) } else { doc.key(key) }
+        }
+    }
+    os.call(9, 0, 0, 0, 0, 0)
+    if doc.dirty { os.println("edit: unsaved changes discarded") }
+    os.exit(0)
+}
+
+export fn kaguya_main(args: *u8, count: i64) -> never {
+    if count == 0 { fail("usage: edit <file>") }
+    let name = unsafe { make_str(args, count) }
+    match os.file_path_error(name) { Some(reason) => fail(reason), None => {} }
+    for byte in name { if byte < 32 || byte > 126 { fail("expected an ASCII file name") } }
+    unsafe { edit(&DOCUMENT, &SCREEN, name) }
+}

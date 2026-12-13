@@ -31,7 +31,7 @@ output="$PWD/target/jihoo-kernel/$mode"
 mkdir -p "$output/esp/EFI/BOOT"
 compiler="${CC:-clang}"
 if [[ "$mode" == shell || "$mode" == nvme-shell || "$mode" == hardware-shell ]]; then
-    JIHOO_BIN="$JIHOO_BIN" KAGUYA_USER_OUTPUT="$output/user" bash user/build-jihoo.sh verify init ls cat write rm ping wget
+    JIHOO_BIN="$JIHOO_BIN" KAGUYA_USER_OUTPUT="$output/user" bash user/build-jihoo.sh verify init ls cat write rm ping wget edit
 elif [[ "$mode" == ring3-test || "$mode" == filesystem-test || "$mode" == scheduler-test ]]; then
     JIHOO_BIN="$JIHOO_BIN" KAGUYA_USER_OUTPUT="$output/user" bash user/build-jihoo.sh verify
 fi

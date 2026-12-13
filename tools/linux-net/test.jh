@@ -1,0 +1,118 @@
+import linux_net
+import file_table
+import fat
+import filesystem
+import shared
+import kernel_sync
+import net_wire as wire
+import net_link
+import net_base
+import net_tcp
+import net_udp
+
+extern fn jihoo_test_user_pages(base: u64)
+static DATA: [u8; 16384] = zeroed([u8; 16384])
+
+export fn jihoo_irq_save() -> u64 { 0 }
+export fn jihoo_irq_enable() { panic("unexpected interrupt") }
+export fn jihoo_pause() { panic("unexpected contention") }
+export fn kaguya_console_read(data: *u8, n: u64) -> i64 { panic("console") }
+export fn kaguya_console_write(data: *u8, n: u64) -> i64 { panic("console") }
+export fn kaguya_device_log(data: *u8, n: u64) {}
+export fn kaguya_network_clock() -> u64 { 0 }
+export fn kaguya_network_random() -> u32 { 1 }
+export fn kaguya_network_timers() {}
+export fn kaguya_event_generation(key: u64) -> u64 { 0 }
+export fn kaguya_wake_event(key: u64) {}
+export fn kaguya_forget_event(key: u64) {}
+export fn kaguya_receive_udp(src: u32, dst: u32, data: *u8, n: u64) { panic("unexpected packet") }
+export fn kaguya_receive_tcp(src: u32, dst: u32, data: *u8, n: u64) { panic("unexpected packet") }
+export fn no_io(ctx: *u8, lba: u64, blocks: u32, data: *u8) -> i32 { panic("unexpected disk access") }
+
+fn reply(flags: u8, seq: u32, ack: u32, body: str) {
+    let sent = net_link.sent()
+    assert(sent[23] == 6 && wire.ip(sent, 30) == net_base.GATEWAY && wire.get16(sent, 36) == 8080, "TCP destination")
+    var bytes: [u8; 64] = [0; 64]
+    wire.put16(&bytes[0], 0, 8080)
+    wire.put16(&bytes[0], 2, wire.get16(sent, 34))
+    wire.put32(&bytes[0], 4, seq)
+    wire.put32(&bytes[0], 8, ack)
+    bytes[12] = 0x50
+    bytes[13] = flags
+    wire.put16(&bytes[0], 14, 4096)
+    unsafe { mem_copy(&bytes[20], body.ptr, body.len) }
+    wire.put16(&bytes[0], 16, wire.transport(net_base.GATEWAY, net_base.HOST, 6, bytes[0..20 + body.len]))
+    net_tcp.incoming(net_base.GATEWAY, net_base.HOST, bytes[0..20 + body.len])
+}
+
+export fn kaguya_wait_event(key: u64, deadline: u64, generation: u64) {
+    assert(net_link.sent()[47] == 2 && wire.get32(net_link.sent(), 38) == 1, "expected TCP SYN")
+    reply(0x12, 100, 2, "")
+}
+
+fn main() {
+    let volume = unsafe { filesystem.Volume.new(fat.DataIo { context: null, read: no_io, write: no_io, clusters: 16 }) }
+    let files = file_table.FileTable.with_console(shared.Shared.new(kernel_sync.Spinlock.new(volume)))
+    let ro = unsafe { (&DATA[0] as u64 + 4095) & !4095 }
+    unsafe { jihoo_test_user_pages(ro) }
+    let rw = ro + 4096
+    let invalid = rw + 4096
+    let addr = ro + 1
+    let size = rw + 65
+    let buf = rw + 129
+    let dest = addr as *u8
+    let result = unsafe { make_slice(rw as *u8, 256) }
+    net_base.poll()
+    assert(linux_net.dispatch(41, 10, 1, 0, 0, 0, 0, files) == -97, "IPv6")
+    assert(linux_net.dispatch(41, 2, 1, 17, 0, 0, 0, files) == -93, "protocol mismatch")
+    assert(linux_net.dispatch(41, 2, 0x801, 0, 0, 0, 0, files) == -95, "nonblocking")
+    assert(linux_net.dispatch(42, 1, addr, 16, 0, 0, 0, files) == -88, "console")
+    let udp = linux_net.dispatch(41, 2, 0x80002, 17, 0, 0, 0, files) as u64
+    assert(files.cloexec(udp).unwrap(), "SOCK_CLOEXEC")
+    wire.put_ip(size as *u8, 0, 10)
+    assert(linux_net.dispatch(55, udp, 1, 3, rw, size, 0, files) == 0 && wire.ip(result, 0) == 2 && wire.ip(result, 65) == 4, "SO_TYPE")
+    assert(linux_net.dispatch(49, udp, invalid - 15, 16, 0, 0, 0, files) == -14, "split user address")
+    assert(linux_net.dispatch(49, udp, addr, 15, 0, 0, 0, files) == -22, "short sockaddr")
+    unsafe { dest[0] = 2 }
+    wire.put16(dest, 2, 9000)
+    assert(linux_net.dispatch(49, udp, addr, 16, 0, 0, 0, files) == 0, "UDP bind")
+    assert(linux_net.dispatch(44, udp, buf, 3, 0, 0, 0, files) == -89, "missing destination")
+    wire.put_ip(dest, 4, net_base.GATEWAY)
+    wire.put16(dest, 2, 8080)
+    assert(linux_net.dispatch(44, udp, buf, 1473, 0, addr, 16, files) == -90, "UDP size")
+    assert(linux_net.dispatch(44, udp, buf, 3, 0, addr, 16, files) == 3, "UDP sendto")
+    let sent = net_link.sent()
+    assert(sent[23] == 17 && wire.get16(sent, 34) == 9000 && wire.get16(sent, 36) == 8080, "UDP ports")
+    assert(linux_net.dispatch(42, udp, addr, 16, 0, 0, 0, files) == 0, "UDP connect")
+    assert(linux_net.dispatch(44, udp, buf, 1, 0x4000, 0, 0, files) == 1, "connected UDP send")
+    assert(linux_net.dispatch(44, udp, 0, 0, 0, 0, 0, files) == 0 && net_link.sent().len == 42, "empty UDP packet")
+    assert(linux_net.dispatch(44, udp, invalid, 1, 0, 0, 0, files) == -14, "supervisor payload")
+    let packet: [u8; 12] = [0x1f, 0x90, 0x23, 0x28, 0, 12, 0, 0, 1, 2, 3, 4]
+    net_udp.incoming(net_base.GATEWAY, net_base.HOST, packet)
+    assert(linux_net.dispatch(45, udp, ro, 2, 0, rw, size, files) == -14, "readonly payload")
+    assert(linux_net.dispatch(45, udp, buf, 2, 0, ro, size, files) == -14, "readonly sender")
+    assert(linux_net.dispatch(45, udp, buf, 2, 0, rw, ro, files) == -14, "readonly socklen")
+    assert(linux_net.dispatch(45, udp, buf, 2, 0x20, rw, size, files) == 4, "MSG_TRUNC")
+    assert(wire.ip(result, 65) == 16 && wire.get16(result, 2) == 8080 && wire.ip(result, 4) == 0, "short sockaddr output")
+    assert(wire.get16(result, 129) == 0x0102 && result[131] == 0, "payload truncation")
+    net_udp.incoming(net_base.GATEWAY, net_base.HOST, packet)
+    assert(linux_net.dispatch(45, udp, buf, 8, 0, rw, size, files) == 4, "UDP recvfrom")
+    assert(wire.ip(result, 4) == net_base.GATEWAY && wire.get32(result, 129) == 0x01020304, "UDP sender and payload")
+    files.close(udp).unwrap()
+    assert(linux_net.dispatch(42, udp, addr, 16, 0, 0, 0, files) == -9, "closed descriptor")
+
+    let tcp = linux_net.dispatch(41, 2, 1, 0, 0, 0, 0, files) as u64
+    assert(linux_net.dispatch(55, tcp, 1, 3, rw, size, 0, files) == 0 && wire.ip(result, 0) == 1, "stream SO_TYPE")
+    assert(linux_net.dispatch(45, tcp, buf, 1, 0, 0, 0, files) == -107, "disconnected")
+    assert(linux_net.dispatch(42, tcp, addr, 16, 0, 0, 0, files) == 0, "TCP handshake")
+    assert(linux_net.dispatch(42, tcp, addr, 16, 0, 0, 0, files) == -106, "already connected")
+    unsafe { mem_copy(buf as *u8, "GET".ptr, 3) }
+    assert(linux_net.dispatch(44, tcp, buf, 3, 0x4000, 0, 0, files) == 3, "TCP send")
+    assert(net_link.sent().len == 57 && net_link.sent()[54] == 71, "TCP payload")
+    reply(0x11, 101, 5, "HTTP")
+    assert(linux_net.dispatch(45, tcp, buf, 8, 0x100, 0, 0, files) == 4 && wire.get32(result, 129) == 0x48545450, "waitall with FIN")
+    assert(linux_net.dispatch(45, tcp, buf, 1, 0, 0, 0, files) == 0, "EOF")
+    files.close(tcp).unwrap()
+    reply(0x10, 106, 6, "")
+    println("jihoo Linux sockets passed UDP datagrams, TCP handshake, transfer, FIN and user memory checks")
+}

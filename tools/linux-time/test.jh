@@ -1,0 +1,80 @@
+import std.uefi
+import task
+import linux_user as user
+import linux_time as time
+import linux_tty
+
+fn wall(year: u16, month: u8, day: u8, zone: i16, expected: i64) {
+    unsafe {
+        uefi.RTC.year = year
+        uefi.RTC.month = month
+        uefi.RTC.day = day
+        uefi.RTC.time_zone = zone
+    }
+    time.init()
+    assert(time.dispatch(201, 0, 0, 0, 0) == expected, "UTC conversion")
+}
+
+fn get(p: u64) -> i64 {
+    var value: i64 = 0
+    unsafe { mem_copy(&value as *u8, p as *u8, 8) }
+    value
+}
+
+fn request(p: u64, seconds: i64, nanos: i64) {
+    let value = [seconds, nanos]
+    unsafe { mem_copy(p as *u8, &value[0] as *u8, 16) }
+}
+
+fn main() {
+    let out = user.start() + 1
+    let req = user.start() + 48
+    wall(1900, 1, 1, 0, -2208988800)
+    wall(1970, 1, 1, 480, 28800)
+    wall(1970, 1, 1, -540, -32400)
+    wall(1970, 1, 1, 2047, 0)
+    wall(2000, 2, 29, 0, 951782400)
+    wall(2100, 2, 29, 0, -5)
+    wall(2100, 3, 1, 0, 4107542400)
+    wall(2400, 2, 29, 0, 13574563200)
+    wall(9999, 12, 31, 0, 253402214400)
+    wall(2026, 4, 31, 0, -5)
+    wall(2026, 0, 31, 0, -5)
+    wall(2026, 1, 1, 1441, -5)
+    unsafe { uefi.RTC.hour = 23; uefi.RTC.minute = 59; uefi.RTC.second = 59; uefi.RTC.nanosecond = 999999999 }
+    wall(2026, 12, 31, 0, 1798761599)
+    unsafe { uefi.FAILED = true }
+    assert(time.dispatch(96, out, out + 16, 0, 0) == 0, "gettimeofday")
+    assert(get(out) == 1798761599 && get(out + 8) == 990000 && get(out + 16) == 0, "timeval and timezone")
+    assert(time.dispatch(96, 0, 0, 0, 0) == 0 && time.dispatch(96, out, req, 0, 0) == -14, "optional outputs")
+    assert(time.dispatch(229, 1, out, 0, 0) == 0 && get(out) == 0 && get(out + 8) == 10000000, "resolution")
+    assert(time.dispatch(229, 0, 0, 0, 0) == 0 && time.dispatch(228, 2, out, 0, 0) == -22, "clock checks")
+    assert(time.dispatch(228, 1, out + 32, 0, 0) == -14 && time.dispatch(201, req, 0, 0, 0) == -14, "readonly")
+    request(req, 0, 1)
+    assert(time.dispatch(35, req, 0, 0, 0) == 0 && task.clock() == 1, "subtick sleep")
+    assert(time.dispatch(201, out, 0, 0, 0) == 1798761600 && get(out) == 1798761600, "midnight carry")
+    request(req, 1, 10000001)
+    assert(time.dispatch(230, 1, 0, req, out) == 0 && task.clock() == 103, "relative sleep")
+    request(req, 2, 10)
+    assert(time.dispatch(230, 1, 1, req, req) == 0 && task.clock() == 201, "absolute sleep")
+    assert(time.dispatch(230, 1, 1, req, 0) == 0 && task.clock() == 201, "past deadline")
+    request(req, 1798761603, 30000000)
+    assert(time.dispatch(230, 0, 1, req, 0) == 0 && task.clock() == 304, "wall deadline")
+    assert(time.dispatch(228, 0, out, 0, 0) == 0 && get(out) == 1798761603 && get(out + 8) == 30000000, "wall")
+    assert(time.dispatch(228, 1, out, 0, 0) == 0 && get(out) == 3 && get(out + 8) == 40000000, "monotonic")
+    request(req, -1, 0)
+    assert(time.dispatch(35, req, 0, 0, 0) == -22, "negative seconds")
+    request(req, 0, 1000000000)
+    assert(time.dispatch(35, req, 0, 0, 0) == -22, "invalid nanoseconds")
+    request(req, 0x7fffffffffffffff, 0)
+    assert(time.dispatch(35, req, 0, 0, 0) == -75, "overflow")
+    assert(time.dispatch(35, req + 1, 0, 0, 0) == -14 && time.dispatch(35, req, req, 0, 0) == -14, "sleep pointers")
+    request(req, 3600, 0)
+    unsafe { linux_tty.AT = task.clock() + 7 }
+    assert(time.dispatch(35, req, 0, 0, 0) == -4 && task.clock() == 314, "interrupt long relative sleep")
+    unsafe { linux_tty.AT = task.clock() + 1 }
+    assert(time.dispatch(230, 1, 1, req, 0) == -4 && task.clock() == 319, "interrupt absolute sleep")
+    time.init()
+    assert(time.dispatch(96, out, 0, 0, 0) == -5 && time.dispatch(228, 1, out, 0, 0) == 0, "failed RTC")
+    println("jihoo Linux time: Gregorian dates, RTC offsets, ticks, sleep and output bounds passed")
+}

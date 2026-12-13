@@ -12,6 +12,7 @@ extern uint32_t jihoo_usb_neutral(uint32_t);
 extern void jihoo_usb_report(const uint8_t *);
 extern int32_t jihoo_usb_key(void);
 extern uint8_t jihoo_usb_ascii(uint8_t, uint8_t);
+extern bool jihoo_usb_take_interrupt(void);
 static _Alignas(4096) struct Trb trbs[256];
 static unsigned fences;
 void jihoo_dma_fence(void) { __atomic_thread_fence(__ATOMIC_SEQ_CST); fences++; }
@@ -36,12 +37,14 @@ int main(void) {
     assert((jihoo_usb_neutral(UINT32_MAX) & ((1u<<31)|(1<<16)|(127<<17)|(1<<4)|2)) == 0);
     for (uint8_t key = 4; key <= 29; key++) {
         assert(jihoo_usb_ascii(key, 0) == 'a'+key-4);
+        assert(jihoo_usb_ascii(key, 1) == key-3 && jihoo_usb_ascii(key, 16) == key-3);
         assert(jihoo_usb_ascii(key, 2) == 'A'+key-4 && jihoo_usb_ascii(key, 32) == 'A'+key-4);
     }
     assert(jihoo_usb_ascii(42, 0) == 8 && jihoo_usb_ascii(41, 0) == 27);
     assert(jihoo_usb_ascii(52, 0) == '\'' && jihoo_usb_ascii(52, 2) == '"');
     assert(jihoo_usb_ascii(49, 0) == '\\' && jihoo_usb_ascii(56, 2) == '?');
     assert(jihoo_usb_ascii(50, 0) == 0 && jihoo_usb_ascii(255, 0) == 0);
+    assert(jihoo_usb_ascii(75, 0) == 0x84 && jihoo_usb_ascii(78, 0) == 0x85);
     report(0, 4); assert(jihoo_usb_key() == 'a' && jihoo_usb_key() == -1);
     report(0, 4); assert(jihoo_usb_key() == -1);
     report(0, 0); report(2, 4); assert(jihoo_usb_key() == 'A');
@@ -53,5 +56,16 @@ int main(void) {
     for (unsigned i = 0; i < 300; i++) {
         report(0, 6); report(0, 0); assert(jihoo_usb_key() == 'c');
     }
+    for (unsigned i = 0; i < 256; i++) {
+        report(0, 75); report(0, 0);
+        assert(!jihoo_usb_take_interrupt());
+        report(1, 6); report(0, 0);
+        report(0, 78); report(0, 0);
+        assert(jihoo_usb_take_interrupt() && !jihoo_usb_take_interrupt());
+        assert(jihoo_usb_key() == 0x85 && jihoo_usb_key() == -1);
+    }
+    for (unsigned i = 0; i < 255; i++) { report(0, 4); report(0, 0); }
+    report(1, 6);
+    assert(jihoo_usb_take_interrupt() && jihoo_usb_key() == -1);
     puts("jihoo USB helpers: DMA ring cycles, PORTSC power, HID shifts/rollover, queue capacity and wrap passed");
 }

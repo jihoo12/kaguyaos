@@ -46,6 +46,11 @@ jihoo_syscall_entry:
     pushq %r15
     pushq %rdi
     pushq %rsi
+    # The Linux syscall ABI preserves the argument registers across a call.
+    pushq %rdx
+    pushq %r8
+    pushq %r9
+    pushq %r10
     cld
     subq $64, %rsp
     movq %r10, 32(%rsp)
@@ -57,6 +62,10 @@ jihoo_syscall_entry:
     movq %rsi, %r8
     call jihoo_syscall_dispatch
     addq $64, %rsp
+    popq %r10
+    popq %r9
+    popq %r8
+    popq %rdx
     popq %rsi
     popq %rdi
     popq %r15
@@ -90,6 +99,7 @@ jihoo_run_user:
     pushq $0x202
     pushq $0x23
     pushq %rcx
+    xorl %edx, %edx
     swapgs
     iretq
 

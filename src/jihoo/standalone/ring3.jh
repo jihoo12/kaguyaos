@@ -8,6 +8,7 @@ import processor
 import cpu
 import task
 import scheduler
+import linux
 
 extern fn jihoo_probe_data() -> *u8
 extern fn jihoo_probe_size() -> u64
@@ -28,7 +29,10 @@ fn user_range(pointer: u64, length: u64) -> bool {
 }
 
 export fn jihoo_syscall_dispatch(id: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 {
-    if task.ready() { return scheduler.dispatch(id, a, b, c, d, e) }
+    if task.ready() {
+        if linux.current() { return linux.dispatch(id, a, b, c, d, e, f) as u64 }
+        return scheduler.dispatch(id, a, b, c, d, e)
+    }
     unsafe {
         CALLS += 1
         if id == 5 { jihoo_finish_user(a) }

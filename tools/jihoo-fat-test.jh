@@ -79,7 +79,9 @@ fn raw_fat() {
 
     unsafe { mem_fill(&disk.bytes[512], 0xff, 64 * 512) }
     disk.put(16383, 0)
+    let scans = disk.calls
     assert(fat.jihoo_fat_alloc(0xffffffff, &output, ctx, read_block, write_block) == 0, "last FAT slot")
+    assert(disk.calls == scans + 65, "expected one read per FAT sector plus a write")
     assert(output == 16383 && disk.get(16383) == 0xffff, "allocated cluster must terminate chain")
     assert(fat.jihoo_fat_alloc(0xffffffff, &output, ctx, read_block, write_block) == -5, "full FAT")
     disk.put(2, 0)
@@ -130,7 +132,9 @@ fn raw_directory() {
     assert(disk.bytes == expected, "directory write changed neighbouring bytes")
     assert(fat.jihoo_dir_read(255, &output[1], ctx, read_block) == 0, "read last directory slot")
     assert(output[1..33] == entry[0..32] && output[0] == 0xa5 && output[33] == 0xa5, "entry and guards")
+    let search = disk.calls
     assert(fat.jihoo_dir_find(name.ptr, 21, &output[1], ctx, read_block) == 255, "maximum name")
+    assert(disk.calls == search + 16, "directory scan read a sector more than once")
     assert(fat.jihoo_dir_find("absent".ptr, 6, &output[1], ctx, read_block) == 256, "absent name")
     assert(fat.jihoo_dir_find(name.ptr, 0, &output[1], ctx, read_block) == -2, "empty name")
     assert(fat.jihoo_dir_find(name.ptr, 22, &output[1], ctx, read_block) == -2, "long name")
@@ -152,6 +156,53 @@ fn raw_directory() {
     assert(disk.bytes == saved, "failed directory write changed disk")
 }
 
+fn directory_contract(io: fat.DataIo) {
+    var v = unsafe { filesystem.Volume.new(io) }
+    v.format().unwrap()
+    v.create("flat", "root".ptr, 4).unwrap()
+    let saved = v.open("flat", false, false).unwrap()
+    v.mkdir("/lib/").unwrap()
+    v.mkdir("./lib/std").unwrap()
+    v.mkdir("lib//std/abcdefghijklmnopqrstuvwxy12").unwrap()
+    assert(v.mkdir("lib/std/abcdefghijklmnopqrstuvwxy123").unwrap_err() == -22, "oversized directory")
+    assert(v.mkdir("lib/std").unwrap_err() == -18, "duplicate directory")
+    assert(v.mkdir("missing/new").unwrap_err() == -6, "missing parent")
+    assert(v.stat("flat/../lib").unwrap_err() == -20, "walked through a file")
+    assert(v.stat("flat/").unwrap_err() == -20, "file with trailing slash")
+    assert(v.rmdir("/").unwrap_err() == -23, "root removal")
+    assert(v.rmdir("flat").unwrap_err() == -20, "removed file as directory")
+    assert(v.delete("lib").unwrap_err() == -19, "removed directory as file")
+    assert(v.rename("lib", "lib/std/inside", false).unwrap_err() == -2, "created cycle")
+    assert(v.open_options("lib", true, false, true).unwrap_err() == -18, "exclusive create")
+    assert(v.open("lib", false, false).unwrap_err() == -19, "directory opened as file")
+    assert(v.stat("lib//std/../..").unwrap() == (1, 0, true), "root handle")
+    assert(v.rmdir("lib/.").unwrap_err() == -23, "removed current directory")
+    let inode = v.stat("lib/std").unwrap().0
+    assert(v.directory_path(inode).unwrap().as_str() == "/lib/std", "nested directory path")
+    v.create("lib/std/flat", "child".ptr, 5).unwrap()
+    let child = v.open("lib/std/flat", false, false).unwrap()
+    assert(v.list().unwrap().len() == 2 && v.list_dir("lib").unwrap().len() == 1, "listing leaked children")
+    assert(v.rmdir("lib/std").unwrap_err() == -21, "removed nonempty directory")
+    v.mkdir("empty").unwrap()
+    v.rename("lib", "empty", false).unwrap()
+    assert(v.directory_path(inode).unwrap().as_str() == "/empty/std", "lost renamed directory")
+    assert(v.size(child).unwrap() == 5 && v.size(saved).unwrap() == 4, "moved file generation")
+    v.rename("/empty/std/flat", "flat", false).unwrap()
+    assert(v.size(saved).unwrap_err() == -6 && v.size(child).unwrap() == 5, "stale replaced handle")
+    drop(v)
+    var next = unsafe { filesystem.Volume.new(io) }
+    assert(next.read_file("//flat").unwrap().as_slice() == "child".as_bytes(), "lost moved bytes after remount")
+    next.rmdir("empty/std/abcdefghijklmnopqrstuvwxy12").unwrap()
+    let before = next.stat("empty/std").unwrap().0
+    next.rmdir("empty/std/").unwrap()
+    next.mkdir("empty/std").unwrap()
+    assert(next.directory_path(before).unwrap_err() == -6, "stale directory inode after slot reuse")
+    next.rmdir("empty/std").unwrap()
+    next.rmdir("empty").unwrap()
+    next.delete("flat").unwrap()
+    assert(next.list().unwrap().is_empty(), "directory cleanup")
+}
+
 fn filesystem_contract() {
     var disk = ramdisk.RamDisk { base: null, sectors: ramdisk.RAM_BYTES / 512 }
     let io = unsafe { ramdisk.io(&disk) }
@@ -159,6 +210,7 @@ fn filesystem_contract() {
     assert(unsafe { io.read(io.context, 1, 1, &sector[0]) } == -1, "FAT unavailable before mount")
     var bytes = Vec(u8).filled(ramdisk.RAM_BYTES as i64, 0)
     disk.base = &bytes[0]
+    directory_contract(io)
     var volume = unsafe { filesystem.Volume.new(io) }
     volume.format().unwrap()
     assert(bytes[512..516] == [0xf8 as u8, 0xff, 0xff, 0xff][0..4], "reserved FAT entries")
@@ -182,7 +234,7 @@ fn filesystem_contract() {
     assert(id != next && volume.read_at(id, 0, &partial[0], 8000).unwrap_err() == -6, "stale ID")
     volume.delete("offset").unwrap()
     assert(volume.open("", true, false).unwrap_err() == -2, "empty file name")
-    assert(volume.open("abcdefghijklmnopqrstuv", true, false).unwrap_err() == -2, "long file name")
+    assert(volume.open("abcdefghijklmnopqrstuv", true, false).unwrap_err() == -22, "long file name")
     let name = "가가가가가가가"
     volume.create(name, "utf8".ptr, 4).unwrap()
     assert(volume.read_file(name).unwrap().as_slice() == "utf8".as_bytes(), "21-byte UTF-8 name")

@@ -1,0 +1,26 @@
+extern fn test_busy()
+static KEYS: [u8; 8192] = zeroed([u8; 8192])
+static POS: i64 = 0
+static SIZE: i64 = 0
+pub static CTRL_C: bool = false
+
+pub fn take_interrupt() -> bool { unsafe { atomic_swap(&CTRL_C, false) } }
+
+pub fn input(text: str) {
+    unsafe {
+        assert(POS == SIZE && text.len <= 8192, "unexpected queued keys")
+        mem_copy(&KEYS[0], text.ptr, text.len)
+        POS = 0
+        SIZE = text.len
+    }
+}
+
+pub fn read(output: *u8, length: u64) -> i64 {
+    unsafe {
+        assert(POS < SIZE && length == 1, "unexpected keyboard read")
+        if POS == 0 { test_busy() }
+        *output = KEYS[POS]
+        POS += 1
+    }
+    1
+}

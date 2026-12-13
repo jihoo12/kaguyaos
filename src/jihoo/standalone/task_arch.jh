@@ -14,7 +14,7 @@ pub export fn kaguya_online_cpus() -> u64 { smp.online() }
 export fn kaguya_kick_cpu(index: u64) { smp.kick(index) }
 export fn kaguya_kernel_root() -> u64 { memory.root() }
 
-export fn kaguya_prepare_switch(index: u64, stack: u64, user_stack: u64, user_gs: u64, root: u64) {
+export fn kaguya_prepare_switch(index: u64, stack: u64, user_stack: u64, user_gs: u64, user_fs: u64, root: u64) {
     unsafe {
         let local = processor.current()
         if index != local.cpu_index as u64 { panic("wrong switch CPU") }
@@ -23,6 +23,7 @@ export fn kaguya_prepare_switch(index: u64, stack: u64, user_stack: u64, user_gs
             cpu.set_kernel_stack(index, stack)
         }
         local.user_stack = user_stack
+        processor.jihoo_write_msr(0xc0000100, user_fs)
         processor.jihoo_write_msr(0xc0000102, user_gs)
         jihoo_write_cr3(root)
     }

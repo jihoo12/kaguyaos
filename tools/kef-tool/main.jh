@@ -2,6 +2,7 @@ import std.env
 import std.os
 import std.fs
 import filesystem
+import elf_header
 import fat
 
 extern fn pread(fd: i32, buffer: *u8, count: u64, offset: i64) -> i64
@@ -43,7 +44,7 @@ export fn image_write(context: *u8, lba: u64, count: u32, input: *u8) -> i32 {
 
 fn operation() -> Result((), str) {
     let args = env.args()
-    if args.len() < 3 { return Err("usage: kef-tool format|check|list|insert|extract|delete IMAGE [SOURCE NAME]") }
+    if args.len() < 3 { return Err("usage: kef-tool format|check|list|mkdir|rmdir|insert|insert-linux|extract|delete IMAGE [SOURCE NAME]") }
     let command = args[1]
     let file = match os.File.open_with(args[2], 2, 0) { Ok(file) => file, Err(_) => return Err("cannot open image") }
     let bytes = unsafe { lseek(file.fd(), 0, 2) }
@@ -60,11 +61,35 @@ fn operation() -> Result((), str) {
         if volume.check().is_err() { return Err("unrecognized image; use the explicit format command to initialize it") }
         if command == "check" { println("KAGFAT16 image recognized") }
         else if command == "list" {
-            let entries = match volume.list() { Ok(entries) => entries, Err(_) => return Err("list failed") }
-            for entry in entries { println(entry.name.as_str() + " " + entry.size.to_string().as_str()) }
-        } else if command == "insert" {
-            if args.len() != 5 { return Err("usage: kef-tool insert IMAGE SOURCE NAME") }
+            if args.len() > 4 { return Err("usage: kef-tool list IMAGE [PATH]") }
+            let path = if args.len() == 4 { args[3] } else { "/" }
+            let entries = match volume.list_dir(path) { Ok(entries) => entries, Err(_) => return Err("list failed") }
+            for entry in entries {
+                if entry.first_cluster == 0xffff { println(entry.name.as_str() + "/") }
+                else { println(entry.name.as_str() + " " + entry.size.to_string().as_str()) }
+            }
+        } else if command == "mkdir" {
+            if args.len() != 4 { return Err("usage: kef-tool mkdir IMAGE PATH") }
+            match volume.mkdir(args[3]) {
+                Ok(()) => {}
+                Err(-18) => {
+                    let Ok(info) = volume.stat(args[3]) else { return Err("stat failed") }
+                    if !info.2 { return Err("directory name belongs to a file") }
+                }
+                Err(_) => return Err("mkdir failed")
+            }
+        } else if command == "rmdir" {
+            if args.len() != 4 { return Err("usage: kef-tool rmdir IMAGE PATH") }
+            if volume.rmdir(args[3]).is_err() { return Err("rmdir failed") }
+        } else if command == "insert" || command == "insert-linux" {
+            if args.len() != 5 { return Err("usage: kef-tool insert|insert-linux IMAGE SOURCE NAME") }
             let data = match fs.read_bytes(args[3]) { Ok(bytes) => bytes, Err(_) => return Err("cannot read source") }
+            if command == "insert-linux" {
+                match elf_header.inspect(data) {
+                    Err(reason) => { println(reason); return Err("unsupported Linux executable") }
+                    Ok(_) => {}
+                }
+            }
             let pointer: *u8 = if data.len() == 0 { null } else { unsafe { &data[0] } }
             if volume.create(args[4], pointer, data.len() as u64).is_err() { return Err("insert failed") }
             println("Inserted " + args[4] + " (" + (data.len() as u64).to_string().as_str() + " bytes)")

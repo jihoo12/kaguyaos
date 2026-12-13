@@ -1,0 +1,229 @@
+import std.env
+import std.sys
+
+extern fn kaguya_main(args: *u8, count: i64) -> never
+export fn kaguya_rdtsc() -> u64 { 0 }
+
+struct Session {
+    test: String
+    name: String
+    file: String
+    keys: String
+    expected: String
+    notice: String
+    output: String
+    position: i64
+    offset: i64
+    open: bool
+    checked_parent: bool
+    clears: i64
+    saves: i64
+    expected_saves: i64
+    error: bool
+}
+
+static ACTIVE: *Session = null
+
+impl Session {
+    fn frame(inout self, cells: *u32, count: i64, width: i64) {
+        let narrow = self.test == "scroll"
+        let large = self.test == "large-screen"
+        let height = if large { 48 } else if narrow { 6 } else { 24 }
+        assert(width == if large { 120 } else if narrow { 40 } else { 88 }, "width")
+        assert(count == width * height && self.clears == 1, "frame layout")
+        var text = String.with_capacity(count)
+        var cursor = -1
+        for i in 0..count {
+            let ch = unsafe { cells[i * 3] }
+            assert(ch >= 32 && ch < 127, "invalid screen glyph")
+            text.push(ch as u8)
+            if unsafe { cells[i * 3 + 2] } == 0x68dfc4 {
+                assert(cursor == -1, "more than one cursor")
+                cursor = i
+            }
+        }
+        assert(cursor >= width && cursor < (height - 2) * width, "missing cursor")
+        assert(text.contains("EDIT") && text.contains("note"), "missing title")
+        if self.test == "max-path" { assert(text.contains("...") && text.contains("xnote"), "truncated path lost basename") }
+        assert(text.contains("Ctrl-Q Quit") && text.contains("Ctrl-S Save"), "missing hints")
+        if narrow && self.position == self.keys.len() - 2 {
+            assert(cursor == 3 * width + width - 2, "horizontal and vertical scrolling")
+            assert(text.as_str()[width + 4] == '4' && text.as_str()[width * 3 + 5] == '<', "scroll offset")
+        }
+        if text.contains("discard changes") || text.contains("retry") { assert(text.contains("* unsaved"), "missing unsaved marker") }
+        self.output += text.as_str()
+    }
+
+    fn check(self, status: i64) -> never {
+        assert(status == if self.error { 1 } else { 0 }, "editor exit: " + self.test.as_str() + " " + self.output.as_str())
+        assert(self.file == self.expected.as_str(), "file contents: " + self.test.as_str())
+        assert(self.output.contains(self.notice.as_str()), "missing notice: " + self.test.as_str())
+        assert(self.saves == self.expected_saves, "unexpected save count")
+        assert(!self.open && self.position == self.keys.len(), "leaked descriptor or early exit")
+        assert(self.checked_parent == (self.test == "new-path" || self.test == "missing-parent"), "parent directory check")
+        assert(self.clears == if self.error && self.test != "no-input" { 0 } else { 2 }, "unexpected clear")
+        sys.exit(0)
+    }
+}
+
+export fn kaguya_syscall(id: i64, a: i64, b: i64, c: i64, d: i64, e: i64) -> i64 {
+    unsafe {
+        inout s = &*ACTIVE
+        if id == 36 {
+            if a == 0 && s.test == "input-pipe" || a == 1 && s.test == "output-pipe" { return 2 }
+            return 0
+        }
+        if id == 44 {
+            if s.test == "no-size" { return -1 }
+            if s.test == "large-screen" { return (90 << 32) | 320 }
+            if s.test == "small" { return (5 << 32) | 39 }
+            if s.test == "scroll" { return (6 << 32) | 40 }
+            return (24 << 32) | 88
+        }
+        if id == 29 {
+            assert(c == 1 && make_str(a as *u8, b) == s.name.as_str(), "open must be read-only and preserve paths")
+            if s.test == "open-error" { return -3 }
+            if s.test == "directory" { return -19 }
+            if s.test == "not-dir" { return -20 }
+            if s.test.starts_with("new") || s.test == "missing-parent" { return -6 }
+            s.open = true
+            return 3
+        }
+        if id == 46 {
+            let path = make_str(a as *u8, b)
+            assert(c != 0 && d == 1 && e == 0 && !s.checked_parent, "parent directory lookup")
+            assert(path == if s.test == "new-path" { "src/notes/" } else { "missing/" }, "parent path")
+            s.checked_parent = true
+            return if s.test == "missing-parent" { -6 } else { 7 }
+        }
+        if id == 30 && a == 3 {
+            assert(s.open && c > 0, "bad file read")
+            if s.test == "read-error" { return -3 }
+            let n = min(min(c, 83), s.file.len() - s.offset)
+            if n != 0 { mem_copy(b as *u8, s.file.as_str().ptr + s.offset, n) }
+            s.offset += n
+            return n
+        }
+        if id == 32 {
+            assert(a == 3 && s.open, "bad close")
+            s.open = false
+            return 0
+        }
+        if id == 9 { s.clears += 1; return 0 }
+        if id == 20 {
+            assert(a == 0 && b == 0 && c % 4 == 0, "region origin or alignment")
+            s.frame(c as *u32, d, e)
+            return 0
+        }
+        if id == 30 {
+            if s.test == "no-input" { return 0 }
+            assert(a == 0 && c == 1 && s.position < s.keys.len(), "unexpected input: " + s.test.as_str())
+            *(b as *u8) = s.keys.as_str()[s.position]
+            s.position += 1
+            return 1
+        }
+        if id == 45 {
+            assert(!s.open && make_str(a as *u8, b) == s.name.as_str() && d >= 0 && d <= 16384 && e == 0, "save ABI")
+            s.saves += 1
+            if s.test == "retry" && s.saves == 1 { return -5 }
+            if s.test == "failed" { return -3 }
+            s.file = String.from(make_str(c as *u8, d))
+            return 0
+        }
+        if id == 31 {
+            if s.error && (s.test != "no-input" || s.clears == 2) { assert(a == 2, "error output must use stderr") }
+            s.output += make_str(b as *u8, c)
+            return c
+        }
+        if id == 5 { s.check(a) }
+        panic("unexpected syscall " + id.to_string().as_str())
+    }
+}
+
+fn main() {
+    let args = env.args()
+    let test = args[1]
+    var s = Session { test: String.from(test), name: "", file: "", keys: "", expected: "", notice: "", output: "",
+        position: 0, offset: 0, open: false, checked_parent: false, clears: 0, saves: 0, expected_saves: 1, error: false }
+    var name = "note"
+    let max_path = "a/".repeat(125) + "xnote"
+    let long_path = "/" + max_path.as_str()
+    match test {
+        "new" => { s.keys = "first\nseconx\x08d\x13\x11"; s.expected = "first\nsecond"; s.notice = "Saved" }
+        "new-empty" => { s.keys = "\x13\x11"; s.notice = "new file" }
+        "new-path" => {
+            name = "src/notes/first note"
+            s.keys = "abc\x13\x11"
+            s.expected = "abc"
+            s.notice = "Saved"
+        }
+        "max-path" => {
+            name = max_path.as_str()
+            s.file = "old"
+            s.keys = "\x05!\x13\x11"
+            s.expected = "old!"
+            s.notice = "* unsaved"
+        }
+        "empty" => { s.keys = "x\x08\x13\x11"; s.notice = "Saved" }
+        "large-screen" => { s.keys = "abc\x13\x11"; s.expected = "abc" }
+        "unchanged" => {
+            s.file = "plain"; s.keys = "\x08\x13\x11"; s.expected = "plain"; s.expected_saves = 0; s.notice = "Unchanged"
+        }
+        "edit" => { s.file = "note\nworld"; s.keys = "\x05!\x82\x01B\x04\x05.\x13\x11"; s.expected = "note!\nBorld." }
+        "vertical" => {
+            s.file = "abcdef\nx\nsecond"
+            s.keys = "\x05\x82\x82!\x83\x83?\x13\x11"
+            s.expected = "abcdef?\nx\nsecond!"
+        }
+        "crlf" => { s.file = "one\r\ntwo\r\n"; s.keys = "\x05\x80\x08\n\t\x05\x04\x13\x11"; s.expected = "one\r\n\ttwo"; s.notice = "CRLF" }
+        "tabs" => { s.file = "\tA\nxyabc"; s.keys = "\x80\x82!\x13\x11"; s.expected = "\tA\nxyab!c" }
+        "discard" => {
+            s.file = "old"; s.keys = "new\x11\x81\x11\x11"; s.expected = "old"; s.expected_saves = 0; s.notice = "discard changes"
+        }
+        "retry" => { s.file = "old"; s.keys = "\x05x\x13!\x13\x11"; s.expected = "oldx!"; s.expected_saves = 2; s.notice = "Disk full" }
+        "failed" => { s.file = "old"; s.keys = "n\x13\x11\x11"; s.expected = "old"; s.notice = "Save failed" }
+        "scroll" => {
+            s.file = "1\n2\n3\n4\n5\n6\n"
+            let extra = "x".repeat(35)
+            s.keys = "\x82\x82\x82\x82\x82" + extra.as_str() + "\x13\x11"
+            s.expected = "1\n2\n3\n4\n5\n" + extra.as_str() + "6\n"
+        }
+        "limit" => {
+            s.file = "x".repeat(16384)
+            s.keys = "!\x04y\x13\x11"
+            s.expected = "y" + "x".repeat(16383).as_str()
+            s.notice = "limit reached"
+        }
+        _ => {
+            s.expected_saves = 0
+            s.error = true
+            match test {
+                "missing-name" => { name = ""; s.notice = "usage" }
+                "missing-parent" => { name = "missing/note"; s.notice = "no such file or directory" }
+                "directory" => { name = "notes"; s.notice = "is a directory" }
+                "not-dir" => { name = "file/note"; s.notice = "not a directory" }
+                "trailing-slash" => { name = "note/"; s.notice = "expected a file name" }
+                "long-dir" => { name = "over-twenty-seven-byte-directory/note"; s.notice = "27 bytes" }
+                "long-path" => { name = long_path.as_str(); s.notice = "255 bytes" }
+                "long-name" => { name = "more-than-twenty-one-bytes"; s.notice = "21 bytes" }
+                "input-pipe" | "output-pipe" => s.notice = "console"
+                "no-size" => s.notice = "terminal size"
+                "no-input" => s.notice = "input stopped"
+                "small" => s.notice = "40 columns"
+                "binary" => { s.file = "a\0b"; s.notice = "ASCII" }
+                "non-ascii" => { s.file = "한글"; s.notice = "ASCII" }
+                "bad-cr" => { s.file = "abc\r"; s.notice = "ASCII" }
+                "too-large" => { s.file = "x".repeat(16385); s.notice = "16 KiB" }
+                "open-error" => s.notice = "open file"
+                "read-error" => s.notice = "read file"
+                _ => panic("unknown case")
+            }
+            s.expected = String.from(s.file.as_str())
+        }
+    }
+    s.name = String.from(name)
+    unsafe {
+        ACTIVE = &s
+        kaguya_main(name.ptr, name.len)
+    }
+}

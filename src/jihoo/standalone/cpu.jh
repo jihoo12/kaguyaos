@@ -5,6 +5,7 @@ import io
 import shared_check
 import task
 import usb
+import linux_tty
 import network
 
 extern fn jihoo_load_gdt(pointer: *u8)
@@ -107,7 +108,12 @@ fn hex(value: u64) {
 export fn jihoo_interrupt_dispatch(frame: *InterruptFrame) {
     unsafe {
         let vector = frame.vector
-        if kaguya_lapic_interrupt(vector, frame.cs & 3 == 3) { return }
+        let user = frame.cs & 3 == 3
+        if kaguya_lapic_interrupt(vector, user) {
+            // AP timer interrupts have already been acknowledged.
+            if vector == 48 && user && linux_tty.take_interrupt() { linux_tty.exit_interrupted() }
+            return
+        }
         if vector == 3 {
             atomic_add(&BREAKPOINTS, 1)
             return
@@ -118,13 +124,23 @@ export fn jihoo_interrupt_dispatch(frame: *InterruptFrame) {
             if vector == 32 {
                 atomic_add(&TICKS, 1)
                 task.kaguya_scheduler_clock_tick()
-                if frame.cs & 3 == 3 { atomic_add(&USER_TICKS, 1) }
+                if user { atomic_add(&USER_TICKS, 1) }
             }
             kaguya_irq_eoi((vector - 32) as u8)
-            if vector == 32 { task.kaguya_scheduler_interrupt(frame.cs & 3 == 3) }
+            if vector == 32 {
+                if user && linux_tty.take_interrupt() { linux_tty.exit_interrupted() }
+                task.kaguya_scheduler_interrupt(user)
+            }
             return
         }
         if vector == 255 { return }
+        if vector == 14 && frame.cs & 3 == 3 && task.ready() {
+            let fault = jihoo_read_cr2()
+            match task.current_space() {
+                Some(owner) => if owner.grow_stack(fault, frame.rsp, frame.error) { return }
+                None => {}
+            }
+        }
         runtime.serial("\nEXCEPTION vector=0x")
         hex(vector)
         runtime.serial(" error=0x")

@@ -5,9 +5,14 @@ import runtime_check
 import shared_check
 import cpu
 import memory
+import frame
+import address_space
+import entropy
+import linux_time
 import ring3
 import storage
 import scheduler
+import executable
 import usb
 import network
 import smp
@@ -103,7 +108,11 @@ pub fn run(stage: u32) -> i32 {
             stride < width || format > 1 || required > 0x3fffffffffffffff ||
             required * 4 > framebuffer_size || framebuffer_size > 0xffffffffffffffff - framebuffer { return 3 }
         let acpi = rsdp(table)
-        if stage == 6 { smp.reserve(services) }
+        if stage == 6 {
+            entropy.init()
+            linux_time.init()
+            smp.reserve(services)
+        }
         var map_size: u64 = 262144
         var key: u64 = 0
         var descriptor_size: u64 = 0
@@ -135,6 +144,7 @@ pub fn run(stage: u32) -> i32 {
         runtime.output("jihoo shared ownership and interrupt-safe guards passed\n")
         if cpu_test {
             cpu.init()
+            if stage == 6 { frame.reserve(address_space.LOW_START, address_space.LOW_END) }
             memory.init(map as *u8, map_size, descriptor_size, framebuffer, framebuffer_size)
             if stage == 6 { runtime.init_display(framebuffer, stride as u64, width as u64, height as u64, format) }
             if stage >= 5 { usb.init(jihoo_xhci_index()) }
@@ -145,6 +155,7 @@ pub fn run(stage: u32) -> i32 {
                 storage.init_ram()
                 storage.check()
             }
+            if stage >= 4 { executable.init(stage != 6) }
             if stage == 6 { smp.prepare(acpi) }
             if stage >= 2 && stage != 7 { ring3.check() }
             if stage >= 5 { scheduler.shell(stage == 7) }

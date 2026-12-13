@@ -1,6 +1,6 @@
 # Jihoo userspace
 
-All seven normal programs are Jihoo: `init`, `ls`, `cat`, `write`, `rm`, `ping`, and `wget`. They use the KEF executable format and syscall IDs `0..42`. `kaguya.jh` supplies syscall wrappers and panic handling; `runtime.S` supplies entry, syscall, timestamp and memory helpers.
+The eight native Jihoo programs are `init`, `ls`, `cat`, `write`, `rm`, `ping`, `wget` and `edit`. They use the KEF executable format and [native syscall IDs](../../docs/syscall.md) `0..51`. `kaguya.jh` supplies syscall wrappers and panic handling. `runtime.S` supplies entry, syscall, timestamp and memory helpers.
 
 ```sh
 ./user/build.sh
@@ -10,7 +10,9 @@ All seven normal programs are Jihoo: `init`, `ls`, `cat`, `write`, `rm`, `ping`,
 
 The build checks `JIHOO_BIN`, `../jihoo2/out/dev-jihoo` and PATH in that order. Manual builds need Clang and LLVM `ld.lld`; `CC` and `JIHOO_LD` select them. Outputs are in `target/jihoo-user/` by default, overridable with `KAGUYA_USER_OUTPUT`. `KAGUYA_DISK_IMAGE` selects the image used by insertion and QEMU. Existing images must pass recognition; only a new host image is automatically initialized.
 
-`./user/build.sh verify` builds the optional syscall/thread/preemption probe. `bash user/build-jihoo.sh PROGRAM...` remains available for direct program selection. Code uses `-mno-red-zone -mgeneral-regs-only`, since the kernel does not save task SIMD state. The shell command `jogak status` queries the active network and display providers through syscall 42.
+`./user/build.sh verify` builds the optional syscall/thread/preemption probe. `bash user/build-jihoo.sh PROGRAM...` remains available for direct program selection. Native code uses `-mno-red-zone -mgeneral-regs-only`. The shell command `jogak status` queries the active network and display providers through syscall 42.
+
+Use `cd`, `pwd`, `mkdir` and `rmdir` to work in directories. Press Tab to complete a path or Up to recall a command. Page Up and Page Down review output. The editor saves with Ctrl-S and exits with Ctrl-Q. Set `KAGUYA_JIHOO=1` during insertion to enable `run lib/hello.jh`. Set `KAGUYA_BUSYBOX` to a static x86_64 executable to add common Linux tools. Both use the [Linux compatibility layer](../../docs/linux.md).
 
 The shell supports eight-stage pipelines, input/output/append redirection, inherited standard descriptors, explicit `exec` arguments and syntax-error handling. Native tests cover descriptor and pipe ownership. QEMU verifies file creation/read/overwrite/delete, constant frame use across 40 executions, shared-address-space threads, legacy ABI calls, timer preemption, gateway ping and local HTTP fixtures. HTTP tests include relative redirects, streaming a 10,200-byte body through bounded pipes, file output, errors and truncated responses. HTTPS is rejected explicitly.
 

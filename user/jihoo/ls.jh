@@ -2,41 +2,53 @@
 
 import kaguya as os
 
-struct FileEntry {
-    name: [u8; 47]
-    name_len: u8
-    size: u64
-    first_cluster: u16
-}
+static ENTRIES: [os.FileEntry; os.MAX_FILES] = zeroed([os.FileEntry; os.MAX_FILES])
 
-export fn kaguya_main(args: *u8, count: i64) -> never {
-    var entries: [FileEntry; 16] = unsafe { zeroed([FileEntry; 16]) }
-    let count = os.call(12, &entries[0] as i64, 16, 0, 0, 0)
-    if count < 0 {
-        os.println("Error: failed to list files")
+fn list(inout entries: [os.FileEntry; os.MAX_FILES], names_only: bool, path: str) -> never {
+    let n = os.list_dir(path, &entries[0], entries.len)
+    if n < 0 {
+        os.report_path_error("ls", path, os.path_error(n))
         os.exit(1)
     }
-    if count == 0 {
-        os.println("No files.")
-        os.exit(0)
+    if !names_only {
+        if n == 0 {
+            os.println("No files.")
+            os.exit(0)
+        }
+        os.println("Name                      Size")
+        os.println("--------------------------------")
     }
-    os.println("Name                      Size")
-    os.println("--------------------------------")
-    let n = if count > 16 { 16 } else { count }
+    let padding = "                          "
     for i in 0..n {
-        let len = entries[i].name_len as i64
-        if len <= 47 {
-            unsafe { os.print(make_str(&entries[i].name[0], len)) }
-        } else {
-            os.print("???")
+        let name = entries[i].filename()
+        os.print(name)
+        if entries[i].is_directory() {
+            os.print("/")
+        } else if !names_only {
+            if name.len < padding.len { os.print(padding[name.len..padding.len]) }
+            os.print_number(entries[i].size)
         }
-        var column = len
-        while column < 25 {
-            os.print(" ")
-            column += 1
-        }
-        os.print_number(entries[i].size)
         os.print("\n")
     }
     os.exit(0)
+}
+
+fn option(text: str, flag: str) -> bool {
+    text.starts_with(flag) && (text.len == flag.len || text[flag.len] == ' ' || text[flag.len] == '\t')
+}
+
+export fn kaguya_main(args: *u8, count: i64) -> never {
+    var path = if count == 0 { "" } else { os.trim_start(unsafe { make_str(args, count) }) }
+    let names_only = option(path, "-1")
+    if names_only { path = os.trim_start(path[2..path.len]) }
+    if option(path, "--") { path = os.trim_start(path[2..path.len]) }
+    else if path.starts_with("-") {
+        os.write_fd(os.STDERR, "Usage: ls [-1] [dir]\n")
+        os.exit(2)
+    }
+    if path.len > os.MAX_PATH {
+        os.report_path_error("ls", "", "paths are limited to 255 bytes")
+        os.exit(1)
+    }
+    unsafe { list(&ENTRIES, names_only, if path.len == 0 { "." } else { path }) }
 }

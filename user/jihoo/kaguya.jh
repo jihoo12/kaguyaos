@@ -9,6 +9,24 @@ pub const O_WRITE: i64 = 2
 pub const O_CREATE: i64 = 4
 pub const O_TRUNC: i64 = 8
 pub const O_APPEND: i64 = 16
+pub const MAX_FILES: i64 = 256
+pub const MAX_PATH: i64 = 255
+
+pub struct FileEntry {
+    name: [u8; 47]
+    name_len: u8
+    pub size: u64
+    first_cluster: u16
+}
+
+impl FileEntry {
+    pub fn is_directory(self) -> bool { self.first_cluster == 0xffff }
+
+    pub fn filename(self) -> str {
+        if self.name_len > 47 { return "???" }
+        unsafe { make_str(&self.name[0], self.name_len as i64) }
+    }
+}
 
 pub fn call(id: i64, a: i64, b: i64, c: i64, d: i64, e: i64) -> i64 {
     unsafe { kaguya_syscall(id, a, b, c, d, e) }
@@ -36,6 +54,12 @@ pub fn active_provider(service: i64, buffer: *u8, capacity: i64) -> i64 {
     call(42, service, buffer as i64, capacity, 0, 0)
 }
 
+pub fn terminal_size() -> i64 { call(44, 0, 0, 0, 0, 0) }
+
+pub fn save_file(name: str, bytes: *u8, length: i64) -> i64 {
+    call(45, name.ptr as i64, name.len, bytes as i64, length, 0)
+}
+
 pub fn print_number(value: u64) {
     var bytes: [u8; 20] = [0; 20]
     var n = value
@@ -53,6 +77,67 @@ pub fn open(name: str, flags: i64) -> i64 {
     call(29, name.ptr as i64, name.len, flags, 0, 0)
 }
 
+pub fn list_dir(path: str, entries: *FileEntry, capacity: i64) -> i64 {
+    let count = call(46, path.ptr as i64, path.len, entries as i64, capacity, 0)
+    min(count, capacity)
+}
+
+// The legacy list syscall always reads the volume root.
+pub fn list_files(inout entries: [FileEntry; MAX_FILES]) -> i64 {
+    min(call(12, &entries[0] as i64, entries.len, 0, 0, 0), entries.len)
+}
+
+pub fn mkdir(path: str) -> i64 { call(47, path.ptr as i64, path.len, 0, 0, 0) }
+pub fn rmdir(path: str) -> i64 { call(48, path.ptr as i64, path.len, 0, 0, 0) }
+pub fn chdir(path: str) -> i64 { call(49, path.ptr as i64, path.len, 0, 0, 0) }
+pub fn getcwd(buffer: *u8, capacity: i64) -> i64 { call(50, buffer as i64, capacity, 0, 0, 0) }
+
+pub fn path_error(code: i64) -> str {
+    match code {
+        -2 => "invalid path"
+        -5 => "disk full"
+        -6 => "no such file or directory"
+        -18 => "already exists"
+        -19 => "is a directory"
+        -20 => "not a directory"
+        -21 => "directory not empty"
+        -22 => "name too long"
+        -23 => "directory busy"
+        _ => "file system error"
+    }
+}
+
+pub fn report_path_error(command: str, path: str, reason: str) {
+    write_fd(STDERR, command)
+    write_fd(STDERR, ": ")
+    if path.len != 0 {
+        write_fd(STDERR, path)
+        write_fd(STDERR, ": ")
+    }
+    write_fd(STDERR, reason)
+    write_fd(STDERR, "\n")
+}
+
+pub fn parent_length(path: str) -> i64 {
+    var i = path.len
+    while i > 0 && path[i - 1] != '/' { i -= 1 }
+    i
+}
+
+pub fn file_path_error(path: str) -> Option(str) {
+    if path.len > MAX_PATH { return Some("paths are limited to 255 bytes") }
+    var start = 0
+    for i in 0..path.len {
+        if path[i] != '/' { continue }
+        if i - start > 27 { return Some("directory names are limited to 27 bytes") }
+        start = i + 1
+    }
+    let name = path[start..path.len]
+    if name.len == 0 || name == "." || name == ".." { return Some("expected a file name") }
+    if name.len > 21 { return Some("file names are limited to 21 bytes") }
+    None
+}
+
 pub fn close(fd: i64) {
     call(32, fd, 0, 0, 0, 0)
 }
@@ -65,6 +150,11 @@ pub fn pipe() -> Option((i64, i64)) {
 
 pub fn spawn(program: str, args: str, stdio: [i64; 3]) -> i64 {
     call(35, program.ptr as i64, program.len, args.ptr as i64, args.len, &stdio[0] as i64)
+}
+
+// Each argument after argv[0] ends with a NUL, including an empty argument.
+pub fn spawnv(program: str, args: str, stdio: [i64; 3]) -> i64 {
+    call(43, program.ptr as i64, program.len, args.ptr as i64, args.len, &stdio[0] as i64)
 }
 
 pub fn milliseconds() -> u32 {

@@ -1,0 +1,22 @@
+pub struct Time {
+    pub year: u16, pub month: u8, pub day: u8
+    pub hour: u8, pub minute: u8, pub second: u8
+    pub nanosecond: u32, pub time_zone: i16, pub daylight: u8
+}
+
+pub struct Services { pub get_time: fnptr(*Time, *u8) -> u64 }
+static SERVICES: Services = zeroed(Services)
+pub static RTC: Time = zeroed(Time)
+pub static FAILED: bool = false
+
+fn read_time(output: *Time, capabilities: *u8) -> u64 {
+    unsafe {
+        if FAILED { return 1 }
+        *output = RTC
+        0
+    }
+}
+
+pub fn runtime_services() -> *Services {
+    unsafe { SERVICES.get_time = read_time; &SERVICES }
+}

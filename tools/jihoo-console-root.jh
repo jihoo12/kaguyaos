@@ -1,5 +1,25 @@
 import console
 
+static HISTORY: console.Scrollback = zeroed(console.Scrollback)
+
+export fn test_history_reset(screen: *console.Console) {
+    console.jihoo_console_clear(screen, 0)
+    unsafe { HISTORY.reset(screen) }
+}
+
+export fn test_history_write(screen: *console.Console, bytes: *u8, length: u64) {
+    unsafe { console.write_tracked(screen, bytes, length, &HISTORY) }
+}
+
+export fn test_history_page(screen: *console.Console, action: u64) -> u64 {
+    unsafe { HISTORY.page(screen, action); HISTORY.offset }
+}
+
+export fn test_write_rows(screen: *console.Console, bytes: *u8, length: u64, area: *u64) {
+    let rows = console.write_rows(screen, bytes, length)
+    unsafe { area[0] = rows.0; area[1] = rows.1 }
+}
+
 extern fn kaguya_kernel_panic(message: *u8, length: u64) -> never
 
 #[panic_handler]

@@ -14,6 +14,17 @@ static POOL_INDEX: u64 = 0
 static POOL_OFFSET: u64 = 0
 static FREE_HEAD: u64 = 0
 static IN_USE: u64 = 0
+static RESERVED_START: u64 = 0
+static RESERVED_END: u64 = 0
+
+// Leave these conventional pages out of both the pool and its identity map.
+pub fn reserve(start: u64, end: u64) {
+    unsafe { RESERVED_START = start; RESERVED_END = end }
+}
+
+pub fn reserved(address: u64) -> bool {
+    unsafe { address >= RESERVED_START && address < RESERVED_END }
+}
 
 pub export fn jihoo_pool_commit(memory_map: *u8, map_size: u64, stride: u64,
                            descriptor_index: u64, page_offset: u64) {
@@ -68,6 +79,7 @@ pub export fn jihoo_boot_frame_alloc(memory_map: *u8, map_size: u64, stride: u64
                 if *page_offset < descriptor.pages {
                     let address = descriptor.physical_start + *page_offset * 4096
                     *page_offset += 1
+                    if reserved(address) { continue }
                     if address > 0 { return address }
                 }
             }

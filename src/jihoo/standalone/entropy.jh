@@ -1,0 +1,50 @@
+extern fn jihoo_has_rdrand() -> bool
+extern fn jihoo_rdrand(value: *u64) -> bool
+extern fn jihoo_read_tsc() -> u64
+
+const WORDS = 32
+pub const MAX_BYTES: u64 = WORDS as u64 * 8
+static READY: bool = false
+static SEQUENCE: u64 = 1
+
+pub fn init() {
+    var first: u64 = 0
+    var second: u64 = 0
+    unsafe {
+        let ready = jihoo_has_rdrand() && jihoo_rdrand(&first) && jihoo_rdrand(&second) && first != second
+        atomic_store(&READY, ready)
+    }
+}
+
+pub fn random(output: *u8, length: u64) -> bool {
+    if length == 0 { return true }
+    if output == null || length > MAX_BYTES { return false }
+    unsafe {
+        if !atomic_load(&READY) || !jihoo_has_rdrand() { return false }
+        var words: [u64; WORDS] = [0; WORDS]
+        for i in 0..((length + 7) / 8) as i64 {
+            if !jihoo_rdrand(&words[i]) { return false }
+        }
+        mem_copy(output, &words[0] as *u8, length as i64)
+    }
+    true
+}
+
+// AT_RANDOM alone permits a non-cryptographic fallback for CPUs such as
+// QEMU's default model. The Linux getrandom path must use random() directly.
+pub export fn kaguya_random(output: *u8, length: u64) -> bool {
+    if output == null || length != 16 { return false }
+    if random(output, length) { return true }
+    unsafe {
+        var state = jihoo_read_tsc() ^ (atomic_add(&SEQUENCE, 1) *% 0x9e3779b97f4a7c15)
+        var words: [u64; 2] = [0; 2]
+        for i in 0..2 {
+            state +%= 0x9e3779b97f4a7c15
+            var x = (state ^ (state >> 30)) *% 0xbf58476d1ce4e5b9
+            x = (x ^ (x >> 27)) *% 0x94d049bb133111eb
+            words[i] = x ^ (x >> 31)
+        }
+        mem_copy(output, &words[0] as *u8, 16)
+    }
+    true
+}

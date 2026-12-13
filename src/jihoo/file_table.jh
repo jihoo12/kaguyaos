@@ -1,4 +1,5 @@
 import std.mem
+import std.utf8
 import filesystem
 import shared
 import kernel_sync
@@ -24,106 +25,365 @@ struct DiskFile {
 }
 
 #[derive(Clone)]
+struct Directory {
+    inode: u64
+    cursor: u64
+}
+
+#[derive(Clone)]
 enum OpenFile {
     Console
     Disk(DiskFile)
+    Directory(Directory)
+    Null(u64)
     PipeRead(pipe_owner.Reader)
     PipeWrite(pipe_owner.Writer)
     Udp(shared.Shared(net_udp.Socket))
     Tcp(shared.Shared(net_tcp.Socket))
 }
 
-pub struct FileTable {
-    volume: shared.Shared(kernel_sync.Spinlock(filesystem.Volume))
-    files: kernel_sync.Spinlock(Vec(Option(OpenFile)))
+impl OpenFile {
+    fn kind(self) -> u64 {
+        match self {
+            Console => 0
+            Disk(_) => 1
+            PipeRead(_) | PipeWrite(_) => 2
+            Udp(_) | Tcp(_) => 3
+            Directory(_) => 4
+            Null(_) => 5
+        }
+    }
 }
 
-fn free_slot(inout files: Vec(Option(OpenFile))) -> Result(u64, i32) {
-    for i in 0..files.len() { if files[i].is_none() { return Ok(i as u64) } }
-    if files.len() >= 32 { return Err(-8) }
-    files.push(None)
-    Ok(files.len() as u64 - 1)
+// Descriptor numbers refer to open file descriptions in the same locked
+// table. Linux dup shares a description, while native inheritance still
+// clones one per stream. Entry zero is the empty descriptor sentinel.
+struct Descriptors {
+    slots: [u8; 32]
+    cloexec: u64
+    cwd: u64
+    entries: Vec(Option(OpenFile))
+}
+
+impl Descriptors {
+    fn new() -> Descriptors {
+        var entries = Vec(Option(OpenFile)).new()
+        entries.push(None)
+        Descriptors { slots: [0; 32], cloexec: 0, cwd: 1, entries }
+    }
+
+    fn slot(self, fd: u64) -> i64 {
+        if fd < 32 { self.slots[fd as i64] as i64 } else { 0 }
+    }
+
+    fn get(self, fd: u64) -> ref Option(OpenFile) { self.entries.index(self.slot(fd)) }
+
+    fn get_mut(inout self, fd: u64) -> inout Option(OpenFile) {
+        let slot = self.slot(fd)
+        self.entries.index_mut(slot)
+    }
+
+    fn directory(self, fd: u64) -> Result(u64, i32) {
+        match self.get(fd) {
+            Some(OpenFile.Directory(dir)) => Ok(dir.inode)
+            Some(_) => Err(-20)
+            None => Err(-7)
+        }
+    }
+
+    fn available(self, minimum: u64) -> Result(u64, i32) {
+        if minimum < 32 {
+            for i in minimum as i64..32 {
+                if self.slots[i] == 0 { return Ok(i as u64) }
+            }
+        }
+        Err(-8)
+    }
+
+    fn insert(inout self, fd: u64, sink file: OpenFile) {
+        var slot = 1
+        while slot < self.entries.len() && self.entries[slot].is_some() { slot += 1 }
+        if slot == self.entries.len() { self.entries.push(None) }
+        self.entries[slot] = Some(file)
+        self.slots[fd as i64] = slot as u8
+    }
+
+    fn set_cloexec(inout self, fd: u64, enabled: bool) {
+        let bit: u64 = 1 << fd
+        if enabled { self.cloexec |= bit } else { self.cloexec &= !bit }
+    }
+
+    // Drop the last reference outside the table lock, since closing a pipe
+    // endpoint may wake a task.
+    fn remove(inout self, fd: u64) -> Option(OpenFile) {
+        let slot = self.slot(fd)
+        if slot == 0 { return None }
+        self.slots[fd as i64] = 0
+        self.set_cloexec(fd, false)
+        for i in 0..32 { if self.slots[i] as i64 == slot { return None } }
+        mem.replace(&self.entries[slot], None)
+    }
+}
+
+pub struct FileTable {
+    volume: shared.Shared(kernel_sync.Spinlock(filesystem.Volume))
+    files: kernel_sync.Spinlock(Descriptors)
 }
 
 impl FileTable {
-    pub fn with_console(volume: shared.Shared(kernel_sync.Spinlock(filesystem.Volume))) -> shared.Shared(FileTable) {
-        var files = Vec(Option(OpenFile)).new()
-        for _ in 0..3 { files.push(Some(OpenFile.Console)) }
+    fn console(volume: shared.Shared(kernel_sync.Spinlock(filesystem.Volume)), cwd: u64) -> shared.Shared(FileTable) {
+        var files = Descriptors.new()
+        files.cwd = cwd
+        for i in 0..3 { files.insert(i as u64, OpenFile.Console) }
         shared.Shared.new(FileTable { volume: volume.clone(), files: kernel_sync.Spinlock.new(files) })
+    }
+
+    pub fn with_console(volume: shared.Shared(kernel_sync.Spinlock(filesystem.Volume))) -> shared.Shared(FileTable) {
+        FileTable.console(volume, 1)
+    }
+
+    pub fn inherit_console(self) -> shared.Shared(FileTable) {
+        FileTable.console(self.volume, self.files.lock().cwd)
     }
 
     pub fn inherit(self, stdio: [u64; 3]) -> Result(shared.Shared(FileTable), i32) {
         let parent = self.files.lock()
-        var child = Vec(Option(OpenFile)).new()
+        var child = Descriptors.new()
+        child.cwd = parent.cwd
         for i in 0..3 {
             let fd = stdio[i]
-            if fd >= parent.len() as u64 { return Err(-7) }
-            match parent.deref()[fd as i64] {
-                Some(file) => child.push(Some(file.clone()))
+            match parent.get(fd) {
+                Some(file) => child.insert(i as u64, file.clone())
                 None => return Err(-7)
             }
         }
         Ok(shared.Shared.new(FileTable { volume: self.volume.clone(), files: kernel_sync.Spinlock.new(child) }))
     }
 
+    // Native threads may share the input buffer. Validate only the owned
+    // snapshot and use that same snapshot for the subsequent lookup.
+    pub fn native_path(self, name: str) -> Result(String, i32) {
+        if name.len == 0 || name.len > 255 { return Err(-2) }
+        let copy = String.from(name)
+        if utf8.validate(copy.as_str()).is_err() || copy.contains("\0") { return Err(-2) }
+        if copy.starts_with("/") { return Ok(copy) }
+        let base = self.directory_path(None)?
+        if base == "/" { return Ok(copy) }
+
+        // A full-length cwd must still allow "." and "..". Only fold
+        // components on the known directory prefix. The volume must check
+        // an unknown component before following any subsequent "..".
+        var prefix = base.as_str()
+        var tail = copy.as_str()
+        while tail.len > 0 {
+            let end = tail.find("/").unwrap_or(tail.len)
+            let component = tail[..end]
+            if component == ".." { prefix = prefix[..prefix.rfind("/").unwrap_or(0)] }
+            else if component.len != 0 && component != "." { break }
+            tail = tail[min(end + 1, tail.len)..]
+        }
+        if tail.len == 0 { return Ok(if prefix.len == 0 { String.from_static("/") } else { String.from(prefix) }) }
+        if prefix.len == 0 { return Ok(String.from(tail)) }
+        if prefix.len + 1 + tail.len > 255 { return Err(-22) }
+        var path = String.with_capacity(prefix.len + 1 + tail.len)
+        path.push_str(prefix)
+        path.push('/')
+        path.push_str(tail)
+        Ok(path)
+    }
+
     pub fn open(self, name: str, flags: u64) -> Result(u64, i32) {
-        if flags & !31 != 0 || flags & 3 == 0 { return Err(-2) }
         if flags & O_WRITE == 0 && flags & (O_CREATE | O_TRUNC | O_APPEND) != 0 { return Err(-2) }
+        let path = self.native_path(name)?
+        self.open_options(path.as_str(), flags, false)
+    }
+
+    pub fn open_options(self, name: str, flags: u64, exclusive: bool) -> Result(u64, i32) {
+        if flags & !31 != 0 || flags & 3 == 0 { return Err(-2) }
+        if flags & O_WRITE == 0 && flags & O_TRUNC != 0 { return Err(-2) }
         var files = self.files.lock()
-        let fd = free_slot(&files.deref_mut())?
-        let id = self.volume.lock().deref_mut().open(name, flags & O_CREATE != 0, flags & O_TRUNC != 0)?
-        files.deref_mut()[fd as i64] = Some(OpenFile.Disk(DiskFile { id: id, offset: 0, flags: flags }))
+        let fd = files.available(0)?
+        let id = self.volume.lock().deref_mut().open_options(name, flags & O_CREATE != 0, flags & O_TRUNC != 0, exclusive)?
+        files.deref_mut().insert(fd, OpenFile.Disk(DiskFile { id: id, offset: 0, flags: flags }))
         Ok(fd)
     }
 
-    pub fn pipe(self) -> Result((u64, u64), i32) {
-        let (reader, writer) = pipe_owner.new()
+    pub fn stat(self, name: str) -> Result((u64, u64, bool), i32) {
+        self.volume.lock().stat(name)
+    }
+
+    pub fn mkdir(self, name: str) -> Result((), i32) {
+        self.volume.lock().deref_mut().mkdir(name)
+    }
+
+    pub fn rmdir(self, name: str) -> Result((), i32) {
+        self.volume.lock().deref_mut().rmdir(name)
+    }
+
+    pub fn rename(self, source: str, target: str, exclusive: bool) -> Result((), i32) {
+        self.volume.lock().deref_mut().rename(source, target, exclusive)
+    }
+
+    pub fn unlink(self, name: str) -> Result((), i32) {
+        self.volume.lock().deref_mut().delete(name)
+    }
+
+    // The directory inode survives renames of the directory and its ancestors.
+    pub fn directory_path(self, fd: Option(u64)) -> Result(String, i32) {
+        let files = self.files.lock()
+        let inode = match fd { Some(number) => files.directory(number)?, None => files.cwd }
+        self.volume.lock().directory_path(inode)
+    }
+
+    pub fn chdir(self, name: str) -> Result((), i32) {
         var files = self.files.lock()
-        let read_fd = free_slot(&files.deref_mut())?
-        files.deref_mut()[read_fd as i64] = Some(OpenFile.PipeRead(reader))
-        match free_slot(&files.deref_mut()) {
-            Ok(write_fd) => {
-                files.deref_mut()[write_fd as i64] = Some(OpenFile.PipeWrite(writer))
-                Ok((read_fd, write_fd))
+        let (inode, _, directory) = self.volume.lock().stat(name)?
+        if !directory { return Err(-20) }
+        files.deref_mut().cwd = inode
+        Ok(())
+    }
+
+    pub fn fchdir(self, fd: u64) -> Result((), i32) {
+        var files = self.files.lock()
+        let inode = files.directory(fd)?
+        self.volume.lock().directory_path(inode)?
+        files.deref_mut().cwd = inode
+        Ok(())
+    }
+
+    pub fn open_directory(self, name: str, writing: bool) -> Result(u64, i32) {
+        var files = self.files.lock()
+        let fd = files.available(0)?
+        let (inode, _, directory) = self.volume.lock().stat(name)?
+        if !directory { return Err(-20) }
+        if writing { return Err(-19) }
+        files.deref_mut().insert(fd, OpenFile.Directory(Directory { inode, cursor: 0 }))
+        Ok(fd)
+    }
+
+    pub fn open_null(self, flags: u64) -> Result(u64, i32) {
+        var files = self.files.lock()
+        let fd = files.available(0)?
+        files.deref_mut().insert(fd, OpenFile.Null(flags))
+        Ok(fd)
+    }
+
+    // visit(next position, inode, name, is_directory) runs with the descriptor and volume
+    // locked. Returning false leaves the record available for the next read.
+    pub fn read_directory(self, fd: u64, visit: fn(u64, u64, [u8], bool) -> bool) -> Result((), i32) {
+        var files = self.files.lock()
+        match &files.deref_mut().get_mut(fd) {
+            Some(OpenFile.Directory(dir)) => {
+                let volume = self.volume.lock()
+                let path = volume.directory_path(dir.inode)?
+                if dir.cursor == 0 {
+                    if !visit(1, dir.inode, ".".as_bytes(), true) { return Ok(()) }
+                    dir.cursor = 1
+                }
+                if dir.cursor == 1 {
+                    let cut = path.rfind("/").unwrap_or(0)
+                    let (parent, _, _) = volume.stat(path.as_str()[..cut])?
+                    if !visit(2, parent, "..".as_bytes(), true) { return Ok(()) }
+                    dir.cursor = 2
+                }
+                let next = volume.scan_dir(path.as_str(), dir.cursor - 2, fn(slot, inode, name, size, first, directory) {
+                    visit(slot + 3, inode, name, directory)
+                })?
+                dir.cursor = next + 2
+                Ok(())
             }
-            Err(error) => {
-                let old = mem.replace(&files.deref_mut()[read_fd as i64], None)
-                drop(files)
-                drop(old)
-                drop(writer)
-                Err(error)
-            }
+            _ => Err(-7)
         }
+    }
+
+    pub fn pipe(self) -> Result((u64, u64), i32) {
+        var files = self.files.lock()
+        let read_fd = files.available(0)?
+        let write_fd = files.available(read_fd + 1)?
+        let (reader, writer) = pipe_owner.new()
+        files.deref_mut().insert(read_fd, OpenFile.PipeRead(reader))
+        files.deref_mut().insert(write_fd, OpenFile.PipeWrite(writer))
+        Ok((read_fd, write_fd))
     }
 
     pub fn close(self, fd: u64) -> Result((), i32) {
         var files = self.files.lock()
-        if fd >= files.len() as u64 || files.deref()[fd as i64].is_none() { return Err(-7) }
-        let old = mem.replace(&files.deref_mut()[fd as i64], None)
+        if files.slot(fd) == 0 { return Err(-7) }
+        let old = files.deref_mut().remove(fd)
         drop(files)
         drop(old)
+        Ok(())
+    }
+
+    pub fn duplicate(self, old: u64, minimum: u64, exact: bool, cloexec: bool) -> Result(u64, i32) {
+        var files = self.files.lock()
+        let slot = files.slot(old)
+        if slot == 0 { return Err(-7) }
+        if minimum >= 32 { return Err(if exact { -7 } else { -2 }) }
+        let fd = if exact { minimum } else { files.available(minimum)? }
+        if fd == old { return Ok(fd) }
+        let replaced = files.deref_mut().remove(fd)
+        files.deref_mut().slots[fd as i64] = slot as u8
+        files.deref_mut().set_cloexec(fd, cloexec)
+        drop(files)
+        drop(replaced)
+        Ok(fd)
+    }
+
+    pub fn cloexec(self, fd: u64) -> Result(bool, i32) {
+        let files = self.files.lock()
+        if files.slot(fd) == 0 { return Err(-7) }
+        Ok(files.cloexec & (1 << fd) != 0)
+    }
+
+    pub fn set_cloexec(self, fd: u64, enabled: bool) -> Result((), i32) {
+        var files = self.files.lock()
+        if files.slot(fd) == 0 { return Err(-7) }
+        files.deref_mut().set_cloexec(fd, enabled)
+        Ok(())
+    }
+
+    pub fn status_flags(self, fd: u64) -> Result(u64, i32) {
+        let files = self.files.lock()
+        match files.get(fd) {
+            Some(OpenFile.Disk(file)) => Ok(file.flags)
+            Some(OpenFile.Null(flags)) => Ok(flags)
+            Some(OpenFile.Directory(_)) | Some(OpenFile.PipeRead(_)) => Ok(O_READ)
+            Some(OpenFile.PipeWrite(_)) => Ok(O_WRITE)
+            Some(_) => Ok(O_READ | O_WRITE)
+            None => Err(-7)
+        }
+    }
+
+    pub fn set_append(self, fd: u64, enabled: bool) -> Result((), i32) {
+        var files = self.files.lock()
+        let value: u64 = if enabled { O_APPEND } else { 0 }
+        match &files.deref_mut().get_mut(fd) {
+            Some(OpenFile.Disk(file)) => file.flags = (file.flags & !O_APPEND) | value
+            Some(OpenFile.Null(flags)) => flags = (flags & !O_APPEND) | value
+            Some(_) => {}
+            None => return Err(-7)
+        }
         Ok(())
     }
 
     pub fn socket(self, kind: u64) -> Result(u64, i32) {
         if kind != 1 && kind != 2 { return Err(-2) }
         var files = self.files.lock()
-        let fd = free_slot(&files.deref_mut())?
-        files.deref_mut()[fd as i64] = Some(if kind == 1 { OpenFile.Udp(net_udp.new()) } else { OpenFile.Tcp(net_tcp.new()) })
+        let fd = files.available(0)?
+        files.deref_mut().insert(fd, if kind == 1 { OpenFile.Udp(net_udp.new()) } else { OpenFile.Tcp(net_tcp.new()) })
         Ok(fd)
     }
 
     pub fn udp(self, fd: u64) -> Result(shared.Shared(net_udp.Socket), i32) {
         let files = self.files.lock()
-        if fd >= files.len() as u64 { return Err(-7) }
-        match files.deref()[fd as i64] { Some(OpenFile.Udp(socket)) => Ok(socket.clone()), _ => Err(-7) }
+        match files.get(fd) { Some(OpenFile.Udp(socket)) => Ok(socket.clone()), _ => Err(-7) }
     }
 
     pub fn connect(self, fd: u64, remote: net_wire.Endpoint) -> Result((), i32) {
         let operation = {
             let files = self.files.lock()
-            if fd >= files.len() as u64 { return Err(-7) }
-            match files.deref()[fd as i64] {
+            match files.get(fd) {
                 Some(OpenFile.Udp(socket)) => OpenFile.Udp(socket.clone())
                 Some(OpenFile.Tcp(socket)) => OpenFile.Tcp(socket.clone())
                 _ => return Err(-7)
@@ -134,25 +394,39 @@ impl FileTable {
 
     pub fn kind(self, fd: u64) -> Result(u64, i32) {
         let files = self.files.lock()
-        if fd >= files.len() as u64 { return Err(-7) }
-        match files.deref()[fd as i64] {
-            Some(OpenFile.Console) => Ok(0)
-            Some(OpenFile.Disk(_)) => Ok(1)
-            Some(OpenFile.PipeRead(_)) | Some(OpenFile.PipeWrite(_)) => Ok(2)
-            Some(OpenFile.Udp(_)) | Some(OpenFile.Tcp(_)) => Ok(3)
+        match files.get(fd) {
+            Some(file) => Ok(file.kind())
+            None => Err(-7)
+        }
+    }
+
+    pub fn describe(self, fd: u64) -> Result((u64, u64, u64), i32) {
+        let files = self.files.lock()
+        match files.get(fd) {
+            Some(OpenFile.Disk(file)) => Ok((1, file.id.inode(), self.volume.lock().size(file.id)?))
+            Some(OpenFile.Directory(dir)) => Ok((4, dir.inode, 0))
+            Some(file) => Ok((file.kind(), 0, 0))
             None => Err(-7)
         }
     }
 
     pub fn read(self, fd: u64, output: *u8, length: u64) -> i64 {
+        self.read_position(fd, output, length, None)
+    }
+
+    pub fn read_position(self, fd: u64, output: *u8, length: u64, position: Option(u64)) -> i64 {
         var files = self.files.lock()
-        if fd >= files.len() as u64 { return -7 }
-        let operation = match &files.deref_mut()[fd as i64] {
+        let operation = match &files.deref_mut().get_mut(fd) {
             Some(OpenFile.Console) => OpenFile.Console
+            Some(OpenFile.Directory(_)) => return -19
+            Some(OpenFile.Null(flags)) => return if flags & O_READ != 0 { 0 } else { -7 }
             Some(OpenFile.Disk(file)) => {
                 if file.flags & O_READ == 0 { return -7 }
-                match self.volume.lock().read_at(file.id, file.offset, output, length) {
-                    Ok(count) => { file.offset += count; return count as i64 }
+                match self.volume.lock().read_at(file.id, position.unwrap_or(file.offset), output, length) {
+                    Ok(count) => {
+                        if position.is_none() { file.offset += count }
+                        return count as i64
+                    }
                     Err(error) => return error as i64
                 }
             }
@@ -162,6 +436,7 @@ impl FileTable {
             _ => return -7
         }
         drop(files)
+        if position.is_some() { return -7 }
         match operation {
             OpenFile.Console => unsafe { kaguya_console_read(output, length) }
             OpenFile.PipeRead(end) => end.read(output, length)
@@ -172,15 +447,23 @@ impl FileTable {
     }
 
     pub fn write(self, fd: u64, input: *u8, length: u64) -> i64 {
+        self.write_position(fd, input, length, None)
+    }
+
+    pub fn write_position(self, fd: u64, input: *u8, length: u64, position: Option(u64)) -> i64 {
         var files = self.files.lock()
-        if fd >= files.len() as u64 { return -7 }
-        let operation = match &files.deref_mut()[fd as i64] {
+        let operation = match &files.deref_mut().get_mut(fd) {
             Some(OpenFile.Console) => OpenFile.Console
+            Some(OpenFile.Null(flags)) => return if flags & O_WRITE != 0 { length as i64 } else { -7 }
             Some(OpenFile.Disk(file)) => {
                 if file.flags & O_WRITE == 0 { return -7 }
-                let offset: Option(u64) = if file.flags & O_APPEND != 0 { None } else { Some(file.offset) }
+                // Linux pwrite on an append descriptor also writes at EOF.
+                let offset: Option(u64) = if file.flags & O_APPEND != 0 { None } else { Some(position.unwrap_or(file.offset)) }
                 match self.volume.lock().deref_mut().write_at(file.id, offset, input, length) {
-                    Ok((start, count)) => { file.offset = start + count; return count as i64 }
+                    Ok((start, count)) => {
+                        if position.is_none() { file.offset = start + count }
+                        return count as i64
+                    }
                     Err(error) => return error as i64
                 }
             }
@@ -190,6 +473,7 @@ impl FileTable {
             _ => return -7
         }
         drop(files)
+        if position.is_some() { return -7 }
         match operation {
             OpenFile.Console => unsafe { kaguya_console_write(input, length) }
             OpenFile.PipeWrite(end) => end.write(input, length)
@@ -201,8 +485,14 @@ impl FileTable {
 
     pub fn seek(self, fd: u64, offset: i64, whence: u64) -> Result(u64, i32) {
         var files = self.files.lock()
-        if fd >= files.len() as u64 { return Err(-7) }
-        match &files.deref_mut()[fd as i64] {
+        match &files.deref_mut().get_mut(fd) {
+            Some(OpenFile.Null(_)) => if whence <= 2 { Ok(0) } else { Err(-2) }
+            Some(OpenFile.Directory(dir)) => {
+                let base: i64 = match whence { 0 => 0, 1 => dir.cursor as i64, _ => return Err(-2) }
+                if offset < -base || offset > 258 - base { return Err(-2) }
+                dir.cursor = (base + offset) as u64
+                Ok(dir.cursor)
+            }
             Some(OpenFile.Disk(file)) => {
                 let base: u64 = match whence {
                     0 => 0

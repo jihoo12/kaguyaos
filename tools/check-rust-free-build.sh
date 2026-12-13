@@ -37,10 +37,11 @@ if bash tools/prepare-image.sh "$output/invalid.img" > "$output/invalid.log" 2>&
 fi
 cmp "$output/invalid.img" "$output/invalid.before"
 if [[ "${1:-}" == --tests ]]; then
+    bash tools/prepare-linux-test.sh "$output/nvme.img"
     for test in tools/test-jihoo-*.sh tools/test-jogak.sh; do
         printf 'Running %s\n' "$test"
         CC="${HOST_CC:-cc}" bash "$test"
     done
 fi
 if [[ -s "$RUST_FORBIDDEN_LOG" ]]; then cat "$RUST_FORBIDDEN_LOG" >&2; exit 1; fi
-printf '%s\n' 'Rust-free build passed: kernel, seven programs, host image tool, both hardware images; no Rust tools invoked.'
+printf '%s\n' 'Rust-free build passed: kernel, eight programs, host image tool, both hardware images; no Rust tools invoked.'

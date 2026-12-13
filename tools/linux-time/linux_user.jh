@@ -1,0 +1,4 @@
+static BUFFER: [u8; 64] = [255; 64]
+pub fn start() -> u64 { unsafe { &BUFFER[0] as u64 } }
+pub fn readable(p: u64, n: u64) -> bool { p >= start() && p <= start() + 64 && n <= start() + 64 - p }
+pub fn writable(p: u64, n: u64) -> bool { readable(p, n) && p + n <= start() + 48 }

@@ -18,3 +18,4 @@ export fn jihoo_usb_report(bytes: *u8) {
 }
 export fn jihoo_usb_key() -> i32 { unsafe { match KEYBOARD.pop() { Some(byte) => byte as i32, None => -1 } } }
 export fn jihoo_usb_ascii(key: u8, modifiers: u8) -> u8 { hid_keyboard.ascii(key, modifiers) }
+export fn jihoo_usb_take_interrupt() -> bool { unsafe { KEYBOARD.take_interrupt() } }

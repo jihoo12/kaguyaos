@@ -25,7 +25,9 @@ pub export fn jihoo_paging_init(memory_map: *u8, map_size: u64, stride: u64,
                 var address = descriptor.physical_start
                 let end = address + descriptor.pages * 4096
                 while address < end {
-                    if !jihoo_page_map(root as *u64, address, address, 2, context, allocate) { return 0 }
+                    if kind != 7 || !frame.reserved(address) {
+                        if !jihoo_page_map(root as *u64, address, address, 2, context, allocate) { return 0 }
+                    }
                     address += 4096
                 }
             }
@@ -75,13 +77,20 @@ unsafe fn page_present(root: *u64, address: u64, required: u64) -> bool {
 }
 
 pub export fn jihoo_range_mapped(root: *u64, start: u64, length: u64, user: bool) -> bool {
+    range_allowed(root, start, length, if user { PRESENT | USER } else { PRESENT })
+}
+
+pub fn user_writable(root: *u64, start: u64, length: u64) -> bool {
+    range_allowed(root, start, length, PRESENT | USER | 2)
+}
+
+fn range_allowed(root: *u64, start: u64, length: u64, required: u64) -> bool {
     if length == 0 { return true }
     if length > 0xffffffffffffffff - start { return false }
     let end = start + length
     let region = start >> 47
     if region != 0 && region != 0x1ffff { return false }
     if (end - 1) >> 47 != region { return false }
-    let required: u64 = if user { PRESENT | USER } else { PRESENT }
     var address = start & !4095
     let last = (end - 1) & !4095
     unsafe {

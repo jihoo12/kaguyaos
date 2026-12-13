@@ -3,28 +3,22 @@
 import kaguya as os
 
 export fn kaguya_main(args: *u8, count: i64) -> never {
-    let text = os.trim_start(unsafe { make_str(args, count) })
+    let text = if count == 0 { "" } else { os.trim_start(unsafe { make_str(args, count) }) }
     if text.len == 0 {
-        os.println("Usage: write <filename> <content>")
+        os.write_fd(os.STDERR, "Usage: write <path> [text]\n")
         os.exit(1)
     }
     var end = 0
     while end < text.len && text[end] != ' ' && text[end] != '\t' { end += 1 }
-    if end > 47 {
-        os.println("Error: filename too long")
-        os.exit(1)
-    }
     let name = text[0..end]
-    let content = os.trim_start(text[end..text.len])
-    let fd = os.open(name, os.O_WRITE | os.O_CREATE | os.O_TRUNC)
-    if fd < 0 {
-        os.println("Error: write failed")
-        os.exit(1)
+    match os.file_path_error(name) {
+        Some(reason) => { os.report_path_error("write", name, reason); os.exit(1) }
+        None => {}
     }
-    let written = os.write_fd(fd, content)
-    os.close(fd)
-    if written != content.len {
-        os.println("Error: write failed")
+    let content = os.trim_start(text[end..text.len])
+    let code = os.save_file(name, content.ptr, content.len)
+    if code != 0 {
+        os.report_path_error("write", name, os.path_error(code))
         os.exit(1)
     }
     os.print("Wrote ")

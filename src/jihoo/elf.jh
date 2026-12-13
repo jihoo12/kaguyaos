@@ -1,0 +1,144 @@
+// Linux x86-64 static executables. Static PIE startup code relocates itself.
+import kef
+import space
+import user_layout as layout
+import elf_header as header
+
+extern fn kaguya_random(output: *u8, length: u64) -> bool
+
+const PAGE: u64 = 4096
+const MAX_ARGS: i64 = 128
+const RANDOM_BYTES: u64 = 16
+
+fn map_image(data: [u8], image: header.Image, destination: space.AddressSpace) -> bool {
+    for i in 0..image.phnum as i64 {
+        let segment = header.program(data, image, i)
+        let memsz = header.field(segment, 40, 8)
+        if header.field(segment, 0, 4) != header.PT_LOAD || memsz == 0 { continue }
+        let flags = header.field(segment, 4, 4)
+        let offset = header.field(segment, 8, 8)
+        let start = header.field(segment, 16, 8) + image.bias
+        let file_end = start + header.field(segment, 32, 8)
+        var page = start & !(PAGE - 1)
+        while page < start + memsz {
+            let frame = destination.map_linux_page(page, flags & header.PF_W != 0, flags & header.PF_X != 0)
+            if frame == 0 { return false }
+            // The allocator zeros the whole page, including padding and BSS.
+            let begin = max(start, page)
+            if begin < file_end {
+                let count = min(file_end, page + PAGE) - begin
+                unsafe {
+                    mem_copy((frame + (begin - page)) as *u8,
+                             data.ptr + (offset + (begin - start)) as i64, count as i64)
+                }
+            }
+            page += PAGE
+        }
+    }
+    true
+}
+
+// The two topmost user pages hold the vectors and their strings respectively.
+// Physical frames need not be adjacent.
+struct Stack {
+    words: *u64
+    strings: *u8
+    count: i64
+    used: i64
+}
+
+impl Stack {
+    fn word(inout self, value: u64) -> Option(()) {
+        if self.count >= PAGE as i64 / 8 { return None }
+        unsafe { self.words[self.count] = value }
+        self.count += 1
+        Some(())
+    }
+
+    fn string(inout self, value: str) -> Option(u64) {
+        let offset = self.used
+        if value.len >= (PAGE - RANDOM_BYTES) as i64 - offset { return None }
+        unsafe {
+            if value.len != 0 { mem_copy(self.strings + offset, value.ptr, value.len) }
+            self.strings[offset + value.len] = 0
+        }
+        self.used += value.len + 1
+        Some(space.STACK_TOP - PAGE + offset as u64)
+    }
+
+    fn arguments(inout self, name: str, args: str) -> Option(()) {
+        self.word(0)?
+        let program = self.string(name)?
+        self.word(program)?
+        let offset = self.used
+        let address = self.string(args)?
+        // A final NUL selects a packed argv, preserving empty and quoted words.
+        // Legacy exec arguments are a single whitespace-separated string.
+        unsafe {
+            let text = self.strings + offset
+            let packed = args.len != 0 && text[args.len - 1] == 0
+            if packed || args.len == 0 { self.used -= 1 }
+            var first = true
+            for i in 0..args.len {
+                let byte = text[i]
+                if !packed {
+                    if byte == 0 { return None }
+                    if byte == ' ' || (byte >= 9 && byte <= 13) {
+                        text[i] = 0
+                        first = true
+                        continue
+                    }
+                }
+                if first {
+                    if self.count >= MAX_ARGS + 2 { return None }
+                    self.word(address + i as u64)?
+                }
+                first = byte == 0
+            }
+            self.words[0] = (self.count - 1) as u64
+        }
+        self.word(0)
+    }
+}
+
+fn initial_stack(destination: space.AddressSpace, image: header.Image, name: str, args: str) -> Option(u64) {
+    let top = space.STACK_TOP
+    let pointer = top - 2 * PAGE
+    var stack = Stack { words: null, strings: null, count: 0, used: 0 }
+    var page = top - layout.LINUX_STACK_INITIAL
+    while page < top {
+        let frame = destination.map_linux_page(page, true, false)
+        if frame == 0 { return None }
+        if page == pointer { stack.words = frame as *u64 }
+        if page == top - PAGE { stack.strings = frame as *u8 }
+        page += PAGE
+    }
+    stack.arguments(name, args)?
+    for value in ["PATH=/", "HOME=/", "LANG=C", "TERM=dumb", "JIHOO_PATH=/lib", "JIHOO_THREADS=1"] {
+        let address = stack.string(value)?
+        stack.word(address)?
+    }
+    stack.word(0)?
+    let platform = stack.string("x86_64")?
+    let filename = stack.string(name)?
+    let random = unsafe { stack.strings + (PAGE - RANDOM_BYTES) as i64 }
+    if !unsafe { kaguya_random(random, RANDOM_BYTES) } { return None }
+    let aux: [u64; 34] = [
+        3, image.phdr, 4, header.PHENT, 5, image.phnum, 6, PAGE, 7, 0, 8, 0, 9, image.entry,
+        11, 1000, 12, 1000, 13, 1000, 14, 1000, 15, platform, 17, 100, 23, 0,
+        25, top - RANDOM_BYTES, 31, filename, 0, 0
+    ]
+    for value in aux { stack.word(value)? }
+    Some(pointer)
+}
+
+pub fn load(bytes: *u8, length: u64, destination: space.AddressSpace, name: str, args: str) -> Result(kef.Loaded, str) {
+    if bytes == null || length > header.FILE_LIMIT { return Err("invalid ELF header") }
+    if name.len == 0 || name.len > 255 || args.len > 2048 { return Err("invalid ELF arguments") }
+    for byte in name { if byte == 0 { return Err("invalid ELF name") } }
+    let data = unsafe { make_slice(bytes, length as i64) }
+    let image = header.inspect(data)?
+    if !map_image(data, image, destination) { return Err("cannot map ELF segment") }
+    let Some(stack) = initial_stack(destination, image, name, args) else { return Err("cannot prepare ELF stack") }
+    Ok(kef.Loaded { entry: image.entry, stack, arguments: 0, argument_count: 0 })
+}

@@ -1,0 +1,168 @@
+import linux_user as user
+import runtime
+import task
+import usb
+
+const TCGETS: u64 = 0x5401
+const TCSETS: u64 = 0x5402
+const TCSETSW: u64 = 0x5403
+const TIOCGWINSZ: u64 = 0x5413
+const ECHO: u32 = 8
+const CAPACITY = 4096
+
+// Linux x86-64 kernel termios has 19 control characters and no speed fields.
+#[derive(Eq)]
+struct Termios {
+    input: u32
+    output: u32
+    control: u32
+    local: u32
+    discipline: u8
+    cc: [u8; 19]
+}
+
+fn settings(echo: bool) -> Termios {
+    var t = Termios {
+        input: 0x100, // ICRNL
+        output: 0,
+        control: 0x30 | 0x80, // CS8, CREAD
+        local: 2 | 0x10 | 0x800, // ICANON, ECHOE, ECHOKE
+        discipline: 0, cc: [0; 19]
+    }
+    if echo { t.local |= ECHO }
+    t.cc[0] = 3 // VINTR cancels a read. There is no signal delivery.
+    t.cc[2] = 8 // VERASE
+    t.cc[3] = 21 // VKILL
+    t.cc[4] = 4 // VEOF
+    t
+}
+
+struct Line {
+    owner: u64
+    start: i64
+    end: i64
+    data: [u8; CAPACITY]
+}
+
+static INPUT: Line = zeroed(Line)
+static BUSY: bool = false
+// A process leaving echo disabled must not silence the next console user.
+static MUTED_BY: u64 = 0
+
+pub fn take_interrupt() -> bool {
+    task.interrupted() || (task.foreground_linux() && usb.take_interrupt())
+}
+
+// Only call from a user timer frame after EOI or after syscall cleanup.
+pub fn exit_interrupted() -> never {
+    task.interrupt_linux_siblings()
+    runtime.serial("[elf] exit 130\n")
+    task.exit(130)
+}
+
+fn erase(count: i64) {
+    var chunk: [u8; 192] = [8; 192]
+    for i in 0..64 { chunk[3 * i + 1] = ' ' }
+    var left = count
+    while left > 0 {
+        let cells = min(left, 64)
+        runtime.output(unsafe { make_str(&chunk[0], cells * 3) })
+        left -= cells
+    }
+}
+
+impl Line {
+    fn collect(inout self, echo: bool) -> i64 {
+        var used = 0
+        loop {
+            var key: u8 = 0
+            let result = usb.read(&key, 1)
+            if result <= 0 { return result }
+            if key == 3 {
+                if echo { runtime.output("^C\n") }
+                return -4
+            }
+            if key == 4 { return used }
+            if key == '\n' || key == '\r' {
+                self.data[used] = '\n'
+                if echo { runtime.output("\n") }
+                return used + 1
+            }
+            if key == 8 || key == 127 || key == 21 {
+                let removed = if key == 21 { used } else { min(used, 1) }
+                if echo && removed != 0 { erase(removed) }
+                used -= removed
+                continue
+            }
+            // The native keyboard uses 0x80..0x83 for navigation keys.
+            if used == CAPACITY - 1 || key >= 127 || (key < 32 && key != '\t') { continue }
+            self.data[used] = key
+            used += 1
+            if echo {
+                // Keep one display cell per input byte for visual erase.
+                if key == '\t' { runtime.output(" ") }
+                else { runtime.output(unsafe { make_str(&key, 1) }) }
+            }
+        }
+    }
+
+    fn take(inout self, id: u64, output: *u8, length: u64) -> i64 {
+        if self.owner != id || self.start == self.end {
+            self.owner = id
+            self.start = 0
+            self.end = 0
+            let n = self.collect(unsafe { atomic_load(&MUTED_BY) } != id)
+            if n <= 0 { return n }
+            self.end = n
+        }
+        let count = min(length, (self.end - self.start) as u64) as i64
+        unsafe { mem_copy(output, &self.data[self.start], count) }
+        self.start += count
+        count
+    }
+}
+
+// The caller has validated the writable output span. One physical keyboard
+// accepts one reader at a time. Never spin or disable interrupts while waiting.
+pub fn read(output: *u8, length: u64) -> i64 {
+    if length == 0 { return 0 }
+    unsafe {
+        if !atomic_cas(&BUSY, false, true) { return -16 }
+        let result = INPUT.take(task.current_id(), output, length)
+        atomic_store(&BUSY, false)
+        result
+    }
+}
+
+pub fn ioctl(request: u64, output: u64) -> i64 {
+    if request == TIOCGWINSZ {
+        if !user.writable(output, 8) { return -14 }
+        let size = runtime.terminal_size()
+        let rows = (size >> 32) as u16
+        let cols = size as u16
+        let window = [rows, cols, cols * 8, rows * 16]
+        unsafe { mem_copy(output as *u8, &window[0] as *u8, 8) }
+        return 0
+    }
+    if request == TCGETS {
+        if !user.writable(output, 36) { return -14 }
+        let t = settings(unsafe { atomic_load(&MUTED_BY) } != task.current_id())
+        unsafe { mem_copy(output as *u8, &t as *u8, 36) }
+        return 0
+    }
+    // Console writes are synchronous. Only ECHO is configurable.
+    if request != TCSETS && request != TCSETSW { return -25 }
+    if !user.readable(output, 36) { return -14 }
+    var t = settings(false)
+    unsafe { mem_copy(&t as *u8, output as *u8, 36) }
+    let echo = t.local & ECHO != 0
+    if t != settings(echo) { return -22 }
+    let id = task.current_id()
+    unsafe {
+        if !atomic_cas(&BUSY, false, true) { return -16 }
+        if !echo { atomic_store(&MUTED_BY, id) }
+        else if atomic_load(&MUTED_BY) == id { atomic_store(&MUTED_BY, 0) }
+        atomic_store(&BUSY, false)
+    }
+    0
+}

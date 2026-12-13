@@ -12,7 +12,9 @@ The public artifact is `target/kaguya/os.efi`; `esp/EFI/BOOT/BOOTX64.EFI` is the
 
 `task.jh` uses stable boxed task records, per-CPU queues and an assembly handoff acknowledgement. A task cannot run elsewhere before its outgoing stack pointer is saved. Waiters observe termination after the retired stack and address-space reference are reclaimed. Shared/weak owners protect descriptor and socket lifetimes; locks disable interrupts. New kernel top-level mappings are established before creating user address spaces.
 
-The kernel `std.sys` adapter selects the Jihoo heap and console after ExitBootServices. Its unsupported host-style file/process interfaces return ENOSYS; actual OS files and task syscalls use the kernel modules. Both kernel and userspace use `-mno-red-zone -mgeneral-regs-only`; task SIMD state is not saved.
+The kernel `std.sys` adapter selects the Jihoo heap and console after ExitBootServices. Its unsupported host-style file and process interfaces return ENOSYS. The kernel and native KEFs use `-mno-red-zone -mgeneral-regs-only`. Task switches preserve x87/SSE state and user FS/GS bases.
+
+`standalone/executable.jh` stages images in a supervisor-only buffer. Normal boots allow KEF and [static Linux ELF](../../docs/linux.md). The shared parser in `elf_header.jh` also runs in the host installer. Each Linux address space uses a separate syscall table. Low fixed-address segments use private copies of page table branches in the reserved 2–8 MiB range. The kernel only relinquishes conventional pages in this range. Firmware mappings stay supervisor-only. The high user region still occupies PML4 slots 128–255.
 
 Separate build modes preserve restricted diagnostics:
 

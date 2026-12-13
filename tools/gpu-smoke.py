@@ -21,6 +21,11 @@ parser.add_argument('--shutdown', action='store_true', help='Type shutdown and r
 parser.add_argument('--cpus', type=int, default=2, choices=range(1, 65), help='Number of emulated CPUs')
 parser.add_argument('--require-smp', action='store_true', help='Require all CPUs online and AP context switches before shutdown')
 parser.add_argument('--abi', action='store_true', help='Run verify.kef compatibility, shared-thread and timer-preemption checks')
+parser.add_argument('--command', action='append', default=[], help='Run a shell command in the snapshot and print its serial output (repeatable)')
+parser.add_argument('--editor', action='store_true', help='Edit a note, save, discard a change and read back after a guest reset')
+parser.add_argument('--jihoo', action='store_true', help='Edit, build and run a Jihoo program with the guest compiler')
+parser.add_argument('--busybox', action='store_true', help='Exercise a static busybox ELF and mixed KEF/ELF pipelines')
+parser.add_argument('--linux', action='store_true', help='Run the Jihoo Linux ELF probe installed by tools/prepare-linux-test.sh')
 parser.add_argument('--keyboard-stress', action='store_true', help='Exercise Shift, Backspace and more than one USB ring wrap')
 parser.add_argument('--usb-mouse', action='store_true', help='Add a mouse before the keyboard to test HID filtering')
 parser.add_argument('--no-keyboard', action='store_true', help='Hardware-shell boot with an empty xHCI controller')
@@ -76,6 +81,10 @@ if args.require_smp and (args.cpus < 2 or not args.shutdown or isolated):
     parser.error('--require-smp requires a normal kernel, at least two CPUs and --shutdown')
 if args.abi and (args.hardware_test or args.no_keyboard):
     parser.error('--abi requires a shell with a keyboard and verify.kef')
+if args.command and (args.hardware_test or args.no_keyboard):
+    parser.error('--command requires a shell with a keyboard')
+if (args.editor or args.jihoo or args.busybox or args.linux) and isolated:
+    parser.error('--editor, --jihoo, --busybox and --linux require a normal NVMe shell')
 if args.network and isolated:
     parser.error('--network requires the normal kernel')
 if args.jogak and (args.hardware_test or args.no_keyboard):
@@ -166,9 +175,12 @@ with ExitStack() as resources, tempfile.TemporaryDirectory(prefix='kaguya-qmp-')
     command = ['qemu-system-x86_64', '-smp', str(args.cpus), '-m', '256', '-bios', os.environ['OVMF_BIOS'],
                '-drive', f'format=raw,file=fat:ro:{tmp / "esp"}',
                '-snapshot', '-display', 'none', '-serial', f'file:{out / "serial.log"}',
-               '-qmp', f'unix:{qmp},server=on,wait=off', '-no-reboot', *gpu]
+               '-qmp', f'unix:{qmp},server=on,wait=off', *gpu]
+    if not (args.editor or args.jihoo):
+        command.append('-no-reboot')
     if not isolated:
         command += [
+               '-cpu', os.environ.get('KAGUYA_CPU', 'qemu64,+rdrand'),
                '-drive', f'file={args.disk_image.resolve() if args.disk_image else root / "nvme.img"},if=none,id=nvm,format=raw',
                '-device', 'nvme,serial=deadbeef,drive=nvm',
                '-device', 'qemu-xhci,id=xhci,msi=off,msix=off', '-device', 'usb-kbd,bus=xhci.0',
@@ -207,23 +219,57 @@ with ExitStack() as resources, tempfile.TemporaryDirectory(prefix='kaguya-qmp-')
                             raise RuntimeError(response['error'])
                         if 'return' in response:
                             return response['return']
-                def shell_command(command, timeout=15):
-                    baseline = (out / 'serial.log').read_text(errors='replace')
+                def send_key(key):
+                    execute('human-monitor-command', {'command-line': f'sendkey {key}'})
+                    time.sleep(.1)
+                def send_text(command):
                     keys = {' ': 'spc', '.': 'dot', '|': 'shift-backslash',
                             '>': 'shift-dot', '<': 'shift-comma', '/': 'slash',
                             ':': 'shift-semicolon', '-': 'minus', '?': 'shift-slash',
-                            '=': 'equal', '#': 'shift-3'}
+                            '=': 'equal', '#': 'shift-3', ',': 'comma', '\'': 'apostrophe',
+                            '"': 'shift-apostrophe', '\\': 'backslash', '%': 'shift-5',
+                            '_': 'shift-minus', '+': 'shift-equal', ';': 'semicolon',
+                            '(': 'shift-9', ')': 'shift-0', '!': 'shift-1', '*': 'shift-8',
+                            '$': 'shift-4', '&': 'shift-7', '@': 'shift-2', '^': 'shift-6',
+                            '[': 'bracket_left', ']': 'bracket_right', '~': 'shift-grave_accent',
+                            '{': 'shift-bracket_left', '}': 'shift-bracket_right', '`': 'grave_accent'}
                     for char in command:
-                        execute('human-monitor-command', {'command-line': f'sendkey {keys.get(char, char)}'})
-                        time.sleep(.1)
-                    execute('human-monitor-command', {'command-line': 'sendkey ret'})
+                        key = f'shift-{char.lower()}' if 'A' <= char <= 'Z' else keys.get(char, char)
+                        send_key(key)
+                def serial_text():
+                    return (out / 'serial.log').read_text(errors='replace')
+                def wait_output(start, description, timeout=15, marker=None):
                     deadline = time.monotonic() + timeout
                     while time.monotonic() < deadline:
-                        added = (out / 'serial.log').read_text(errors='replace')[len(baseline):]
-                        if added.rstrip().endswith('kaguya>'):
+                        added = serial_text()[start:]
+                        if (marker is not None and marker in added) or (marker is None and added.rstrip().endswith('kaguya>')):
                             return added
+                        if process.poll() is not None:
+                            break
                         time.sleep(.1)
-                    raise RuntimeError(f'Shell command timed out: {command}')
+                    raise RuntimeError(f'Guest did not complete {description}. See serial.log')
+                def shell_command(command, timeout=15):
+                    start = len(serial_text())
+                    send_text(command)
+                    send_key('ret')
+                    return wait_output(start, command, timeout)
+                def open_editor(path):
+                    start = len(serial_text())
+                    send_text(f'edit {path}')
+                    send_key('ret')
+                    wait_output(start, 'editor startup', marker='edit: Ctrl-S save, Ctrl-Q quit')
+                def save_editor(screenshot):
+                    send_key('ctrl-s')
+                    time.sleep(.5)
+                    execute('screendump', {'filename': str(out / screenshot)})
+                    start = len(serial_text())
+                    send_key('ctrl-q')
+                    wait_output(start, 'editor save and quit')
+                def reboot():
+                    # The QEMU snapshot survives a reset. The base image is never written.
+                    start = len(serial_text())
+                    execute('system_reset')
+                    wait_output(start, 'NVMe reboot', timeout=60)
                 execute('qmp_capabilities')
                 while True:
                     serial = (out / 'serial.log').read_text(errors='replace') if (out / 'serial.log').exists() else ''
@@ -362,6 +408,174 @@ with ExitStack() as resources, tempfile.TemporaryDirectory(prefix='kaguya-qmp-')
                     if len({load.group(1) for load in loads}) != 1:
                         raise RuntimeError(f'Exited program frames were not reclaimed: {[l.group(1) for l in loads]}')
                     print('Exec memory: 40 sequential programs used a constant number of frames')
+                if args.editor:
+                    shell_command('rm qa-note')
+                    open_editor('qa-note')
+                    send_text('kaguya')
+                    send_key('ret')
+                    send_text('nots')
+                    send_key('left')
+                    send_key('e')
+                    save_editor('editor.ppm')
+                    if 'kaguya\nnotes' not in shell_command('cat qa-note'):
+                        raise RuntimeError('Editor saved unexpected text')
+                    open_editor('qa-note')
+                    send_text('discard')
+                    start = len(serial_text())
+                    send_key('ctrl-q')
+                    time.sleep(.3)
+                    if 'kaguya>' in serial_text()[start:]:
+                        raise RuntimeError('The editor quit without confirming a dirty buffer')
+                    send_key('ctrl-q')
+                    if 'unsaved changes discarded' not in wait_output(start, 'editor discard'):
+                        raise RuntimeError('No discard confirmation')
+                    reboot()
+                    saved = shell_command('cat qa-note')
+                    if 'kaguya\nnotes' not in saved or 'discard' in saved:
+                        raise RuntimeError('Saved note did not survive a guest reset')
+                    print('Editor saved multiline text, discarded a change and reopened the note after reset')
+                if args.jihoo:
+                    def compile_command(command, output=None, programs=1):
+                        result = shell_command(command, timeout=120)
+                        if result.count('[elf] exit 0') != programs or (output and f'\n{output}\n' not in result):
+                            raise RuntimeError(f'Guest compiler check failed\n{result}')
+
+                    if 'mkdir:' in shell_command('mkdir qa-src'):
+                        raise RuntimeError('Expected an unused qa-src directory name')
+                    shell_command('cd qa-src')
+                    if '\n/qa-src\n' not in shell_command('pwd'):
+                        raise RuntimeError('Could not enter the source directory')
+                    open_editor('test.jh')
+                    send_text('fn main() {')
+                    send_key('ret')
+                    send_text('    println("Built inside kaguyaOS")')
+                    send_key('ret')
+                    send_text('}')
+                    save_editor('source.ppm')
+                    if 'refusing to overwrite' not in shell_command('cat test.jh > /qa-src/test.jh'):
+                        raise RuntimeError('Absolute path bypassed input protection')
+                    compile_command('run test.jh', 'Built inside kaguyaOS', 2)
+                    compile_command('run /lib/hello.jh "two words"', 'Hello, two words!', 2)
+                    build = 'jihoo build --freestanding test.jh -o test'
+                    compile_command(build)
+                    compile_command('./test | cat', 'Built inside kaguyaOS')
+                    shell_command("""write test.jh 'fn main() { println("revised") }'""")
+                    compile_command(build)
+                    compile_command('./test', 'revised')
+                    execute('screendump', {'filename': str(out / 'jihoo.ppm')})
+                    shell_command('write bad.jh broken')
+                    failure = shell_command('run bad.jh', timeout=120)
+                    if failure.count('[elf] loaded') != 1 or '[elf] exit 1' not in failure:
+                        raise RuntimeError(f'Failed build ran a program or lost its status\n{failure}')
+                    listing = shell_command('ls -1')
+                    if '\ntest.jh\n' not in listing or re.search(r'(?m)^\.run\d{3}/$', listing):
+                        raise RuntimeError('The run command left temporary files behind')
+                    shell_command('cd ..')
+                    if 'directory not empty' not in shell_command('rmdir qa-src'):
+                        raise RuntimeError('Removed a non-empty directory')
+                    reboot()
+                    compile_command('qa-src/test', 'revised')
+                    if 'println("revised")' not in shell_command('cat qa-src/test.jh'):
+                        raise RuntimeError('Source change did not persist across reset')
+                    print('Jihoo guest editor, argv, compile, rebuild, failed build cleanup and persistent ELF passed')
+                if args.linux:
+                    if 'expected a KEF or static Linux ELF' not in shell_command('exec qa-broken'):
+                        raise RuntimeError('Malformed ELF accepted')
+                    if 'ELF needs a dynamic linker' not in shell_command('exec qa-dynamic'):
+                        raise RuntimeError('ELF requiring an interpreter accepted')
+                    for command in ['''linux-probe "two words" "" 'a|b' ''',
+                                    '''exec linux-probe two\\ words '' "a|b" | cat''']:
+                        result = shell_command(command, timeout=30)
+                        if 'Linux ABI passed' not in result or '[elf] exit 0' not in result:
+                            raise RuntimeError(f'Jihoo Linux ABI check failed\n{result}')
+                    if 'from Jihoo on Linux' not in shell_command('cat qa-linux'):
+                        raise RuntimeError('KEF could not read the file written through Linux std.fs')
+                    for mode in ['spin', 'sleep']:
+                        start = len(serial_text())
+                        send_text(f'linux-probe {mode}')
+                        send_key('ret')
+                        wait_output(start, mode, marker=f'Linux {mode} ready')
+                        send_key('ctrl-c')
+                        if '[elf] exit 130' not in wait_output(start, f'Ctrl-C during {mode}', timeout=8):
+                            raise RuntimeError(f'Could not interrupt {mode}')
+                        if '\n130\n' not in shell_command('status'):
+                            raise RuntimeError('Shell lost the interrupted child status')
+                    if args.network:
+                        result = shell_command(f'linux-probe http {http_server.server_port}', timeout=30)
+                        if '/linux' not in requests or 'Linux TCP client passed' not in result or '[elf] exit 0' not in result:
+                            raise RuntimeError(f'Linux socket check failed\n{result}')
+                        print('Linux TCP client reached the local HTTP fixture')
+                    print('Linux ELF passed argv, envp, VM, descriptors, files, TLS, clock and terminal checks')
+                if args.busybox:
+                    def busybox(command, *expected):
+                        result = shell_command(command, timeout=45)
+                        body = result.partition('\n')[2]
+                        if '[elf] exit 0' not in body or re.search(r'\[elf\] exit [1-9]', body) or any(s not in body for s in expected):
+                            raise RuntimeError(f'BusyBox failed for {command!r}\n{result}')
+                        return result
+                    before = busybox('uname -m', 'x86_64')
+                    busybox(r'''printf '%s|%s\n' "one two" "" | cat''', 'one two|\n')
+                    busybox(r"printf 'red\nblue\nred\n' > qa-colors")
+                    busybox('cat qa-colors | sort | uniq -c', '1 blue', '2 red')
+                    busybox('cp qa-colors qa-copy')
+                    busybox('grep blue < qa-copy', 'blue\n')
+                    if 'refusing to overwrite' not in shell_command('cat qa-copy | cat > qa-copy'):
+                        raise RuntimeError('Shell did not protect the input from truncation')
+                    if '\n2\n' not in shell_command('status'):
+                        raise RuntimeError('Shell lost the command error status')
+                    busybox('wc -c < qa-copy', '\n13\n')
+                    busybox(r"printf 'a\0b' > qa-data")
+                    busybox('cat qa-data | wc -c', '\n3\n')
+                    busybox("printf '' > qa-empty")
+                    busybox('cat qa-empty | wc -c', '\n0\n')
+                    busybox('seq 1 10000 | wc -l', '\n10000\n')
+                    busybox('ls -1 | grep busybox', 'busybox\n')
+                    busybox('seq 1 256', '\n256\n')
+                    def screen(name):
+                        time.sleep(.4)
+                        path = out / f'{name}.ppm'
+                        execute('screendump', {'filename': str(path)})
+                        return path.read_bytes()
+                    live = screen('live')
+                    send_key('pgup')
+                    if screen('scrollback') == live:
+                        raise RuntimeError('Page Up did not display earlier output')
+                    send_key('pgdn')
+                    if screen('restored') != live:
+                        raise RuntimeError('Page Down did not restore the prompt and cursor')
+                    start = len(serial_text())
+                    send_text('wc -l')
+                    send_key('ret')
+                    wait_output(start, 'wc startup', marker='[elf] loaded')
+                    send_text('one')
+                    send_key('ret')
+                    send_text('twx')
+                    send_key('backspace')
+                    send_text('o')
+                    send_key('ret')
+                    send_key('ctrl-d')
+                    result = wait_output(start, 'wc EOF')
+                    if '\n2\n' not in result or '[elf] exit 0' not in result:
+                        raise RuntimeError(f'BusyBox console read failed\n{result}')
+                    start = len(serial_text())
+                    send_text('busybox cat')
+                    send_key('ret')
+                    wait_output(start, 'cat startup', marker='[elf] loaded')
+                    send_key('ctrl-c')
+                    if '[elf] exit 130' not in wait_output(start, 'Ctrl-C during read'):
+                        raise RuntimeError('Could not interrupt a console read')
+                    if '\n130\n' not in shell_command('status'):
+                        raise RuntimeError('Shell lost the interrupted child status')
+                    after = busybox('uname -m', 'x86_64')
+                    def frame_usage(result):
+                        return re.search(r'\[elf\] loaded .*, (\d+) frames in use', result).group(1)
+                    if frame_usage(before) != frame_usage(after):
+                        raise RuntimeError('ELF task frames were not reclaimed')
+                    print('BusyBox passed quoted arguments, file operations, mixed pipelines and frame reclamation')
+                for command in args.command:
+                    print(shell_command(command, timeout=45), flush=True)
+                if args.command:
+                    execute('screendump', {'filename': str(out / 'commands.ppm')})
                 if args.abi:
                     result = shell_command('exec verify.kef compat', timeout=30)
                     if 'Compatibility: legacy files, exec and shared-address-space threads passed' not in result or 'Task terminated with exit code 0' not in result:

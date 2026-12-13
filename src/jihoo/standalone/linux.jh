@@ -1,0 +1,97 @@
+// Linux x86-64 syscall numbers are independent of the native KEF table.
+import task
+import processor
+import runtime
+import linux_user as user
+import linux_io
+import linux_net
+import linux_vm
+import linux_time
+import linux_tty
+import entropy
+
+extern fn jihoo_write_cr3(root: u64)
+
+pub fn current() -> bool {
+    match task.current_space() { Some(owner) => owner.is_linux(), None => false }
+}
+
+fn memory(id: u64, a: u64, b: u64, c: u64, d: u64, f: u64) -> i64 {
+    let Some(owner) = task.current_space() else { return -12 }
+    let root = owner.root()
+    let result = match id {
+        9 => linux_vm.anonymous(root, a, b, c, d, f)
+        10 => linux_vm.protect(root, a, b, c)
+        11 => linux_vm.unmap(root, a, b)
+        _ => owner.linux_brk(a) as i64
+    }
+    // A Linux process currently has one task and runs on one CPU at a time.
+    unsafe { jihoo_write_cr3(root) }
+    result
+}
+
+fn arch_prctl(code: u64, address: u64) -> i64 {
+    if code < 0x1001 || code > 0x1004 { return -22 }
+    let msr: u32 = if code == 0x1002 || code == 0x1003 { 0xc0000100 } else { 0xc0000102 }
+    unsafe {
+        if code <= 0x1002 {
+            if address >= 0x800000000000 { return -1 }
+            processor.jihoo_write_msr(msr, address)
+        } else {
+            if !user.writable(address, 8) { return -14 }
+            let base = processor.jihoo_read_msr(msr)
+            mem_copy(address as *u8, &base as *u8, 8)
+        }
+    }
+    0
+}
+
+fn uname(pointer: u64) -> i64 {
+    if !user.writable(pointer, 390) { return -14 }
+    unsafe {
+        let output = pointer as *u8
+        mem_fill(output, 0, 390)
+        for i, value in ["kaguyaOS", "kaguya", "0.1.0", "Jihoo 2", "x86_64", "(none)"] {
+            mem_copy(output + i * 65, value.ptr, value.len)
+        }
+    }
+    0
+}
+
+pub fn dispatch(id: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i64 {
+    // The inner call has dropped any file-table and address-space references
+    // before an interrupt can retire this task's kernel stack.
+    let result = syscall(id, a, b, c, d, e, f)
+    if (result == -4 && (id == 0 || id == 19 || id == 35 || id == 230)) || task.interrupted() {
+        linux_tty.exit_interrupted()
+    }
+    result
+}
+
+fn syscall(id: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i64 {
+    match id {
+        60 | 231 => {
+            runtime.serial("[elf] exit " + (a & 255).to_string().as_str() + "\n")
+            task.exit(a & 255)
+        }
+        9 | 10 | 11 | 12 => memory(id, a, b, c, d, f)
+        24 => { task.schedule(); 0 }
+        35 | 96 | 201 | 228 | 229 | 230 => linux_time.dispatch(id, a, b, c, d)
+        39 | 186 => task.current_id() as i64
+        63 => uname(a)
+        102 | 104 | 107 | 108 => 1000
+        110 => 1
+        158 => arch_prctl(a, b)
+        318 => {
+            if c & !7 != 0 { return -22 }
+            let size = min(b, entropy.MAX_BYTES)
+            if !user.writable(a, size) { return -14 }
+            if entropy.random(a as *u8, size) { size as i64 } else { -38 }
+        }
+        _ => {
+            let Some(files) = task.current_files() else { return -9 }
+            if id >= 41 && id <= 55 { return linux_net.dispatch(id, a, b, c, d, e, f, files) }
+            linux_io.dispatch(id, a, b, c, d, e, f, files)
+        }
+    }
+}

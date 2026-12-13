@@ -1,4 +1,5 @@
 import paging
+import frame
 
 const BASE: u64 = 0x4000_0000_0000
 const NX: u64 = 1 << 63
@@ -82,6 +83,10 @@ fn mapping_and_permissions() {
     unsafe {
         for slot in [root + 128, source.table(0), source.table(1) + 0x91, source.table(2) + 0x145] {
             var saved = *slot
+            assert(paging.user_writable(root, address, 4097), "writable range rejected")
+            *slot = saved & !2
+            check(root, address, 1, true, true)
+            assert(!paging.user_writable(root, address, 1), "read-only ancestor ignored")
             *slot = saved & !4
             check(root, address, 1, true, false)
             *slot = saved & !1
@@ -199,6 +204,15 @@ fn boot_identity_map() {
     }
     check(root, 0xfe000000, 8192, true, false)
     check(root, 0xfe002000, 1, false, false)
+    frame.reserve(0x20000, 0x200000)
+    var reserved = Source.new(64)
+    let low = reserved.boot(map) as *u64
+    assert(low != null, "identity map with reservation failed")
+    check(low, 7 * 0x20000, 1, false, false)
+    for kind in [1, 2, 3, 4, 5, 9, 10, 11, 12] {
+        check(low, kind as u64 * 0x20000, 4096, true, false)
+    }
+    frame.reserve(0, 0)
     for limit in 0..4 {
         var limited = Source.new(limit)
         assert(limited.boot(map) == 0, "identity mapping survived frame exhaustion")

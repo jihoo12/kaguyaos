@@ -5,6 +5,7 @@ pub extern fn jihoo_read_msr(msr: u32) -> u64
 pub extern fn jihoo_write_msr(msr: u32, value: u64)
 extern fn jihoo_syscall_address() -> u64
 extern fn jihoo_apic_id() -> u32
+extern fn jihoo_enable_fpu()
 
 static CPUS: [cpu_state.PerCpu; 64] = zeroed([cpu_state.PerCpu; 64])
 
@@ -16,6 +17,8 @@ pub fn init(index: u64, stack: u64) {
         local.cpu_index = index as u8
         local.apic_id = jihoo_apic_id() as u8
         local.current_task = 0xffffffffffffffff
+        jihoo_enable_fpu()
+        jihoo_write_msr(0xc0000100, 0)
         jihoo_write_msr(0xc0000101, local as u64)
         jihoo_write_msr(0xc0000102, 0)
         cpu.set_kernel_stack(index, stack)

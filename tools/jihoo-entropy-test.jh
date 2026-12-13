@@ -1,0 +1,51 @@
+import entropy
+
+static SUPPORTED: bool = false
+static STUCK: bool = false
+static BUDGET: u64 = 0
+static VALUE: u64 = 0
+
+export fn jihoo_read_tsc() -> u64 { 12345 }
+export fn jihoo_has_rdrand() -> bool { unsafe { SUPPORTED } }
+export fn jihoo_rdrand(output: *u64) -> bool {
+    unsafe {
+        assert(SUPPORTED, "used unavailable instruction")
+        if BUDGET == 0 { return false }
+        BUDGET -= 1
+        if !STUCK { VALUE += 1 }
+        *output = VALUE
+        true
+    }
+}
+
+fn main() {
+    var buffer: [u8; 258] = [0xaa; 258]
+    let output = &buffer[1]
+    assert(entropy.random(null, 0) && !entropy.random(null, 1), "bad empty request")
+    assert(!entropy.kaguya_random(null, 16) && !entropy.kaguya_random(output, 17), "bad ELF request")
+    entropy.init()
+    assert(!entropy.random(output, 16), "getrandom accepted a timing fallback")
+    assert(entropy.kaguya_random(output, 16), "missing AT_RANDOM on QEMU")
+    var other: [u8; 16] = [0; 16]
+    assert(entropy.kaguya_random(&other[0], 16), "second fallback failed")
+    var different = false
+    for i in 0..16 { if other[i] != buffer[i + 1] { different = true } }
+    assert(different && buffer[0] == 0xaa && buffer[17] == 0xaa, "fallback reused or overflowed")
+    unsafe { SUPPORTED = true; STUCK = true; BUDGET = 10 }
+    entropy.init()
+    assert(!entropy.random(output, 8), "accepted a stuck generator")
+    unsafe { STUCK = false; BUDGET = 3 }
+    entropy.init()
+    unsafe { mem_fill(output, 0xaa, 256) }
+    assert(!entropy.random(output, 9), "accepted partial hardware output")
+    for byte in buffer { assert(byte == 0xaa, "failed request changed output") }
+    unsafe { BUDGET = 34 }
+    assert(!entropy.random(output, 257), "allowed oversized request")
+    assert(entropy.random(output, 9), "failed unaligned short request")
+    assert(buffer[1] == 4 && buffer[9] == 5 && buffer[10] == 0xaa, "bad short output")
+    assert(entropy.random(output, 256), "failed full request")
+    assert(buffer[0] == 0xaa && buffer[1] == 6 && buffer[249] == 37 && buffer[257] == 0xaa, "bad full output")
+    unsafe { SUPPORTED = false }
+    assert(!entropy.random(output, 8), "missed CPU capability change")
+    println("jihoo entropy: CPU checks, partial draws, bounds and isolated AT_RANDOM fallback passed")
+}

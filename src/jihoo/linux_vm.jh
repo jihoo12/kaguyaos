@@ -1,0 +1,132 @@
+import user_layout as layout
+// A Linux image owns its address space exclusively. No other CPU can cache
+// translations for it while a syscall changes page permissions or ownership.
+import address_space as raw
+
+extern fn kaguya_free_frame(frame: u64)
+
+const PAGE: u64 = 4096
+const MASK: u64 = 0x000ffffffffff000
+const NX: u64 = 1 << 63
+const PRESENT: u64 = 1
+const WRITABLE: u64 = 2
+const USER: u64 = 4
+const PRIVATE: u64 = 0x200
+pub const BASE: u64 = layout.MMAP_START
+const CAPACITY: u64 = layout.ARENA_SIZE
+const END: u64 = BASE + CAPACITY
+const HEAP: u64 = layout.HEAP_START
+
+fn round(bytes: u64) -> u64 { (bytes + PAGE - 1) & !(PAGE - 1) }
+
+// Low page tables may also contain supervisor mappings. Only the loader's
+// private leaves are eligible for permission changes.
+unsafe fn entry(root: u64, address: u64) -> *u64 {
+    let low = address < layout.USER_START
+    if low && (address < raw.LOW_START || address >= raw.LOW_END) { return null }
+    if address >= layout.USER_END { return null }
+    var table = root as *u64
+    for shift in [39, 30, 21] {
+        let value = table[((address >> shift) & 511) as i64]
+        if value & (PRESENT | USER | 128) != (PRESENT | USER) { return null }
+        if low && value & PRIVATE == 0 { return null }
+        table = (value & MASK) as *u64
+    }
+    let pointer = table + ((address >> 12) & 511) as i64
+    if *pointer & PRESENT == 0 || (low && *pointer & PRIVATE == 0) { return null }
+    pointer
+}
+
+unsafe fn release(root: u64, first: u64, end: u64) {
+    var address = first
+    while address < end {
+        let pointer = entry(root, address)
+        if pointer != null {
+            let frame = *pointer & MASK
+            *pointer = 0
+            kaguya_free_frame(frame)
+        }
+        address += PAGE
+    }
+}
+
+pub fn brk(root: u64, old: u64, requested: u64) -> u64 {
+    if requested < HEAP || requested > HEAP + CAPACITY { return old }
+    let start = round(old)
+    let end = round(requested)
+    if end > start && raw.jihoo_space_grow(root, start, end - start) == 0 { return old }
+    if end < start { unsafe { release(root, end, start) } }
+    requested
+}
+
+fn flags(prot: u64) -> u64 {
+    var bits = PRESENT
+    if prot != 0 { bits |= USER }
+    if prot & 2 != 0 { bits |= WRITABLE }
+    if prot & 4 == 0 { bits |= NX }
+    bits
+}
+
+pub fn protect(root: u64, start: u64, length: u64, prot: u64) -> i64 {
+    if start & 4095 != 0 || length > CAPACITY || prot > 7 { return -22 }
+    if prot & 6 == 6 { return -13 }
+    if start >= layout.USER_END || length > layout.USER_END - start { return -12 }
+    let end = round(start + length)
+    unsafe {
+        var address = start
+        while address < end {
+            let pointer = entry(root, address)
+            if pointer == null { return -12 }
+            if prot & 4 != 0 && *pointer & NX != 0 { return -13 }
+            address += PAGE
+        }
+        address = start
+        while address < end {
+            let pointer = entry(root, address)
+            *pointer = (*pointer & (MASK | PRIVATE)) | flags(prot)
+            address += PAGE
+        }
+    }
+    0
+}
+
+pub fn unmap(root: u64, start: u64, length: u64) -> i64 {
+    if start & 4095 != 0 || length == 0 || start < BASE || start >= END || length > END - start { return -22 }
+    unsafe { release(root, start, round(start + length)) }
+    0
+}
+
+unsafe fn gap(root: u64, size: u64, hint: u64) -> u64 {
+    var first = hint
+    var current = hint
+    while current <= END - PAGE {
+        if entry(root, current) != null { first = current + PAGE }
+        current += PAGE
+        if current - first == size { return first }
+    }
+    0
+}
+
+pub fn anonymous(root: u64, hint: u64, length: u64, prot: u64, options: u64, offset: u64) -> i64 {
+    if length == 0 || offset & 4095 != 0 || prot > 7 { return -22 }
+    if length > CAPACITY { return -12 }
+    if prot & 4 != 0 { return -13 }
+    // MAP_PRIVATE | MAP_ANONYMOUS, optionally NORESERVE or STACK.
+    if options & !0x24000 != 0x22 { return -95 }
+    let size = round(length)
+    unsafe {
+        var start: u64 = 0
+        if hint >= BASE && hint < END { start = gap(root, size, hint & !4095) }
+        if start == 0 { start = gap(root, size, BASE) }
+        if start == 0 { return -12 }
+        var address = start
+        while address < start + size {
+            if raw.jihoo_space_map(root, address, flags(prot)) == 0 {
+                release(root, start, address)
+                return -12
+            }
+            address += PAGE
+        }
+        start as i64
+    }
+}

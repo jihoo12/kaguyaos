@@ -1,0 +1,370 @@
+import file_table
+import shared
+import linux_user as user
+import std.utf8
+
+type Table = shared.Shared(file_table.FileTable)
+const CWD: u64 = 0xffffff9c
+const EMPTY_PATH: u64 = 0x1000
+const REMOVE_DIR: u64 = 0x200
+const PATH_BYTES: u64 = 256
+const NULL_PATH: str = "dev/null"
+const CREATE: u64 = 0x40
+const EXCLUSIVE: u64 = 0x80
+const TRUNCATE: u64 = 0x200
+const APPEND: u64 = 0x400
+const DIRECTORY: u64 = 0x10000
+const CLOEXEC: u64 = 0x80000
+
+fn translated(comptime T: type, sink result: Result(T, i32)) -> Result(T, i64) {
+    match result { Ok(value) => Ok(value), Err(error) => Err(user.errno(error as i64)) }
+}
+fn cwd(fd: u64) -> bool { fd & 0xffffffff == CWD }
+
+// Validate each page before looking for a terminator. A path may end on the
+// last byte of a readable page even when the next page is absent.
+fn path(pointer: u64) -> Result(str, i64) {
+    var at: u64 = 0
+    while at < PATH_BYTES {
+        let address = pointer + at
+        let count = min(4096 - (address & 4095), PATH_BYTES - at)
+        if !user.readable(address, count) { return Err(-14) }
+        for i in 0..count as i64 {
+            if unsafe { (address as *u8)[i] } == 0 {
+                let value = unsafe { make_str(pointer as *u8, at as i64 + i) }
+                if utf8.validate(value).is_err() { return Err(-22) }
+                return Ok(value)
+            }
+        }
+        at += count
+    }
+    Err(-36)
+}
+
+fn directory(files: Table, fd: u64) -> Result((), i64) {
+    if translated(files.kind(fd))? != 4 { return Err(-20) }
+    Ok(())
+}
+
+// Absolute paths ignore dirfd. Leave . and .. to the volume so an invalid
+// intermediate component (e.g. a regular file followed by /..) still fails.
+fn resolve(files: Table, dir: u64, value: str) -> Result(String, i64) {
+    if value.len == 0 { return Err(-2) }
+    if value[0] != '/' {
+        let fd: Option(u64) = if cwd(dir) { None } else { Some(dir) }
+        var base = translated(files.directory_path(fd))?
+        if base != "/" {
+            if base.len() + 1 + value.len >= PATH_BYTES as i64 { return Err(-36) }
+            base.push('/')
+            base.push_str(value)
+            return Ok(base)
+        }
+    }
+    // /dev/null is a virtual device, independent of the persistent tree.
+    var at = 0
+    while at < value.len {
+        if value[at] == '/' { at += 1; continue }
+        if value[at..].starts_with("./") { at += 2; continue }
+        if value[at..].starts_with("../") { at += 3; continue }
+        if value[at..] == NULL_PATH { return Ok(String.from_static(NULL_PATH)) }
+        break
+    }
+    Ok(String.from(value))
+}
+
+fn opened(files: Table, fd: u64, flags: u64) -> Result(i64, i64) {
+    if flags & CLOEXEC != 0 { translated(files.set_cloexec(fd, true))? }
+    Ok(fd as i64)
+}
+
+fn open(files: Table, dir: u64, pointer: u64, flags: u64) -> Result(i64, i64) {
+    let name = resolve(files, dir, path(pointer)?)?
+    // NOCTTY, NONBLOCK, LARGEFILE, NOFOLLOW and NOATIME have no extra
+    // effect on KAGFAT16.
+    let supported: u64 = 3 | CREATE | EXCLUSIVE | TRUNCATE | APPEND | DIRECTORY |
+        0x100 | 0x800 | 0x8000 | 0x20000 | 0x40000 | CLOEXEC
+    if flags & !supported != 0 || flags & 3 == 3 { return Err(-22) }
+    if flags & DIRECTORY != 0 && flags & CREATE != 0 { return Err(-22) }
+    let exclusive = flags & (CREATE | EXCLUSIVE) == (CREATE | EXCLUSIVE)
+    var mode: u64 = (flags & 3) + 1
+    if flags & APPEND != 0 { mode |= file_table.O_APPEND }
+    if name == NULL_PATH {
+        if flags & DIRECTORY != 0 { return Err(-20) }
+        if exclusive { return Err(-17) }
+        return opened(files, translated(files.open_null(mode))?, flags)
+    }
+    let writing = flags & (3 | CREATE | TRUNCATE) != 0
+    if flags & DIRECTORY != 0 {
+        return opened(files, translated(files.open_directory(name.as_str(), writing))?, flags)
+    }
+    if flags & CREATE != 0 { mode |= file_table.O_CREATE }
+    if flags & TRUNCATE != 0 { mode |= file_table.O_TRUNC }
+    let fd = match files.open_options(name.as_str(), mode, exclusive) {
+        Ok(fd) => fd
+        Err(-19) => {
+            if exclusive { return Err(-17) }
+            if writing { return Err(-21) }
+            translated(files.open_directory(name.as_str(), false))?
+        }
+        Err(error) => return Err(user.errno(error as i64))
+    }
+    opened(files, fd, flags)
+}
+
+fn fcntl(files: Table, fd: u64, command: u64, argument: u64) -> Result(i64, i64) {
+    match command {
+        0 | 1030 => Ok(translated(files.duplicate(fd, argument, false, command == 1030))? as i64)
+        1 => Ok(if translated(files.cloexec(fd))? { 1 } else { 0 })
+        2 => { translated(files.set_cloexec(fd, argument & 1 != 0))?; Ok(0) }
+        3 => {
+            let flags = translated(files.status_flags(fd))?
+            var mode = (flags & 3) - 1
+            if flags & file_table.O_APPEND != 0 { mode |= APPEND }
+            Ok(mode as i64)
+        }
+        4 => {
+            if argument & !(3 | APPEND | 0x8000 | DIRECTORY) != 0 { return Err(-22) }
+            translated(files.set_append(fd, argument & APPEND != 0))?
+            Ok(0)
+        }
+        _ => Err(-22)
+    }
+}
+
+fn positioned(files: Table, fd: u64, pointer: u64, size: u64, offset: u64, writing: bool) -> Result(i64, i64) {
+    if offset as i64 < 0 { return Err(-22) }
+    let kind = translated(files.kind(fd))?
+    if kind == 0 || kind == 2 || kind == 3 { return Err(-29) }
+    let count = min(size, 0x7ffff000)
+    if writing {
+        if !user.readable(pointer, count) { return Err(-14) }
+        return Ok(user.errno(files.write_position(fd, pointer as *u8, count, Some(offset))))
+    }
+    if !user.writable(pointer, count) { return Err(-14) }
+    Ok(user.errno(files.read_position(fd, pointer as *u8, count, Some(offset))))
+}
+
+struct Metadata {
+    inode: u64
+    mode: u64
+    links: u64
+    size: u64
+    rdev: u64
+}
+
+fn folder(inode: u64) -> Metadata { Metadata { inode, mode: 0o40755, links: 2, size: 4096, rdev: 0 } }
+fn device(id: u64, number: u64) -> Metadata {
+    Metadata { inode: id, mode: 0o20666, links: 1, size: 0, rdev: number }
+}
+fn regular(inode: u64, size: u64) -> Metadata {
+    Metadata { inode, mode: 0o100755, links: 1, size, rdev: 0 }
+}
+
+fn descriptor(files: Table, fd: u64) -> Result(Metadata, i64) {
+    let (kind, inode, size) = translated(files.describe(fd))?
+    Ok(match kind {
+        0 => device(3, 0x501)
+        1 => regular(inode, size)
+        4 => folder(inode)
+        5 => device(2, 0x103)
+        _ => Metadata { inode: 16 + fd, mode: if kind == 2 { 0o10600 } else { 0o140600 },
+                        links: 1, size: 0, rdev: 0 }
+    })
+}
+
+fn metadata(files: Table, dir: u64, pointer: u64, flags: u64) -> Result(Metadata, i64) {
+    let empty = flags & EMPTY_PATH != 0
+    let value = if empty && pointer == 0 { "" } else { path(pointer)? }
+    let name = if empty && value.len == 0 {
+        if !cwd(dir) { return descriptor(files, dir) }
+        translated(files.directory_path(None))?
+    } else { resolve(files, dir, value)? }
+    if name == NULL_PATH { return Ok(device(2, 0x103)) }
+    let (inode, size, directory) = translated(files.stat(name.as_str()))?
+    Ok(if directory { folder(inode) } else { regular(inode, size) })
+}
+
+// Use byte stores for Linux buffers, which may be unaligned.
+unsafe fn put(output: *u8, offset: i64, size: i64, value: u64) {
+    for i in 0..size { output[offset + i] = (value >> (i * 8)) as u8 }
+}
+
+fn stat(info: Metadata, pointer: u64, extended: bool) -> Result(i64, i64) {
+    let length: u64 = if extended { 256 } else { 144 }
+    if !user.writable(pointer, length) { return Err(-14) }
+    let blocks = ((info.size + 4095) / 4096) * 8
+    let output = pointer as *u8
+    unsafe {
+        mem_fill(output, 0, length as i64)
+        if extended {
+            put(output, 0, 4, 0x71f) // STATX_BASIC_STATS excluding unavailable timestamps
+            put(output, 4, 4, 4096)
+            put(output, 16, 4, info.links)
+            put(output, 20, 4, 1000)
+            put(output, 24, 4, 1000)
+            put(output, 28, 2, info.mode)
+            put(output, 32, 8, info.inode)
+            put(output, 40, 8, info.size)
+            put(output, 48, 8, blocks)
+            put(output, 128, 4, info.rdev >> 8)
+            put(output, 132, 4, info.rdev & 255)
+            put(output, 140, 4, 1)
+        } else {
+            put(output, 0, 8, 1)
+            put(output, 8, 8, info.inode)
+            put(output, 16, 8, info.links)
+            put(output, 24, 4, info.mode)
+            put(output, 28, 4, 1000)
+            put(output, 32, 4, 1000)
+            put(output, 40, 8, info.rdev)
+            put(output, 48, 8, info.size)
+            put(output, 56, 8, 4096)
+            put(output, 64, 8, blocks)
+        }
+    }
+    Ok(0)
+}
+
+fn getdents(files: Table, fd: u64, pointer: u64, capacity: u64, modern: bool) -> Result(i64, i64) {
+    directory(files, fd)?
+    if capacity > 0x7fffffff { return Err(-22) }
+    if !user.writable(pointer, capacity) { return Err(-14) }
+    var used: u64 = 0
+    var full = false
+    translated(files.read_directory(fd, fn(next, inode, name, directory) {
+        let size = (20 + name.len as u64 + 7) & !7
+        if size > capacity - used { full = true; return false }
+        let output = (pointer + used) as *u8
+        let kind: u8 = if directory { 4 } else { 8 }
+        unsafe {
+            mem_fill(output, 0, size as i64)
+            put(output, 0, 8, inode)
+            put(output, 8, 8, next)
+            put(output, 16, 2, size)
+            output[if modern { 18 } else { size as i64 - 1 }] = kind
+            let offset = if modern { 19 } else { 18 }
+            mem_copy(output + offset, name.ptr, name.len)
+        }
+        used += size
+        true
+    }))?
+    if full && used == 0 { return Err(-22) }
+    Ok(used as i64)
+}
+
+fn getcwd(files: Table, pointer: u64, capacity: u64) -> Result(i64, i64) {
+    let name = translated(files.directory_path(None))?
+    let length = name.len() + 1
+    if length as u64 > capacity { return Err(-34) }
+    if !user.writable(pointer, length as u64) { return Err(-14) }
+    unsafe {
+        mem_copy(pointer as *u8, name.as_str().ptr, length - 1)
+        (pointer as *u8)[length - 1] = 0
+    }
+    Ok(length)
+}
+
+fn mkdir(files: Table, dir: u64, pointer: u64) -> Result(i64, i64) {
+    let name = resolve(files, dir, path(pointer)?)?
+    if name == NULL_PATH { return Err(-17) }
+    translated(files.mkdir(name.as_str()))?
+    Ok(0)
+}
+
+fn unlink(files: Table, dir: u64, pointer: u64, flags: u64) -> Result(i64, i64) {
+    if flags & !REMOVE_DIR != 0 { return Err(-22) }
+    let name = resolve(files, dir, path(pointer)?)?
+    if flags == REMOVE_DIR {
+        if name == NULL_PATH { return Err(-20) }
+        translated(files.rmdir(name.as_str()))?
+        return Ok(0)
+    }
+    if name == NULL_PATH { return Err(-1) }
+    translated(files.unlink(name.as_str()))?
+    Ok(0)
+}
+
+fn rename(files: Table, from: u64, source: u64, to: u64, target: u64, flags: u64) -> Result(i64, i64) {
+    if flags > 1 { return Err(-22) }
+    let old = resolve(files, from, path(source)?)?
+    let new = resolve(files, to, path(target)?)?
+    if old == NULL_PATH || new == NULL_PATH { return Err(-1) }
+    translated(files.rename(old.as_str(), new.as_str(), flags == 1))?
+    Ok(0)
+}
+
+// There are no symlinks on KAGFAT16. The lookup still distinguishes a
+// missing path from a real file, as required by readlink callers.
+fn readlink(files: Table, dir: u64, pointer: u64, capacity: u64, at: bool) -> Result(i64, i64) {
+    if capacity as i32 <= 0 { return Err(-22) }
+    if pointer == 0 { return Err(-14) }
+    metadata(files, dir, pointer, if at && !cwd(dir) { EMPTY_PATH } else { 0 })?
+    Err(-22)
+}
+
+fn access(files: Table, dir: u64, pointer: u64, mode: u64, flags: u64) -> Result(i64, i64) {
+    if mode & !7 != 0 || flags & !0x1300 != 0 { return Err(-22) }
+    let info = metadata(files, dir, pointer, flags)?
+    if (info.mode >> 6) & mode != mode { return Err(-13) }
+    Ok(0)
+}
+
+fn call(id: u64, a: u64, b: u64, c: u64, d: u64, e: u64, files: Table) -> Result(i64, i64) {
+    match id {
+        2 => open(files, CWD, a, b)
+        4 | 6 => stat(metadata(files, CWD, a, 0)?, b, false)
+        5 => stat(descriptor(files, a)?, b, false)
+        17 | 18 => positioned(files, a, b, c, d, id == 18)
+        21 => access(files, CWD, a, b, 0)
+        32 => Ok(translated(files.duplicate(a, 0, false, false))? as i64)
+        33 => Ok(translated(files.duplicate(a, b, true, false))? as i64)
+        72 => fcntl(files, a, b, c)
+        78 | 217 => getdents(files, a, b, c, id == 217)
+        79 => getcwd(files, a, b)
+        80 => {
+            let name = resolve(files, CWD, path(a)?)?
+            if name == NULL_PATH { return Err(-20) }
+            translated(files.chdir(name.as_str()))?
+            Ok(0)
+        }
+        81 => { translated(files.fchdir(a))?; Ok(0) }
+        82 => rename(files, CWD, a, CWD, b, 0)
+        83 => mkdir(files, CWD, a)
+        84 => unlink(files, CWD, a, REMOVE_DIR)
+        85 => open(files, CWD, a, 1 | CREATE | TRUNCATE)
+        87 => unlink(files, CWD, a, 0)
+        89 => readlink(files, CWD, a, c, false)
+        91 => {
+            // KAGFAT16 has fixed modes. A staged replacement may reapply
+            // the existing mode, but a different mode cannot be stored.
+            let info = descriptor(files, a)?
+            if (info.mode ^ b) & 0o7777 != 0 { return Err(-95) }
+            Ok(0)
+        }
+        257 => open(files, a, b, c)
+        258 => mkdir(files, a, b)
+        262 => {
+            if d & !0x1900 != 0 { return Err(-22) }
+            stat(metadata(files, a, b, d)?, c, false)
+        }
+        263 => unlink(files, a, b, c)
+        264 => rename(files, a, b, c, d, 0)
+        267 => readlink(files, a, b, d, true)
+        269 => access(files, a, b, c, 0)
+        292 => {
+            if a == b || c & !CLOEXEC != 0 { return Err(-22) }
+            Ok(translated(files.duplicate(a, b, true, c != 0))? as i64)
+        }
+        316 => rename(files, a, b, c, d, e)
+        332 => {
+            if c & !0x7900 != 0 || c & 0x6000 == 0x6000 || d & 0x80000000 != 0 { return Err(-22) }
+            stat(metadata(files, a, b, c)?, e, true)
+        }
+        439 => access(files, a, b, c, d)
+        _ => Err(-38)
+    }
+}
+
+pub fn dispatch(id: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, files: Table) -> i64 {
+    match call(id, a, b, c, d, e, files) { Ok(value) => value, Err(error) => error }
+}

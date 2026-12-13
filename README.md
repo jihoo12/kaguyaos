@@ -1,6 +1,6 @@
 # kaguyaOS
 
-A hobby x86_64 UEFI operating system written in [Jihoo 2](https://github.com/jihoo-language/jihoo2). The kernel, seven user programs, [disk tool](tools.md), and Jogak driver manager use Jihoo. Assembly handles CPU and syscall boundaries. Native tests use Jihoo and small C harnesses.
+A hobby x86_64 UEFI operating system written in [Jihoo 2](https://github.com/jihoo-language/jihoo2). The kernel, eight native programs, [disk tool](tools.md), and Jogak driver manager use Jihoo. Assembly handles CPU and syscall boundaries. A [Linux compatibility layer](docs/linux.md) runs selected static x86_64 programs alongside native KEFs. You can edit, compile and run Jihoo programs inside QEMU.
 
 ## Build and run
 
@@ -17,7 +17,7 @@ The scripts honor `JIHOO_BIN`, then look for `../jihoo2/out/dev-jihoo`, then `ji
 Build steps can also be run separately.
 
 ```sh
-./user/build.sh       # target/jihoo-user/{init,ls,cat,write,rm,ping,wget}.kef
+./user/build.sh       # target/jihoo-user/{init,ls,cat,write,rm,ping,wget,edit}.kef
 ./user/insert.sh      # insert those programs into nvme.img
 ./build.sh           # target/kaguya/os.efi and esp/EFI/BOOT/BOOTX64.EFI
 ./run.sh             # rebuild kernel and boot QEMU
@@ -27,9 +27,48 @@ Build steps can also be run separately.
 
 A missing host image is created as a sparse 1 GiB regular file and explicitly initialized by the Jihoo image tool. An existing image must already contain the custom KAGFAT16 layout; an unrecognized image fails without formatting. The kernel also refuses to format unrecognized NVMe volumes during boot. These scripts never install onto physical disks.
 
-The host tool builds with `bash tools/build-kef-tool.sh`. Its executable is `target/jihoo-tools/kef-tool`, supporting `check`, `list`, `insert`, `extract`, `delete`, and explicit `format`. This custom layout is not a standard FAT16/FAT32 boot partition.
+The [host tool](tools.md#disk-image-tool) builds with `bash tools/build-kef-tool.sh`. Stop QEMU before updating the image. Run `./build_insert_run.sh` to refresh the programs on an existing image. Subsequent `./run.sh` boots keep the installed programs and files.
 
-The default QEMU machine has two CPUs, virtio-vga, NVMe, an xHCI USB keyboard, and an Intel E1000 NIC with user-mode networking.
+The default QEMU machine has two CPUs, virtio-vga, NVMe, an xHCI USB keyboard, and an Intel E1000 NIC with user-mode networking. The boot directory uses a temporary overlay. Use `./run.sh -snapshot` to discard guest changes to the NVMe disk as well. Use `KAGUYA_TRACE=1 ./run.sh` for interrupt and CPU reset logs in `qemu.log`. Serial output defaults to stdio and can be redirected with `KAGUYA_SERIAL=file:serial.log`. Host port forwarding is optional. For UDP on the local machine, set `KAGUYA_HOSTFWD=udp:127.0.0.1:5555-:5555`.
+
+## Work inside kaguyaOS
+
+To install the guest compiler and its library from `../jihoo2`, start with the following command in the development shell. For a separate disk, set `KAGUYA_DISK_IMAGE` to an unused file path.
+
+```sh
+KAGUYA_JIHOO=1 ./build_insert_run.sh
+```
+
+Optionally add `KAGUYA_BUSYBOX=/path/to/static/busybox` to the same command for additional Linux utilities. Supply an x86_64 static executable. The build never downloads it. Either option works independently.
+
+Try the installed example, then start a small project.
+
+```text
+run lib/hello.jh "my OS"
+mkdir work
+cd work
+edit main.jh
+```
+
+Type a Jihoo program in the editor.
+
+```jihoo
+fn main() {
+    println("Built inside kaguyaOS")
+}
+```
+
+Press **Ctrl-S** to save and **Ctrl-Q** to return. The editor supports ASCII, tabs, LF and CRLF in files up to 16 KiB. Press Ctrl-Q twice to discard changes. The shell's `run` command builds in a fresh temporary directory. Use `jihoo build` to keep an executable.
+
+```text
+run main.jh
+jihoo build --freestanding main.jh -o hello
+./hello > greeting
+cat greeting
+shutdown
+```
+
+Boot the same disk again with `./run.sh` and run `work/hello`. See [Linux programs and guest development](docs/linux.md) for the supported ABI, host file exchange, limitations and tests.
 
 ## Jogak
 
@@ -59,19 +98,19 @@ The local preference file is `target/jogak/profile`. Set `JOGAK_PROFILE` to use 
 ## Features
 
 - UEFI handoff, GOP output, memory-map validation and runtime shutdown.
-- GDT, per-CPU TSS and fault stacks, IDT, ring-3 isolation and syscall IDs `0..42`.
+- GDT, per-CPU TSS and fault stacks, IDT, ring-3 isolation and [native syscalls](docs/syscall.md) `0..51`.
 - ACPI RSDP/XSDT/RSDT/MADT parsing, LAPIC/IOAPIC setup and INIT-SIPI-SIPI AP startup.
 - Per-CPU run queues, work stealing, timer preemption, wake IPIs, blocking sleep/wait and safe stack retirement.
 - Interrupt-safe locks, shared/weak ownership and generation-based event waits.
 - Per-process page tables, NX mappings, frame reclamation and a userspace heap of up to 256 MiB.
-- NVMe I/O and KAGFAT16 create/read/write/delete/list, descriptor tables and shared file offsets.
+- NVMe I/O, KAGFAT16 directories, staged file replacement, descriptor tables and shared file offsets.
 - Bounded blocking pipes, inherited standard descriptors and shared-address-space threads.
 - xHCI boot-protocol USB keyboard input.
 - Software desktop/window rendering, modern PCI virtio-gpu 2D, dirty-region presentation and GOP fallback.
 - E1000 IRQ receive, ARP, IPv4, ICMP, UDP sockets, DNS A resolution and client TCP sockets.
 - HTTP downloads with streaming, redirects, file output and bounded-pipe backpressure.
 
-The shell supports `help`, `jogak status`, `clear`, `shutdown`, `ls`, `cat`, `write`, `rm`, `exec`, `ping`, and `wget`, plus pipelines of up to eight commands and `<`, `>`, `>>` redirection:
+The shell supports `help`, `jogak status`, `history`, `status`, `clear`, `shutdown`, `ls`, `mkdir`, `rmdir`, `cd`, `pwd`, `cat`, `write`, `edit`, `rm`, `exec`, `ping`, and `wget`. Use arrows to recall and edit commands, Tab to complete paths and Page Up or Page Down to review output. Quotes and backslashes protect special characters. Pipelines can contain eight programs with `<`, `>` and `>>` redirection.
 
 ```text
 kaguya> jogak status
@@ -88,7 +127,7 @@ kaguya> shutdown
 
 ## Verification
 
-Build the standard images, seven programs, verification probe and host tools with Rust commands blocked. The optional `--tests` flag also runs the native tests and checks all four Jogak combinations. Use `HOST_CC` to change the host C compiler for those tests.
+Build the standard images, eight programs, verification probe and host tools with Rust commands blocked. The optional `--tests` flag also installs a Linux ABI probe on the test disk, runs the native tests and checks all four Jogak combinations. Use `HOST_CC` to change the host C compiler for those tests.
 
 ```sh
 bash tools/check-rust-free-build.sh --tests
@@ -97,7 +136,7 @@ bash tools/check-rust-free-build.sh --tests
 The check uses a test disk in `target/rust-free-check/` and verifies byte-for-byte preservation of an unrecognized image. For a normal boot with a local HTTP fixture, select the default drivers and use a disposable QEMU snapshot.
 
 ```sh
-python3 tools/gpu-smoke.py --disk-image target/rust-free-check/nvme.img --jogak --abi --network --cpus 4 --require-smp --shutdown
+python3 tools/gpu-smoke.py --disk-image target/rust-free-check/nvme.img --jogak --editor --linux --abi --network --cpus 4 --require-smp --shutdown
 python3 tools/gpu-smoke.py --disk-image target/rust-free-check/nvme.img --jogak --backend gop --shutdown
 ```
 
@@ -140,7 +179,8 @@ The former Rust diskless shell was physically tested at 2560×1440 in September 
 |---|---|
 | UEFI boot and architecture glue | `src/jihoo/standalone/` |
 | Scheduler and ownership | `task.jh`, `shared.jh`, `kernel_sync.jh` |
-| Memory and executable loading | `heap.jh`, `frame.jh`, `paging.jh`, `space.jh`, `kef.jh` |
+| Memory and executable loading | `heap.jh`, `frame.jh`, `paging.jh`, `space.jh`, `kef.jh`, `elf.jh`, `elf_header.jh` |
+| Linux compatibility | `standalone/executable.jh`, `standalone/linux*.jh`, `linux_vm.jh`, `user_layout.jh` |
 | Files, descriptors and pipes | `filesystem.jh`, `fat.jh`, `file_table.jh`, `pipe_owner.jh` |
 | Hardware | `pci.jh`, `nvme.jh`, `xhci.jh`, `acpi.jh` |
 | Jogak and driver packages | `tools/jogak/main.jh`, `drivers/catalog.jh`, `drivers/display/`, `drivers/net/` |
@@ -154,4 +194,6 @@ Paths without a directory prefix in the table are under `src/jihoo/`. See [docs/
 
 ## Limitations
 
-This is an experimental OS. Networking uses the static QEMU IPv4 configuration; DNS has one outstanding fixed-ID query. TCP is client-only, without listening sockets, out-of-order reassembly, congestion control or TIME_WAIT. HTTP is supported; HTTPS/TLS is not. Virtio desktop output is bounded to 1920×1080, while the direct GOP diagnostic/diskless console follows the firmware resolution. Kernel/userspace code uses general registers only; per-task SIMD state is not saved. ACPI SMP supports up to 64 enabled xAPIC CPUs through the first IOAPIC. Physical NIC/NVMe/GPU and multiprocessor hardware remain unverified.
+This is an experimental OS. Keep backups and use trusted programs. [KAGFAT16](tools.md#disk-image-tool) has 256 entries across all directories and no journal. The Linux layer supports selected static binaries with one thread, x87 and SSE. Programs requiring a dynamic linker, fork, AVX or a graphical environment are unsupported.
+
+Networking uses a static QEMU IPv4 configuration. DNS has one outstanding fixed-ID query. TCP is client-only, without listening sockets, out-of-order reassembly, congestion control or TIME_WAIT. The HTTP client lacks TLS. Virtio desktop output is bounded to 1920×1080, while the direct GOP diagnostic and diskless console follow the firmware resolution. ACPI SMP supports up to 64 enabled xAPIC CPUs through the first IOAPIC. Physical NIC, NVMe, GPU and multiprocessor hardware remain unverified.

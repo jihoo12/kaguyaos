@@ -10,7 +10,7 @@ extern fn kaguya_cpu_state() -> *cpu_state.PerCpu
 extern fn kaguya_online_cpus() -> u64
 extern fn kaguya_kick_cpu(cpu: u64)
 extern fn kaguya_kernel_root() -> u64
-extern fn kaguya_prepare_switch(cpu: u64, stack: u64, user_stack: u64, user_gs: u64, root: u64)
+extern fn kaguya_prepare_switch(cpu: u64, stack: u64, user_stack: u64, user_gs: u64, user_fs: u64, root: u64)
 extern fn kaguya_context_switch(old: *u64, next: u64, handoff: *u64, encoded: u64, retired: *u64, bottom: u64, released: *bool)
 extern fn kaguya_user_trampoline_address() -> u64
 extern fn kaguya_kernel_return_address() -> u64
@@ -20,14 +20,19 @@ extern fn jihoo_read_msr(msr: u32) -> u64
 
 const NONE: u64 = 0xffffffffffffffff
 const QUANTUM: u32 = 5
+const WAIT_HISTORY: u64 = 128
 // Allow for nested syscall, file and pipe operations in tinyasm builds.
 const USER_TASK_KERNEL_STACK: u64 = 64 * 1024
+// Aligned FXSAVE area, integer-frame pointer and padding, then registers and IRET.
+const INITIAL_FRAME: u64 = 512 + 16 + 112
 
 #[derive(Eq)]
 pub enum Status { Ready, Claimed, SwitchingOut, Running, Sleeping, Waiting, Zombie }
 
 struct Task {
     id: u64
+    launcher: u64
+    interrupted: bool
     stack: u64
     status: Status
     on_cpu: bool
@@ -36,10 +41,13 @@ struct Task {
     kernel_bottom: u64
     kernel_top: u64
     user_gs: u64
+    user_fs: u64
     user_rsp: u64
     exit_code: u64
     wake_tick: u64
     waiting_for: u64
+    waiters: u64
+    reaped: u64
     address_space: Option(space.AddressSpace)
     files: Option(shared.Shared(file_table.FileTable))
 }
@@ -48,6 +56,7 @@ struct Event { key: u64, generation: u64 }
 
 struct Scheduler {
     tasks: Vec(Box(Task))
+    reaped: u64
     events: Vec(Event)
     queues: Vec(kernel_sync.Spinlock(Vec(u64)))
 }
@@ -75,12 +84,13 @@ pub fn init() {
     var queues = Vec(kernel_sync.Spinlock(Vec(u64))).with_capacity(64)
     for _ in 0..64 { queues.push(kernel_sync.Spinlock.new(Vec(u64).new())) }
     var tasks = Vec(Box(Task)).new()
-    tasks.push(Box.new(Task { id: 0, stack: 0, status: Status.Running, on_cpu: true, affinity: 0, pinned: 0,
-        kernel_bottom: 0, kernel_top: 0, user_gs: 0, user_rsp: 0, exit_code: 0, wake_tick: 0,
-        waiting_for: NONE, address_space: None, files: None }))
+    tasks.push(Box.new(Task { id: 0, launcher: NONE, interrupted: false,
+        stack: 0, status: Status.Running, on_cpu: true, affinity: 0, pinned: 0,
+        kernel_bottom: 0, kernel_top: 0, user_gs: 0, user_fs: 0, user_rsp: 0, exit_code: 0, wake_tick: 0,
+        waiting_for: NONE, waiters: 0, reaped: 0, address_space: None, files: None }))
     unsafe {
         let pointer = mem.alloc(kernel_sync.Spinlock(Scheduler), 1)
-        write(pointer, kernel_sync.Spinlock.new(Scheduler { tasks: tasks, events: Vec(Event).new(), queues: queues }))
+        write(pointer, kernel_sync.Spinlock.new(Scheduler { tasks: tasks, reaped: 0, events: Vec(Event).new(), queues: queues }))
         SCHEDULER = pointer
         let local = kaguya_cpu_state()
         local.current_task = 0
@@ -121,6 +131,30 @@ fn enqueue(scheduler: Scheduler, cpu: u64, index: u64) {
     scheduler.queues[cpu as i64].lock().deref_mut().push(index)
 }
 
+unsafe fn initial_frame(top: u64) -> *u64 {
+    let frame = (top - INITIAL_FRAME) as *u64
+    mem_fill(frame as *u8, 0, INITIAL_FRAME as i64)
+    frame[0] = 0x037f // x87 control word
+    frame[3] = 0x1f80 // MXCSR
+    frame[64] = top - 112
+    (top - 112) as *u64
+}
+
+fn insert_task(inout scheduler: Scheduler, sink value: Task) -> u64 {
+    if scheduler.reaped > WAIT_HISTORY {
+        let cutoff = scheduler.reaped - WAIT_HISTORY
+        for i in 1..scheduler.tasks.len() {
+            let reaped = scheduler.tasks[i].reaped
+            if reaped == 0 || reaped > cutoff || scheduler.tasks[i].waiters != 0 { continue }
+            scheduler.tasks[i].deref_mut() = value
+            return i as u64
+        }
+    }
+    let index = scheduler.tasks.len() as u64
+    scheduler.tasks.push(Box.new(value))
+    index
+}
+
 pub fn add_user(entry: u64, user_rsp: u64, args: u64, count: u64,
                  address_space: space.AddressSpace, files: shared.Shared(file_table.FileTable)) -> u64 {
     unsafe {
@@ -129,8 +163,7 @@ pub fn add_user(entry: u64, user_rsp: u64, args: u64, count: u64,
         let bottom = kaguya_runtime_alloc(USER_TASK_KERNEL_STACK, 16)
         if bottom == null { return NONE }
         let top = bottom as u64 + USER_TASK_KERNEL_STACK
-        let saved = (top - 112) as *u64
-        mem_fill(saved as *u8, 0, 112)
+        let saved = initial_frame(top)
         saved[0] = count
         saved[1] = args
         saved[8] = kaguya_user_trampoline_address()
@@ -140,12 +173,14 @@ pub fn add_user(entry: u64, user_rsp: u64, args: u64, count: u64,
         saved[12] = user_rsp
         saved[13] = 0x1b
         let cpu: u64 = if id == 1 { 0 } else { target(guard.deref()) }
-        let index = guard.tasks.len() as u64
-        guard.deref_mut().tasks.push(Box.new(Task { id: id, stack: saved as u64,
+        let current = kaguya_cpu_state().current_task
+        let launcher = if current == NONE { NONE } else { guard.tasks[current as i64].id }
+        let index = insert_task(&guard.deref_mut(), Task { id: id, launcher: launcher, interrupted: false,
+            stack: top - INITIAL_FRAME,
             status: Status.Ready, on_cpu: false, affinity: cpu, pinned: if id == 1 { 0 } else { NONE },
-            kernel_bottom: bottom as u64, kernel_top: top, user_gs: 0, user_rsp: user_rsp,
-            exit_code: 0, wake_tick: 0, waiting_for: NONE,
-            address_space: Some(address_space.clone()), files: Some(files.clone()) }))
+            kernel_bottom: bottom as u64, kernel_top: top, user_gs: 0, user_fs: 0, user_rsp: user_rsp,
+            exit_code: 0, wake_tick: 0, waiting_for: NONE, waiters: 0, reaped: 0,
+            address_space: Some(address_space.clone()), files: Some(files.clone()) })
         enqueue(guard.deref(), cpu, index)
         if cpu != 0 { kaguya_kick_cpu(cpu) }
         id
@@ -153,20 +188,21 @@ pub fn add_user(entry: u64, user_rsp: u64, args: u64, count: u64,
 }
 
 pub fn add_kernel(entry: u64, bottom: u64, bytes: u64) -> u64 {
+    if bottom == 0 || bytes > NONE - bottom { return NONE }
+    let top = (bottom + bytes) & !15
+    if top < bottom || top - bottom < INITIAL_FRAME { return NONE }
     unsafe {
         var guard = (*SCHEDULER).lock()
         let id = atomic_add(&NEXT_ID, 1)
-        let top = (bottom + bytes) & !15
-        let saved = (top - 112) as *u64
-        mem_fill(saved as *u8, 0, 112)
+        let saved = initial_frame(top)
         saved[8] = entry
         saved[9] = kaguya_kernel_return_address()
         let cpu = target(guard.deref())
-        let index = guard.tasks.len() as u64
-        guard.deref_mut().tasks.push(Box.new(Task { id: id, stack: saved as u64,
+        let index = insert_task(&guard.deref_mut(), Task { id: id, launcher: NONE, interrupted: false,
+            stack: top - INITIAL_FRAME,
             status: Status.Ready, on_cpu: false, affinity: cpu, pinned: NONE, kernel_bottom: bottom, kernel_top: top,
-            user_gs: 0, user_rsp: 0, exit_code: 0, wake_tick: 0, waiting_for: NONE,
-            address_space: None, files: None }))
+            user_gs: 0, user_fs: 0, user_rsp: 0, exit_code: 0, wake_tick: 0, waiting_for: NONE,
+            waiters: 0, reaped: 0, address_space: None, files: None })
         enqueue(guard.deref(), cpu, index)
         if cpu != 0 { kaguya_kick_cpu(cpu) }
         id
@@ -269,6 +305,12 @@ pub fn collect() {
     unsafe { var guard = (*SCHEDULER).lock(); maintenance(&guard.deref_mut()) }
 }
 
+unsafe fn save_user(inout scheduler: Scheduler, current: u64, user_stack: u64) {
+    scheduler.tasks[current as i64].user_rsp = user_stack
+    scheduler.tasks[current as i64].user_gs = jihoo_read_msr(0xc0000102)
+    scheduler.tasks[current as i64].user_fs = jihoo_read_msr(0xc0000100)
+}
+
 pub fn schedule() {
     if !ready() { return }
     unsafe {
@@ -294,15 +336,14 @@ pub fn schedule() {
             let released = &guard.deref_mut().tasks[current as i64].on_cpu
             let bottom = if state == Status.Zombie { guard.tasks[current as i64].kernel_bottom } else { 0 }
             let idle = local.idle_stack
-            guard.deref_mut().tasks[current as i64].user_rsp = local.user_stack
-            guard.deref_mut().tasks[current as i64].user_gs = jihoo_read_msr(0xc0000102)
+            save_user(&guard.deref_mut(), current, local.user_stack)
             local.current_task = NONE
             local.user_stack = 0
             local.ticks_left = 0
             local.need_reschedule = false
             atomic_store(&CURRENT[cpu as i64], NONE)
             drop(guard)
-            kaguya_prepare_switch(cpu, 0, 0, 0, kaguya_kernel_root())
+            kaguya_prepare_switch(cpu, 0, 0, 0, 0, kaguya_kernel_root())
             atomic_add(&SWITCHES, 1)
             atomic_add(&CPU_SWITCHES[cpu as i64], 1)
             kaguya_context_switch(old, idle, &HANDOFF[cpu as i64], 0, &RETIRED[0], bottom, released)
@@ -323,8 +364,7 @@ pub fn schedule() {
         let released: *bool = if current == NONE { null } else { &guard.deref_mut().tasks[current as i64].on_cpu }
         var bottom: u64 = 0
         if current != NONE {
-            guard.deref_mut().tasks[current as i64].user_rsp = local.user_stack
-            guard.deref_mut().tasks[current as i64].user_gs = jihoo_read_msr(0xc0000102)
+            save_user(&guard.deref_mut(), current, local.user_stack)
             if guard.tasks[current as i64].status == Status.Zombie { bottom = guard.tasks[current as i64].kernel_bottom }
         }
         guard.deref_mut().tasks[next as i64].status = Status.Running
@@ -339,15 +379,73 @@ pub fn schedule() {
         let kernel_top = guard.tasks[next as i64].kernel_top
         let user_rsp = guard.tasks[next as i64].user_rsp
         let gs = guard.tasks[next as i64].user_gs
+        let fs = guard.tasks[next as i64].user_fs
         let root = match guard.tasks[next as i64].address_space {
             Some(address_space) => address_space.root()
             None => kaguya_kernel_root()
         }
         drop(guard)
-        kaguya_prepare_switch(cpu, kernel_top, user_rsp, gs, root)
+        kaguya_prepare_switch(cpu, kernel_top, user_rsp, gs, fs, root)
         atomic_add(&SWITCHES, 1)
         atomic_add(&CPU_SWITCHES[cpu as i64], 1)
         kaguya_context_switch(old, stack, &HANDOFF[cpu as i64], encoded, &RETIRED[0], bottom, released)
+    }
+}
+
+pub fn current_id() -> u64 {
+    if !ready() { return NONE }
+    unsafe {
+        let guard = (*SCHEDULER).lock()
+        let index = kaguya_cpu_state().current_task
+        if index == NONE { NONE } else { guard.tasks[index as i64].id }
+    }
+}
+
+fn linux(t: Task) -> bool {
+    match t.address_space { Some(owner) => owner.is_linux(), None => false }
+}
+
+// The shell runs one pipeline at a time and waits for its children in
+// sequence. A later stage can be the runnable one while the first is blocked.
+pub fn foreground_linux() -> bool {
+    if !ready() { return false }
+    unsafe {
+        let guard = (*SCHEDULER).lock()
+        let current = kaguya_cpu_state().current_task
+        if current == NONE || !linux(guard.tasks[current as i64].deref()) { return false }
+        let launcher = guard.tasks[current as i64].launcher
+        if launcher == NONE { return false }
+        for i in 1..guard.tasks.len() {
+            if guard.tasks[i].launcher == launcher && guard.tasks[i].waiters != 0 { return true }
+        }
+        false
+    }
+}
+
+pub fn interrupted() -> bool {
+    if !ready() { return false }
+    unsafe {
+        let guard = (*SCHEDULER).lock()
+        let current = kaguya_cpu_state().current_task
+        current != NONE && guard.tasks[current as i64].interrupted
+    }
+}
+
+// Never destroy another task's stack. Peers observe this flag at their own
+// user/return boundaries after releasing any borrowed kernel resources.
+pub fn interrupt_linux_siblings() {
+    unsafe {
+        var guard = (*SCHEDULER).lock()
+        let current = kaguya_cpu_state().current_task
+        if current == NONE || guard.tasks[current as i64].interrupted { return }
+        let launcher = guard.tasks[current as i64].launcher
+        if launcher == NONE { return }
+        for i in 1..guard.tasks.len() {
+            if guard.tasks[i].launcher == launcher && guard.tasks[i].status != Status.Zombie &&
+                linux(guard.tasks[i].deref()) {
+                guard.deref_mut().tasks[i].interrupted = true
+            }
+        }
     }
 }
 
@@ -421,19 +519,32 @@ pub fn exit_code(id: u64) -> u64 {
 
 pub fn wait_task(id: u64) -> u64 {
     unsafe {
-        {
+        var target = NONE
+        loop {
             var guard = (*SCHEDULER).lock()
-            var target = NONE
-            for i in 0..guard.tasks.len() { if guard.tasks[i].id == id { target = i as u64; break } }
-            if target == NONE { return NONE }
-            if guard.tasks[target as i64].status == Status.Zombie && guard.tasks[target as i64].kernel_bottom == 0 { return guard.tasks[target as i64].exit_code }
+            if target == NONE {
+                for i in 0..guard.tasks.len() { if guard.tasks[i].id == id { target = i as u64; break } }
+                if target == NONE { return NONE }
+            } else {
+                guard.deref_mut().tasks[target as i64].waiters -= 1
+            }
+            if guard.tasks[target as i64].status == Status.Zombie && guard.tasks[target as i64].kernel_bottom == 0 {
+                if guard.tasks[target as i64].reaped == 0 {
+                    guard.deref_mut().reaped += 1
+                    let order = guard.reaped
+                    guard.deref_mut().tasks[target as i64].reaped = order
+                }
+                return guard.tasks[target as i64].exit_code
+            }
             let current = kaguya_cpu_state().current_task
             if current == NONE || current == target { return NONE }
+            // Pin the result until this waiter runs again, even after another wait succeeds.
+            guard.deref_mut().tasks[target as i64].waiters += 1
             guard.deref_mut().tasks[current as i64].status = Status.Waiting
             guard.deref_mut().tasks[current as i64].waiting_for = id
+            drop(guard)
+            schedule()
         }
-        schedule()
-        exit_code(id)
     }
 }
 

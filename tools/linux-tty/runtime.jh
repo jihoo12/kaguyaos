@@ -1,0 +1,21 @@
+static ECHO: [u8; 20000] = zeroed([u8; 20000])
+static USED: i64 = 0
+
+pub fn terminal_size() -> u64 { (25 << 32) | 80 }
+pub fn clear() { unsafe { USED = 0 } }
+pub fn serial(text: str) { panic("unexpected exit marker") }
+
+pub fn output(text: str) {
+    unsafe {
+        assert(USED + text.len <= 20000, "echo overflow")
+        mem_copy(&ECHO[USED], text.ptr, text.len)
+        USED += text.len
+    }
+}
+
+pub fn check(expected: str) {
+    unsafe {
+        assert(make_str(&ECHO[0], USED) == expected, "terminal echo")
+        USED = 0
+    }
+}

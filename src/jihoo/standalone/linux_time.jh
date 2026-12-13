@@ -1,0 +1,127 @@
+import std.uefi
+import task
+import linux_user as user
+import linux_tty
+
+// The BSP's PIT advances the scheduler clock at 100 Hz.
+const HZ: i64 = 100
+const SECOND: i64 = 1000000000
+const TICK: i64 = SECOND / HZ
+const MAX_MILLISECONDS: u64 = 0xffffffffffffffff
+const MAX_SECONDS: i64 = (MAX_MILLISECONDS / 1000 - 1) as i64
+
+struct Stamp { seconds: i64, nanos: i64 }
+static EPOCH: Option(Stamp) = None
+
+fn days_before(year: i64) -> i64 {
+    let y = year - 1
+    y * 365 + y / 4 - y / 100 + y / 400
+}
+
+fn convert(t: uefi.Time) -> Option(Stamp) {
+    let year = t.year as i64
+    let month = t.month as i64
+    let day = t.day as i64
+    if year < 1900 || year > 9999 || month < 1 || month > 12 ||
+        t.hour >= 24 || t.minute >= 60 || t.second >= 60 ||
+        t.nanosecond >= 1000000000 || t.daylight > 3 { return None }
+    var months = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+    if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) { months[1] = 29 }
+    if day < 1 || day > months[month - 1] { return None }
+    var days = days_before(year) - days_before(1970) + day - 1
+    for i in 0..month - 1 { days += months[i] }
+
+    // UEFI stores minutes west of UTC, including any daylight adjustment.
+    // Treat an unspecified RTC timezone as UTC, as with QEMU's default RTC.
+    let west: i64 = if t.time_zone == 2047 { 0 } else { t.time_zone as i64 }
+    if west < -1440 || west > 1440 { return None }
+    let seconds = days * 86400 + t.hour as i64 * 3600 + (t.minute as i64 + west) * 60 + t.second as i64
+    Some(Stamp { seconds: seconds, nanos: t.nanosecond as i64 / TICK * TICK })
+}
+
+pub fn init() {
+    let services = uefi.runtime_services()
+    unsafe {
+        var time = zeroed(uefi.Time)
+        EPOCH = if services != null && services.get_time(&time, null) == 0 { convert(time) } else { None }
+    }
+}
+
+fn now(clock: u64) -> Option(Stamp) {
+    let ticks = task.clock()
+    var seconds = (ticks / HZ as u64) as i64
+    var nanos = (ticks % HZ as u64) as i64 * TICK
+    if clock == 0 || clock == 5 {
+        let Some(epoch) = unsafe { EPOCH } else { return None }
+        seconds += epoch.seconds
+        nanos += epoch.nanos
+        if nanos >= SECOND { nanos -= SECOND; seconds += 1 }
+    }
+    Some(Stamp { seconds: seconds, nanos: nanos })
+}
+
+fn query(clock: u64, address: u64, resolution: bool) -> i64 {
+    if clock > 7 || clock == 2 || clock == 3 { return -22 }
+    if resolution && address == 0 { return 0 }
+    if !user.writable(address, 16) { return -14 }
+    let value = if resolution { Stamp { seconds: 0, nanos: TICK } }
+                else { match now(clock) { Some(stamp) => stamp, None => return -5 } }
+    unsafe { mem_copy(address as *u8, &value as *u8, 16) }
+    0
+}
+
+fn sleep(clock: u64, flags: u64, request: u64, remaining: u64) -> i64 {
+    if flags > 1 || clock > 7 || clock == 2 || clock == 3 { return -22 }
+    if clock == 4 || clock == 5 || clock == 6 { return -95 }
+    if !user.readable(request, 16) || (flags == 0 && remaining != 0 && !user.writable(remaining, 16)) {
+        return -14
+    }
+    var wait = Stamp { seconds: 0, nanos: 0 }
+    unsafe { mem_copy(&wait as *u8, request as *u8, 16) }
+    if wait.seconds < 0 || wait.nanos < 0 || wait.nanos >= SECOND { return -22 }
+    if flags == 1 {
+        let Some(current) = now(clock) else { return -5 }
+        if wait.seconds < current.seconds || (wait.seconds == current.seconds && wait.nanos <= current.nanos) { return 0 }
+        if wait.seconds > MAX_SECONDS { return -75 }
+        wait.seconds -= current.seconds
+        if wait.nanos < current.nanos { wait.seconds -= 1; wait.nanos += SECOND }
+        wait.nanos -= current.nanos
+    }
+    if wait.seconds > MAX_SECONDS { return -75 }
+    // Recheck at most every 50 ms. Use elapsed ticks so scheduling delays
+    // do not accumulate across slices of a long sleep.
+    let ticks = (wait.seconds * HZ + (wait.nanos + TICK - 1) / TICK) as u64
+    let start = task.clock()
+    loop {
+        let elapsed = task.clock() -% start
+        if elapsed >= ticks { break }
+        task.sleep(min(ticks - elapsed, 5) * (1000 / HZ) as u64)
+        if linux_tty.take_interrupt() { return -4 }
+    }
+    0
+}
+
+pub fn dispatch(id: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
+    match id {
+        35 => sleep(1, 0, a, b)
+        96 => {
+            if (a != 0 && !user.writable(a, 16)) || (b != 0 && !user.writable(b, 8)) { return -14 }
+            if a != 0 {
+                let Some(value) = now(0) else { return -5 }
+                let timeval = [value.seconds, value.nanos / 1000]
+                unsafe { mem_copy(a as *u8, &timeval[0] as *u8, 16) }
+            }
+            if b != 0 { unsafe { mem_fill(b as *u8, 0, 8) } }
+            0
+        }
+        201 => {
+            if a != 0 && !user.writable(a, 8) { return -14 }
+            let Some(value) = now(0) else { return -5 }
+            if a != 0 { unsafe { mem_copy(a as *u8, &value.seconds as *u8, 8) } }
+            value.seconds
+        }
+        228 | 229 => query(a, b, id == 229)
+        230 => sleep(a, b, c, d)
+        _ => -38
+    }
+}

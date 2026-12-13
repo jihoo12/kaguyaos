@@ -1,14 +1,18 @@
+import user_layout as layout
 extern fn kaguya_alloc_frame() -> u64
 extern fn kaguya_free_frame(frame: u64)
 
 const PRESENT: u64 = 1
 const WRITABLE: u64 = 2
 const USER: u64 = 4
+const PRIVATE: u64 = 0x200
 const NX: u64 = 0x8000000000000000
 const FRAME_MASK: u64 = 0x000ffffffffff000
-const USER_START: u64 = 0x400000000000
-const USER_END: u64 = 0x800000000000
-const HEAP_LIMIT: u64 = 0x700010000000
+const USER_START: u64 = layout.USER_START
+const USER_END: u64 = layout.USER_END
+const HEAP_LIMIT: u64 = layout.HEAP_START + layout.ARENA_SIZE
+pub const LOW_START: u64 = layout.LOW_START
+pub const LOW_END: u64 = layout.LOW_END
 
 pub export fn jihoo_space_create(kernel: u64) -> u64 {
     unsafe {
@@ -36,6 +40,44 @@ unsafe fn leaf(root: u64, address: u64) -> *u64 {
         table = (table[index] & FRAME_MASK) as *u64
     }
     table
+}
+
+// A fixed-address ELF can only occupy holes left at boot. Copy the path
+// down to the leaf, retaining all supervisor entries and their ownership.
+pub fn low_page(root: u64, address: u64, flags: u64) -> u64 {
+    if address < LOW_START || address >= LOW_END || address & 4095 != 0 { return 0 }
+    unsafe {
+        var table = root as *u64
+        for shift in [39, 30, 21] {
+            let index = ((address >> shift) & 511) as i64
+            let old = table[index]
+            if old & 128 != 0 { return 0 }
+            if old & PRIVATE == 0 {
+                let frame = kaguya_alloc_frame()
+                if frame == 0 { return 0 }
+                if old & PRESENT != 0 {
+                    mem_copy(frame as *u8, (old & FRAME_MASK) as *u8, 4096)
+                }
+                table[index] = frame | PRIVATE | PRESENT | USER | WRITABLE
+            }
+            table = (table[index] & FRAME_MASK) as *u64
+        }
+        let slot = ((address >> 12) & 511) as i64
+        if table[slot] & PRESENT != 0 { return 0 }
+        let frame = kaguya_alloc_frame()
+        if frame != 0 { table[slot] = frame | flags | PRIVATE }
+        frame
+    }
+}
+
+unsafe fn free_private(entry: u64, levels: u32) {
+    if entry & (PRIVATE | PRESENT) != (PRIVATE | PRESENT) { return }
+    let frame = entry & FRAME_MASK
+    if levels > 0 {
+        let table = frame as *u64
+        for i in 0..512 { free_private(table[i], levels - 1) }
+    }
+    kaguya_free_frame(frame)
 }
 
 unsafe fn map(root: u64, address: u64, entry: u64) -> bool {
@@ -111,6 +153,7 @@ unsafe fn free_table(entry: u64, levels: u32) {
 pub export fn jihoo_space_destroy(root: u64) {
     unsafe {
         let table = root as *u64
+        free_private(table[0], 3)
         for i in 128..256 { free_table(table[i], 3) }
         kaguya_free_frame(root)
     }

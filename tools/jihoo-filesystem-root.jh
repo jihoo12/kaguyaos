@@ -40,6 +40,21 @@ export fn jihoo_volume_delete(pointer: *filesystem.Volume, name: *u8, count: u64
     unsafe { code((*pointer).delete(make_str(name, count as i64))) }
 }
 
+export fn jihoo_volume_rename(pointer: *filesystem.Volume, old: *u8, old_size: u64,
+                              new: *u8, new_size: u64, exclusive: bool) -> i32 {
+    unsafe { code((*pointer).rename(make_str(old, old_size as i64), make_str(new, new_size as i64), exclusive)) }
+}
+
+export fn jihoo_volume_read_into(pointer: *filesystem.Volume, name: *u8, count: u64,
+                                 output: *u8, capacity: u64) -> i64 {
+    unsafe {
+        match (*pointer).read_into(make_str(name, count as i64), output, capacity) {
+            Ok(size) => size as i64
+            Err(error) => error as i64
+        }
+    }
+}
+
 export fn jihoo_volume_open(pointer: *filesystem.Volume, name: *u8, count: u64,
                             create: bool, truncate: bool, output: *filesystem.FileId) -> i32 {
     unsafe {

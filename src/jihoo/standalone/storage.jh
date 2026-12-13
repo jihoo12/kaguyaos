@@ -30,7 +30,13 @@ pub fn init_nvme() {
     runtime.output("NVMe filesystem: existing volume mounted; no automatic formatting\n")
 }
 
-pub fn shutdown() { nvme.shutdown() }
+pub fn flush() -> bool { temporary() || nvme.flush() }
+
+pub fn shutdown() {
+    if temporary() { return }
+    if !flush() { runtime.output("NVMe flush failed before shutdown\n") }
+    nvme.shutdown()
+}
 
 pub fn volume() -> *shared.Shared(kernel_sync.Spinlock(filesystem.Volume)) { unsafe { VOLUME } }
 

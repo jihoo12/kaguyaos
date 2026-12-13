@@ -2,60 +2,57 @@
 
 import kaguya as os
 
-fn copy_stdin() -> never {
-    var bytes: [u8; 512] = [0; 512]
+fn fail(message: str) -> never {
+    os.write_fd(os.STDERR, message)
+    os.write_fd(os.STDERR, "\n")
+    os.exit(1)
+}
+
+fn copy(fd: i64) {
+    let display = os.call(36, os.STDOUT, 0, 0, 0, 0) == 0
+    var bytes: [u8; 4096] = [0; 4096]
+    var empty = true
+    var last: u8 = 0
     loop {
-        let n = unsafe { os.read_fd(os.STDIN, &bytes[0], 512) }
-        if n <= 0 { os.exit(if n == 0 { 0 } else { 1 }) }
+        let n = unsafe { os.read_fd(fd, &bytes[0], bytes.len) }
+        if n < 0 { fail("Error: read failed") }
+        if n == 0 { break }
         let text = unsafe { make_str(&bytes[0], n) }
-        if os.write_fd(os.STDOUT, text) < 0 { os.exit(1) }
+        if display {
+            for byte in text {
+                if byte == 0 { os.println("(binary, cannot display)"); return }
+            }
+        }
+        var done = 0
+        while done < n {
+            let written = os.write_fd(os.STDOUT, text[done..n])
+            if written <= 0 { os.exit(1) }
+            done += written
+        }
+        last = bytes[n - 1]
+        empty = false
+    }
+    if display && fd != os.STDIN {
+        if empty { os.println("(empty)") }
+        else if last != '\n' { os.println("") }
     }
 }
 
 export fn kaguya_main(args: *u8, count: i64) -> never {
     if count == 0 {
-        if os.call(36, os.STDIN, 0, 0, 0, 0) != 0 { copy_stdin() }
-        os.println("Usage: cat <filename>")
-        os.exit(1)
+        if os.call(36, os.STDIN, 0, 0, 0, 0) == 0 { fail("Usage: cat <filename>") }
+        copy(os.STDIN)
+        os.exit(0)
     }
     let name = os.trim_start(unsafe { make_str(args, count) })
-    if name.len == 0 {
-        os.println("Usage: cat <filename>")
-        os.exit(1)
-    }
+    if name.len == 0 { fail("Usage: cat <filename>") }
     let fd = os.open(name, os.O_READ)
     if fd < 0 {
-        os.print("Error: ")
-        os.print(name)
-        os.println(" not found")
-        os.exit(1)
+        os.write_fd(os.STDERR, "Error: ")
+        os.write_fd(os.STDERR, name)
+        fail(" not found")
     }
-    var bytes: [u8; 512] = [0; 512]
-    var total = 0
-    loop {
-        let n = unsafe { os.read_fd(fd, &bytes[0], 512) }
-        if n < 0 {
-            os.println("Error: read failed")
-            os.close(fd)
-            os.exit(1)
-        }
-        if n == 0 { break }
-        let text = unsafe { make_str(&bytes[0], n) }
-        var binary = false
-        for byte in text {
-            if byte == 0 { binary = true }
-        }
-        if binary {
-            os.println("(binary, cannot display)")
-            break
-        }
-        if os.write_fd(os.STDOUT, text) < 0 {
-            os.close(fd)
-            os.exit(1)
-        }
-        total += n
-    }
-    if total == 0 { os.println("(empty)") }
+    copy(fd)
     os.close(fd)
     os.exit(0)
 }

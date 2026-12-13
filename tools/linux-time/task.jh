@@ -1,0 +1,6 @@
+static TICKS: u64 = 0
+pub fn clock() -> u64 { unsafe { TICKS } }
+pub fn sleep(ms: u64) {
+    assert(ms > 0 && ms <= 50 && ms % 10 == 0, "sleep must poll within five ticks")
+    unsafe { TICKS += ms / 10 }
+}

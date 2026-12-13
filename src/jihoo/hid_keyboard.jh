@@ -6,6 +6,7 @@ pub struct Keyboard {
 }
 
 pub fn ascii(key: u8, modifiers: u8) -> u8 {
+    if modifiers & 0x11 != 0 && key >= 4 && key <= 29 { return key - 3 }
     let shifted = modifiers & 0x22 != 0
     if key >= 4 && key <= 29 { return (if shifted { 'A' } else { 'a' }) + key - 4 }
     let plain = "1234567890"
@@ -21,6 +22,7 @@ pub fn ascii(key: u8, modifiers: u8) -> u8 {
         return if shifted { shift[index] } else { plain[index] }
     }
     match key { 40 => 10, 41 => 27, 42 => 8, 43 => 9, 44 => 32,
+                75 => 0x84, 78 => 0x85,
                 79 => 0x80, 80 => 0x81, 81 => 0x82, 82 => 0x83, _ => 0 }
 }
 
@@ -39,6 +41,8 @@ impl Keyboard {
                 if repeated { continue }
                 let byte = ascii(key, bytes[0])
                 let next = (self.head + 1) % 256
+                // A full typeahead queue must still allow cancellation.
+                if next == self.tail && byte == 3 { self.tail = (self.tail + 1) % 256 }
                 if byte != 0 && next != self.tail {
                     self.buffer[self.head as i64] = byte
                     self.head = next
@@ -49,6 +53,17 @@ impl Keyboard {
     }
 
     pub fn has_key(self) -> bool { self.head != self.tail }
+
+    // Keep typeahead unless a foreground program consumes a Ctrl-C.
+    pub fn take_interrupt(inout self) -> bool {
+        var i = self.tail
+        while i != self.head {
+            let byte = self.buffer[i as i64]
+            i = (i + 1) % 256
+            if byte == 3 { self.tail = i; return true }
+        }
+        false
+    }
 
     pub fn pop(inout self) -> Option(u8) {
         if self.head == self.tail { return None }
