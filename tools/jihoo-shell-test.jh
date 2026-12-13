@@ -398,9 +398,15 @@ fn main() {
     shell.test("status", "", "\n126\n")
     shell.test("missing", "missing()0>1;", "Unknown: missing")
     shell.test("status", "", "\n127\n")
-    shell.test("help", "read(/edit.kef);read(/jihoo);read(/ping.kef);read(/wget.kef);read(/busybox);", "Ctrl-S saves")
+    shell.test("help", "read(/edit.kef);read(/jihoo);read(/lib/runtime.o);read(/ping.kef);read(/wget.kef);read(/busybox);", "Ctrl-S saves")
+    shell.test("exit | ls", "", "Usage: exit")
+    shell.test("exit 1", "", "Usage: exit")
     shell.test("run", "", "Usage: run")
     shell.test("run -bad", "", "Usage: run")
+    shell.test("run --kef", "", "Usage: run")
+    shell.test("run --kef -bad", "", "Usage: run")
+    shell.test("run --kef 'src/a b.jh' 'two words' ''",
+        "read(/jihoo);mkdir(.run000);mkdir(.run001);/jihoo(build\0--target\0kaguya\0src/a b.jh\0-o\0.run001/app\0)0>1;.run001/app(two words\0\0)0>1;delete(.run001/app);rmdir(.run001);", "")
     shell.test("run src/hi.jh 'two words' ''",
         "read(/jihoo);mkdir(.run000);mkdir(.run001);/jihoo(build\0--freestanding\0src/hi.jh\0-o\0.run001/app\0)0>1;.run001/app(two words\0\0)0>1;delete(.run001/app);rmdir(.run001);", "")
     shell.test("status", "", "\n0\n")

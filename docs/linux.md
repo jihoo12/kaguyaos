@@ -15,7 +15,31 @@ KAGUYA_JIHOO=1 KAGUYA_BUSYBOX=/path/to/static/busybox ./user/insert.sh
 
 Both options are independent. Omit `KAGUYA_BUSYBOX` for a Jihoo-only setup. The installer accepts a locally supplied static Linux executable such as the amd64 binary from Debian's `busybox-static` package. It never fetches binaries. Native programs occupy eight `.kef` files in the root. Optional components use `/busybox`, `/jihoo` and `/lib`. Reinstalling replaces matching paths, so keep projects in a separate directory. Use `./run.sh` for subsequent boots.
 
-To add just the compiler to a prepared disk, run `bash tools/install-jihoo.sh target/work.img`. It uses `JIHOO_BIN` and the compiler sources in `JIHOO_SOURCE` (default `../jihoo2`). It builds a freestanding Linux executable using tinyasm and links it with `ld.lld` in the private high user address range. It installs the x86_64 library modules under `/lib`, including the freestanding implementation of `os_thread` under the shorter fallback name `os_thread.jh`.
+To add the compiler to a prepared disk, run `bash tools/install-jihoo.sh target/work.img`. It uses `JIHOO_BIN` and the compiler sources in `JIHOO_SOURCE` (default `../jihoo2`). Use a Jihoo checkout supporting `--target kaguya` and `JIHOO_ELF_BASE`. It installs the x86_64 library modules under `/lib`, including the freestanding implementation of `os_thread` under the shorter fallback name `os_thread.jh`.
+
+## Build a native program
+
+With the compiler installed, run the [native greeting](../examples/native.jh) in the guest. The first command builds a temporary KEF. The second keeps an executable on disk.
+
+```text
+run --kef /lib/native.jh Jihoo
+jihoo build --target kaguya /lib/native.jh -o greet.kef
+./greet.kef "my OS" | cat
+```
+
+Expect `Hello from KEF, my OS!`. The compiler runs as a Linux ELF and writes a KEF v1 program that uses native system calls. The installer puts [the wrappers](../user/jihoo/kaguya.jh) and a host-assembled [runtime.o](../user/jihoo/runtime.S) in `/lib`. The compiler can find both through `JIHOO_PATH`. A KEF receives the command arguments joined by spaces.
+
+The self-hosting image also includes the native program sources in `/user`. Try a private build of the file viewer and shell. The names below leave the installed programs in place.
+
+```text
+jihoo build --target kaguya /user/cat.jh -o mycat.kef
+./mycat.kef /lib/native.jh
+jihoo build --target kaguya /user/init.jh -o shell.kef
+./shell.kef
+exit
+```
+
+Use `exit` to return from the nested shell. The boot shell stays active until shutdown.
 
 ## Rebuild Jihoo inside kaguyaOS
 
@@ -44,7 +68,7 @@ sync
 shutdown
 ```
 
-All three compilers run as static x86_64 Linux ELF programs on the kaguyaOS kernel. The host uses `ld.lld` for the seed. Both guest builds use Jihoo's built-in tinyasm linker at `0x400000000000`, where the full compiler fits in private user memory. They need no external linker, BusyBox or network connection in the guest.
+All three compilers run as static x86_64 Linux ELF programs on the kaguyaOS kernel. The seed and both guest builds use Jihoo's built-in tinyasm linker at `0x400000000000`, where the full compiler fits in private user memory. They need no external linker, BusyBox or network connection in the guest.
 
 The [comparison program](../examples/compare.jh) checks all bytes before printing the size and SHA-256 digest. Look for `Identical files` and `Hello, kaguyaOS!`. The digest can change when the sources change. Boot the same disk again and run `./compare jihoo2 jihoo3` and `./hello again` to verify persistence.
 

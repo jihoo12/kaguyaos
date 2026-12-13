@@ -101,7 +101,10 @@ fn help() {
     os.println("  cat <file>        Show file contents")
     os.println("  write <path> [msg] Save text (path without spaces)")
     if installed("/edit.kef") { os.println("  edit <file>       Edit a note. Ctrl-S saves, Ctrl-Q quits") }
-    if installed("/jihoo") { os.println("  run <file.jh> [args] Compile and run a Jihoo program") }
+    if installed("/jihoo") {
+        os.println("  run <file.jh> [args] Compile and run a Jihoo program")
+        if installed("/lib/runtime.o") { os.println("  run --kef <file.jh> [args] Build and run a native KEF") }
+    }
     os.println("  rm <file>         Delete a file")
     if installed("/ping.kef") { os.println("  ping <host>       Test network reachability") }
     if installed("/wget.kef") { os.println("  wget <url>        Download an http:// URL to stdout") }
@@ -116,6 +119,7 @@ fn help() {
     os.println("  PgUp/PgDn scroll output")
     os.println("  Esc clears the line. Ctrl-L clears the screen")
     os.println("  clear             Clear screen")
+    os.println("  exit              Return from a nested shell")
     os.println("  shutdown          Shut down")
 }
 
@@ -337,12 +341,13 @@ fn directory_command(stage: Stage) -> i64 {
     0
 }
 
-// The compiler builds a Linux executable in a fresh directory. spawnv
-// loads the entire file, so the program can run after we remove the copy.
+// spawnv loads both KEFs and ELFs completely before the temporary file is removed.
 fn run_source(stage: Stage) -> i64 {
-    let source = stage.words[1]
-    if stage.word_count < 2 || source.len == 0 || source.len > os.MAX_PATH || source[0] == '-' {
-        os.println("Usage: run <file.jh> [args]")
+    let native = stage.words[1] == "--kef"
+    let first = if native { 2 } else { 1 }
+    let source = stage.words[first]
+    if stage.word_count <= first || source.len == 0 || source.len > os.MAX_PATH || source[0] == '-' {
+        os.println("Usage: run [--kef] <file.jh> [args]")
         return 2
     }
     if !installed("/jihoo") {
@@ -361,12 +366,14 @@ fn run_source(stage: Stage) -> i64 {
         if created == -18 { continue }
         if created != 0 { os.report_path_error("run", dir, os.path_error(created)); return 1 }
         var compiler = empty_stage()
-        compiler.word_count = 5
         compiler.words[0] = "build"
-        compiler.words[1] = "--freestanding"
-        compiler.words[2] = source
-        compiler.words[3] = "-o"
-        compiler.words[4] = program
+        compiler.words[1] = if native { "--target" } else { "--freestanding" }
+        if native { compiler.words[2] = "kaguya" }
+        let index = if native { 3 } else { 2 }
+        compiler.words[index] = source
+        compiler.words[index + 1] = "-o"
+        compiler.words[index + 2] = program
+        compiler.word_count = index + 3
         var buffer: [u8; MAX_ARG_BYTES] = [0; MAX_ARG_BYTES]
         let stdio = [os.STDIN, os.STDOUT, os.STDERR]
         let id = os.spawnv("/jihoo", encode_args(&buffer, compiler, 0), stdio)
@@ -374,7 +381,7 @@ fn run_source(stage: Stage) -> i64 {
         if id < 0 { os.println("Error: could not start the Jihoo compiler") }
         var child = -1
         if status == 0 {
-            child = os.spawnv(program, encode_args(&buffer, stage, 2), stdio)
+            child = os.spawnv(program, encode_args(&buffer, stage, first + 1), stdio)
             if child < 0 { os.println("Error: could not load the compiled program"); status = 126 }
         }
         os.call(15, program.ptr as i64, program.len, 0, 0, 0)
@@ -579,7 +586,7 @@ fn would_overwrite(target: str, stages: [Stage; MAX_STAGES], count: i64, cwd: st
     false
 }
 
-fn process_command(line: str, history: History, previous: i64, cwd: Result(str, i64), inout command: Command) -> i64 {
+fn process_command(line: str, history: History, previous: i64, cwd: Result(str, i64), nested: bool, inout command: Command) -> i64 {
     for i in 0..MAX_STAGES { command.stages[i] = empty_stage() }
     let count = match parse(line, &command.words, &command.stages) {
         Ok(value) => value
@@ -593,6 +600,12 @@ fn process_command(line: str, history: History, previous: i64, cwd: Result(str, 
     let simple = count == 1 && stages[0].input.is_none() && stages[0].output.is_none()
     for i in 0..count {
         let name = stages[i].words[0]
+        if name == "exit" {
+            if !simple || stages[i].word_count != 1 { os.println("Usage: exit"); return 2 }
+            if nested { os.exit(0) }
+            os.println("Use shutdown to leave the boot shell.")
+            return 1
+        }
         if name == "help" || name == "jogak" || name == "history" || name == "status" ||
             name == "clear" || name == "shutdown" || name == "mkdir" || name == "rmdir" ||
             name == "cd" || name == "pwd" || name == "run" || name == "df" || name == "sync" {
@@ -836,7 +849,7 @@ fn read_line(inout line: Line, history: History, cwd: str) {
     }
 }
 
-fn shell(inout history: History) -> never {
+fn shell(inout history: History, nested: bool) -> never {
     var line = Line { bytes: [0; MAX_CMD_LEN], length: 0 }
     var bytes: [u8; os.MAX_PATH] = [0; os.MAX_PATH]
     var status = 0
@@ -846,12 +859,13 @@ fn shell(inout history: History) -> never {
         read_line(&line, history, cwd.unwrap_or(""))
         if os.trim_start(line.text()).len == 0 { continue }
         history.remember(line)
-        status = unsafe { process_command(line.text(), history, status, cwd, &COMMAND) }
+        status = unsafe { process_command(line.text(), history, status, cwd, nested, &COMMAND) }
     }
 }
 
 export fn kaguya_main(args: *u8, count: i64) -> never {
     let mode = if count > 0 { unsafe { make_str(args, count) } } else { "" }
+    var nested = false
     os.call(9, 0, 0, 0, 0, 0)
     os.println("")
     os.println("  kaguyaOS 0.1.0    Jihoo shell")
@@ -872,9 +886,12 @@ export fn kaguya_main(args: *u8, count: i64) -> never {
         if installed("/edit.kef") { os.println("  Try 'edit notes.txt' to create a note. Ctrl-S saves, Ctrl-Q quits.") }
         if installed("/jihoo") { os.println("  Try 'run lib/hello.jh' to compile and run the Jihoo example.") }
         if installed("/busybox") { os.println("  BusyBox is installed. Try 'ls -1 | sort' or 'date -u'.") }
+    } else {
+        nested = true
+        os.println("  Nested shell. Type 'exit' to return.")
     }
     os.println("")
     os.println("  Type 'help' for commands. Up recalls a command. Tab completes a name.")
     os.println("")
-    unsafe { shell(&HISTORY) }
+    unsafe { shell(&HISTORY, nested) }
 }

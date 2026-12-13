@@ -467,6 +467,14 @@ with ExitStack() as resources, tempfile.TemporaryDirectory(prefix='kaguya-qmp-')
                         raise RuntimeError('Absolute path bypassed input protection')
                     compile_command('run test.jh', 'Built inside kaguyaOS', 2)
                     compile_command('run /lib/hello.jh "two words"', 'Hello, two words!', 2)
+                    native = shell_command('run --kef /lib/native.jh "two words"', timeout=120)
+                    if ('[elf] exit 0' not in native or native.count('[kef] loaded ') != 1 or
+                            '\nHello from KEF, two words!\nTask terminated with exit code 0' not in native):
+                        raise RuntimeError(f'Native KEF greeting failed\n{native}')
+                    wrong_entry = shell_command('run --kef test.jh', timeout=120)
+                    if ('kaguya_main' not in wrong_entry or '[elf] exit 1' not in wrong_entry or
+                            '[kef] loaded ' in wrong_entry):
+                        raise RuntimeError(f'Expected a native entry point diagnostic\n{wrong_entry}')
                     build = 'jihoo build --freestanding test.jh -o test'
                     compile_command(build)
                     compile_command('./test | cat', 'Built inside kaguyaOS')
@@ -488,7 +496,7 @@ with ExitStack() as resources, tempfile.TemporaryDirectory(prefix='kaguya-qmp-')
                     compile_command('qa-src/test', 'revised')
                     if 'println("revised")' not in shell_command('cat qa-src/test.jh'):
                         raise RuntimeError('Source change did not persist across reset')
-                    print('Jihoo guest editor, argv, compile, rebuild, failed build cleanup and persistent ELF passed')
+                    print('Jihoo guest editor, argv, KEF, rebuild, failed build cleanup and persistent ELF passed')
                 if args.selfhost:
                     proof = guest_selfhost.build(shell_command)
                     execute('screendump', {'filename': str(out / 'selfhost.png'), 'format': 'png'})

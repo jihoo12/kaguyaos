@@ -17,11 +17,11 @@ bash tools/build-kef-tool.sh
 tool=target/jihoo-tools/kef-tool
 "$tool" check "$image"
 mkdir -p target/guest-jihoo
-# Keep the compiler away from low firmware mappings, even when it grows.
-JIHOO_BACKEND=tinyasm "$JIHOO_BIN" emit-obj --freestanding --release \
-    -I "$source_dir/lib" "$source_dir/compiler/main.jh" -o target/guest-jihoo/jihoo.o
-"$JIHOO_LD" -m elf_x86_64 -static --gc-sections -e _start --image-base=0x400000000000 \
-    target/guest-jihoo/jihoo.o -o target/guest-jihoo/jihoo
+"${CC:-clang}" -c -ffreestanding user/jihoo/runtime.S -o target/guest-jihoo/runtime.o
+# Use the same linker, address and release settings as a rebuild in the guest.
+JIHOO_BACKEND=tinyasm JIHOO_LINKER=tinyasm JIHOO_ELF_BASE=0x400000000000 \
+    "$JIHOO_BIN" build --no-cache --freestanding --release \
+    -I "$source_dir/lib" "$source_dir/compiler/main.jh" -o target/guest-jihoo/jihoo
 "$tool" insert-linux "$image" target/guest-jihoo/jihoo jihoo
 "$tool" mkdir "$image" /lib
 for package in std jihoo; do
@@ -39,6 +39,9 @@ for package in std jihoo; do
 done
 "$tool" insert "$image" "$source_dir/LICENSE" /lib/LICENSE
 "$tool" insert "$image" examples/hello.jh /lib/hello.jh
+"$tool" insert "$image" user/jihoo/kaguya.jh /lib/kaguya.jh
+"$tool" insert "$image" target/guest-jihoo/runtime.o /lib/runtime.o
+"$tool" insert "$image" examples/native.jh /lib/native.jh
 if [[ "${KAGUYA_JIHOO:-}" == selfhost ]]; then
     # Preserve module paths, including the compiler's tinyasm backend.
     shopt -s globstar nullglob
@@ -50,5 +53,9 @@ if [[ "${KAGUYA_JIHOO:-}" == selfhost ]]; then
         done
     done
     "$tool" insert "$image" examples/compare.jh /lib/compare.jh
+    "$tool" mkdir "$image" /user
+    for file in user/jihoo/*.jh user/jihoo/runtime.S; do
+        "$tool" insert "$image" "$file" "/user/${file##*/}"
+    done
 fi
 echo "Installed the Jihoo compiler and library in $image"

@@ -1,0 +1,11 @@
+#![freestanding]
+
+import kaguya as os
+
+export fn kaguya_main(args: *u8, count: i64) -> never {
+    let name = if count == 0 { "kaguyaOS" } else { unsafe { make_str(args, count) } }
+    os.print("Hello from KEF, ")
+    os.print(name)
+    os.println("!")
+    os.exit(0)
+}
