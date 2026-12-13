@@ -1,0 +1,137 @@
+import usb_bot as bot
+
+fn descriptors() {
+    var config: [u8; 32] = [
+        9, 2, 32, 0, 1, 4, 0, 128, 50,
+        9, 4, 0, 0, 2, 8, 6, 0x50, 0,
+        7, 5, 2, 2, 0, 2, 0,
+        7, 5, 0x8f, 2, 0, 2, 0
+    ]
+    let pipes = bot.pipes(config[0..32], 3).unwrap().unwrap()
+    assert(pipes.outgoing == 4 && pipes.incoming == 31 && pipes.configuration == 4, "endpoint indices")
+    assert(pipes.out_packet == 512 && pipes.in_packet == 512, "high-speed packets")
+    for i in 0..32 { assert(bot.pipes(config[0..i], 3).is_err(), "truncated configuration") }
+    for (offset, value) in [(4, 2 as u8), (5, 0), (9, 0), (13, 1), (15, 5), (16, 0x62), (18, 6),
+                            (20, 0), (20, 0x82), (20, 0x42), (21, 3), (22, 1), (25, 8), (27, 1)] {
+        let previous = config[offset]
+        config[offset] = value
+        assert(bot.pipes(config[0..32], 3).is_err(), "malformed or ambiguous configuration")
+        config[offset] = previous
+    }
+    config[14] = 3
+    assert(bot.pipes(config[0..32], 3).unwrap().is_none(), "skip unrelated HID device")
+    config[14] = 8
+    config[22] = 64; config[23] = 0
+    config[29] = 16; config[30] = 0
+    let full = bot.pipes(config[0..32], 1).unwrap().unwrap()
+    assert(full.in_packet == 16 && full.out_packet == 64, "full-speed packets")
+    assert(bot.pipes(config[0..32], 2).is_err(), "bulk not available at low speed")
+}
+
+static WRAPPER: [u8; 4096] = [0; 4096]
+static PAYLOAD: [u8; 4096] = [0; 4096]
+static PHASE: u8 = 0
+static TAG: u32 = 0
+static COMMAND: u8 = 0
+static BYTES: u32 = 0
+static LBA: u32 = 0
+static WAIT: u32 = 0
+static BUSY: u32 = 0
+static FAULT: u8 = 0
+static STORE: [u8; 5120] = [0; 5120]
+const FIRST: u32 = 0x1234fffc
+
+export fn backoff() -> bool { unsafe { WAIT += 1; true } }
+
+export fn bulk(incoming: bool, data: *u8, size: u32) -> bool {
+    unsafe {
+        if PHASE == 0 {
+            assert(!incoming && size == 31 && data == &WRAPPER[0], "CBW transfer")
+            assert(make_str(data, 4) == "USBC" && data[13] == 0, "CBW signature and LUN")
+            TAG += 1
+            for i in 0..4 { assert(data[4+i] == (TAG >> (8*i)) as u8, "CBW tag") }
+            COMMAND = data[15]
+            assert(data[14] == (if COMMAND < 0x20 { 6 } else { 10 }), "CDB length")
+            LBA = 0
+            if COMMAND == 0x28 || COMMAND == 0x2a {
+                for i in 0..4 { LBA = (LBA << 8) | data[17+i] as u32 }
+                assert(LBA >= FIRST && LBA <= FIRST + 9, "LBA byte order")
+                assert(data[22] == 0 && data[23] == (if LBA == FIRST { 8 } else { 2 }), "chunk size")
+                BYTES = data[23] as u32 * 512
+            } else {
+                BYTES = match COMMAND { 0x12 => 36, 3 => 18, 0x25 => 8, 0x35 | 0 => 0, _ => panic("unknown opcode") }
+                if COMMAND < 0x20 { assert(data[19] == BYTES as u8, "allocation length") }
+            }
+            assert(data[12] == (if BYTES != 0 && COMMAND != 0x2a { 128 } else { 0 }), "CBW direction")
+            for i in 0..4 { assert(data[8+i] == (BYTES >> (8*i)) as u8, "CBW length") }
+            PHASE = if BYTES == 0 { 2 } else { 1 }
+            return FAULT != 1
+        }
+        if PHASE == 1 {
+            assert(size == BYTES && data == &PAYLOAD[0] && incoming == (COMMAND != 0x2a), "data transfer")
+            if COMMAND == 0x25 {
+                let last: u32 = if FAULT == 10 { 0xffffffff } else { FIRST + 9 }
+                for i in 0..4 { data[i] = (last >> (8*(3-i))) as u8 }
+                data[6] = if FAULT == 9 { 16 } else { 2 }
+            } else if COMMAND == 0x28 || COMMAND == 0x2a {
+                let offset = (LBA - FIRST) as i64 * 512
+                if incoming { mem_copy(data, &STORE[offset], size as i64) }
+                else { mem_copy(&STORE[offset], data, size as i64) }
+            } else if COMMAND == 0x12 && FAULT == 11 { data[0] = 5 }
+            PHASE = 2
+            return FAULT != 2
+        }
+        assert(incoming && size == 13 && data == &WRAPPER[0], "CSW transfer")
+        mem_copy(data, "USBS".ptr, 4)
+        for i in 0..4 { data[4+i] = (TAG >> (8*i)) as u8 }
+        if COMMAND == 0 && BUSY != 0 { data[12] = 1; BUSY -= 1 }
+        match FAULT {
+            4 => data[0] = 0,
+            5 => data[5] ^= 1,
+            6 => data[8] = 1,
+            7 => data[12] = 2,
+            8 => data[12] = 1,
+            _ => {}
+        }
+        PHASE = 0
+        FAULT != 3
+    }
+}
+
+fn probe(fault: u8, busy: u32) -> Result(bot.Disk, str) {
+    unsafe {
+        PHASE = 0; TAG = 0; WAIT = 0; BUSY = busy; FAULT = fault
+        bot.Disk.probe(&WRAPPER[0], &PAYLOAD[0], bulk, backoff)
+    }
+}
+
+fn main() {
+    descriptors()
+    for fault in 1..12 { assert(probe(fault as u8, 0).is_err(), "reject invalid device") }
+    assert(probe(0, 20).is_err() && unsafe { WAIT == 19 }, "bounded readiness retries")
+    var disk = probe(0, 2).unwrap()
+    assert(disk.sectors == FIRST as u64 + 10 && unsafe { WAIT == 2 && TAG == 7 }, "initial capacity and retries")
+    var input: [u8; 5120] = [0; 5120]
+    var output: [u8; 5120] = [0; 5120]
+    for i in 0..5120 { input[i] = (i * 37 + 5) as u8 }
+    let first = FIRST as u64
+    for (lba, count) in [(first, 0 as u32), (first + 1, 10), (first + 10, 1), (0xffffffffffffffff, 1)] {
+        assert(disk.transfer(true, lba, count, &input[0]) != 0, "reject out-of-bounds writes")
+    }
+    assert(disk.transfer(true, first, 10, null) != 0 && unsafe { TAG == 7 }, "no I/O on bad requests")
+    for i in 0..100 {
+        input[5119] = i as u8
+        assert(disk.transfer(true, first, 10, &input[0]) == 0, "write")
+        assert(disk.flush() && unsafe { COMMAND == 0x35 }, "synchronize cache")
+        assert(disk.transfer(false, first, 10, &output[0]) == 0 && output == input, "read after write")
+    }
+    for fault in 1..9 {
+        var broken = probe(0, 0).unwrap()
+        unsafe { FAULT = fault as u8 }
+        output[0] = 99
+        assert(broken.transfer(false, first, 8, &output[0]) != 0 && output[0] == 99, "reject unverified data")
+        assert(broken.sectors == 0 && !broken.flush(), "fail closed")
+        assert(broken.transfer(true, first, 8, &input[0]) != 0, "no writes after failure")
+    }
+    println("USB BOT passed descriptor checks, readiness, SCSI I/O, flush, failure handling and bounds")
+}

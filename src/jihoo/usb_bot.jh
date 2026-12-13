@@ -1,0 +1,172 @@
+// USB Mass Storage Bulk-Only Transport, SCSI transparent command set, LUN 0.
+pub struct Pipes {
+    pub configuration: u8
+    pub incoming: u8
+    pub outgoing: u8
+    pub in_packet: u16
+    pub out_packet: u16
+}
+
+// Return xHCI endpoint context indices for exactly one unambiguous pair.
+pub fn pipes(data: [u8], speed: u32) -> Result(Option(Pipes), str) {
+    if data.len < 9 || data[0] != 9 || data[1] != 2 || data[5] == 0 ||
+        data[2] as i64 + (data[3] as i64 << 8) != data.len { return Err("invalid configuration") }
+    var result = Pipes { configuration: data[5], incoming: 0, outgoing: 0, in_packet: 0, out_packet: 0 }
+    var interfaces = 0
+    var found = false
+    var selected = false
+    var offset: i64 = 9
+    while offset < data.len {
+        if data.len - offset < 2 { return Err("truncated descriptor") }
+        let size = data[offset] as i64
+        let kind = data[offset + 1]
+        if size < 2 || size > data.len - offset { return Err("invalid descriptor length") }
+        if kind == 4 {
+            if size < 9 { return Err("short interface descriptor") }
+            if data[offset + 3] == 0 { interfaces += 1 }
+            selected = data[offset + 3] == 0 && data[offset + 5] == 8
+            if selected {
+                if found || data[4] != 1 || data[offset + 2] != 0 || data[offset + 4] != 2 ||
+                    data[offset + 6] != 6 || data[offset + 7] != 0x50 { return Err("unsupported mass storage interface") }
+                found = true
+            }
+        } else if kind == 5 && selected {
+            if size < 7 { return Err("short endpoint descriptor") }
+            let address = data[offset + 2]
+            let packet = data[offset + 4] as u16 | (data[offset + 5] as u16 << 8)
+            let high = speed == 3 && packet == 512
+            let full = speed == 1 && (packet == 8 || packet == 16 || packet == 32 || packet == 64)
+            if address & 0x70 != 0 || address & 15 == 0 || data[offset + 3] != 2 ||
+                !(high || full) { return Err("invalid bulk endpoint") }
+            if address & 128 != 0 {
+                if result.incoming != 0 { return Err("duplicate bulk IN endpoint") }
+                result.incoming = (address & 15) * 2 + 1
+                result.in_packet = packet
+            } else {
+                if result.outgoing != 0 { return Err("duplicate bulk OUT endpoint") }
+                result.outgoing = address * 2
+                result.out_packet = packet
+            }
+        }
+        offset += size
+    }
+    if !found { return Ok(None) }
+    if interfaces != 1 || result.incoming == 0 || result.outgoing == 0 { return Err("incomplete bulk endpoint pair") }
+    Ok(Some(result))
+}
+
+const TEST_READY: u8 = 0
+const REQUEST_SENSE: u8 = 3
+const INQUIRY: u8 = 0x12
+const CAPACITY: u8 = 0x25
+const READ: u8 = 0x28
+const WRITE: u8 = 0x2a
+const SYNC: u8 = 0x35
+
+fn big32(bytes: *u8) -> u32 {
+    unsafe { (bytes[0] as u32 << 24) | (bytes[1] as u32 << 16) | (bytes[2] as u32 << 8) | bytes[3] as u32 }
+}
+
+fn little32(bytes: *u8) -> u32 {
+    unsafe { bytes[0] as u32 | (bytes[1] as u32 << 8) | (bytes[2] as u32 << 16) | (bytes[3] as u32 << 24) }
+}
+
+#[derive(Eq)]
+enum Status { Passed, Failed, Invalid }
+
+pub struct Disk {
+    pub sectors: u64
+    tag: u32
+    wrapper: *u8
+    payload: *u8
+    bulk: fnptr(bool, *u8, u32) -> bool
+}
+
+impl Disk {
+    // Both DMA pages must be exclusive to this disk for its lifetime.
+    pub unsafe fn probe(wrapper: *u8, payload: *u8, bulk: fnptr(bool, *u8, u32) -> bool,
+                        backoff: fnptr() -> bool) -> Result(Disk, str) {
+        if wrapper == null || payload == null || wrapper == payload { return Err("invalid DMA pages") }
+        var disk = Disk { sectors: 0, tag: 0, wrapper: wrapper, payload: payload, bulk: bulk }
+        if disk.command(INQUIRY, 0, 0, 36) != Status.Passed || payload[0] != 0 { return Err("expected a direct-access disk") }
+        for attempt in 0..20 {
+            let status = disk.command(TEST_READY, 0, 0, 0)
+            if status == Status.Invalid { return Err("TEST UNIT READY transport failure") }
+            if status == Status.Passed {
+                if disk.command(CAPACITY, 0, 0, 8) != Status.Passed { return Err("READ CAPACITY failed") }
+                let last = big32(payload)
+                if last == 0xffffffff || big32(payload + 4) != 512 { return Err("expected 512-byte sectors and 32-bit LBAs") }
+                disk.sectors = last as u64 + 1
+                return Ok(disk)
+            }
+            if attempt == 19 || disk.command(REQUEST_SENSE, 0, 0, 18) != Status.Passed || !backoff() { break }
+        }
+        Err("media not ready")
+    }
+
+    // Only a well-formed command failure may be followed by another command.
+    // A transport failure needs reset recovery, so leave this disk offline.
+    fn command(inout self, opcode: u8, lba: u32, count: u16, bytes: u32) -> Status {
+        unsafe {
+            let packet = self.wrapper
+            let incoming = opcode != WRITE && bytes != 0
+            self.tag = if self.tag == 0xffffffff { 1 } else { self.tag + 1 }
+            mem_fill(packet, 0, 31)
+            mem_copy(packet, "USBC".ptr, 4)
+            for i in 0..4 {
+                packet[4 + i] = (self.tag >> (i * 8)) as u8
+                packet[8 + i] = (bytes >> (i * 8)) as u8
+            }
+            if incoming { packet[12] = 0x80; mem_fill(self.payload, 0, bytes as i64) }
+            packet[15] = opcode
+            if opcode == TEST_READY || opcode == REQUEST_SENSE || opcode == INQUIRY {
+                packet[14] = 6
+                packet[19] = bytes as u8
+            } else {
+                packet[14] = 10
+                for i in 0..4 { packet[17 + i] = (lba >> ((3 - i) * 8)) as u8 }
+                packet[22] = (count >> 8) as u8
+                packet[23] = count as u8
+            }
+            if !self.bulk(false, packet, 31) { return Status.Invalid }
+            if bytes != 0 && !self.bulk(incoming, self.payload, bytes) { return Status.Invalid }
+            mem_fill(packet, 0, 13)
+            if !self.bulk(true, packet, 13) { return Status.Invalid }
+            if little32(packet) != 0x53425355 || little32(packet + 4) != self.tag { return Status.Invalid }
+            let residue = little32(packet + 8)
+            if packet[12] > 1 || residue > bytes { return Status.Invalid }
+            if packet[12] == 1 { return Status.Failed }
+            if residue != 0 { return Status.Invalid }
+            Status.Passed
+        }
+    }
+
+    pub fn transfer(inout self, writing: bool, lba: u64, count: u32, buffer: *u8) -> i32 {
+        if buffer == null || count == 0 || lba >= self.sectors || count as u64 > self.sectors - lba ||
+            buffer as u64 > 0xffffffffffffffff - count as u64 * 512 { return -4 }
+        let opcode = if writing { WRITE } else { READ }
+        var done: u32 = 0
+        while done < count {
+            let chunk = min(count - done, 8)
+            let bytes = chunk * 512
+            unsafe {
+                let part = buffer + done as i64 * 512
+                if writing { mem_copy(self.payload, part, bytes as i64) }
+                if self.command(opcode, (lba + done as u64) as u32, chunk as u16, bytes) != Status.Passed {
+                    self.sectors = 0
+                    return -4
+                }
+                if !writing { mem_copy(part, self.payload, bytes as i64) }
+            }
+            done += chunk
+        }
+        0
+    }
+
+    pub fn flush(inout self) -> bool {
+        if self.sectors == 0 { return false }
+        let status = self.command(SYNC, 0, 0, 0)
+        if status == Status.Invalid { self.sectors = 0 }
+        status == Status.Passed
+    }
+}
