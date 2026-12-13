@@ -56,6 +56,18 @@ pub fn spawn(name: str, arguments: str, files: shared.Shared(file_table.FileTabl
 }
 
 pub fn dispatch(id: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> u64 {
+    if id == 52 || id == 53 {
+        let current = storage.volume()
+        if current == null { return (-3 as i64) as u64 }
+        let volume = unsafe { (*current).lock() }
+        if id == 52 {
+            if storage.temporary() { return 1 }
+            return if storage.flush() { 0 } else { (-3 as i64) as u64 }
+        }
+        let Ok(usage) = volume.usage() else { return (-3 as i64) as u64 }
+        let medium: u64 = if storage.on_usb() { 3 } else if storage.temporary() { 1 } else { 2 }
+        return usage.clusters | (usage.free_clusters << 16) | (usage.free_slots << 32) | (medium << 48)
+    }
     if id == 51 { return runtime.scrollback(a) }
     if id == 44 { return runtime.terminal_size() }
     if id == 42 {

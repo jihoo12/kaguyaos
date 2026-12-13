@@ -16,6 +16,12 @@ pub struct FileEntry {
     pub first_cluster: u16
 }
 
+pub struct Usage {
+    pub clusters: u64
+    pub free_clusters: u64
+    pub free_slots: u64
+}
+
 pub struct Volume {
     io: fat.DataIo
     generations: [u32; 256]
@@ -127,6 +133,30 @@ impl Volume {
         status(read_sector(self.context(), 0, &sector[0]))?
         if (unsafe { get(&sector[0], 0, 8) }) != 0x4b41474641543136 { return Err(-4) }
         Ok(())
+    }
+
+    // Mirror the allocator's limits. Lost chains still occupy space and all
+    // directories share the same 256 slots.
+    pub fn usage(self) -> Result(Usage, i32) {
+        self.check()?
+        let clusters = min(self.io.clusters as u64, 16382)
+        if clusters == 0 { return Err(-3) }
+        var result = Usage { clusters, free_clusters: 0, free_slots: 0 }
+        var sector: [u8; 512] = [0; 512]
+        for cluster in 2..clusters as i64 + 2 {
+            if cluster == 2 || cluster % 256 == 0 {
+                status(read_sector(self.context(), 1 + cluster as u64 / 256, &sector[0]))?
+            }
+            let offset = cluster % 256 * 2
+            if sector[offset] == 0 && sector[offset + 1] == 0 { result.free_clusters += 1 }
+        }
+        for lba in 65..81 {
+            status(read_sector(self.context(), lba as u64, &sector[0]))?
+            for i in 0..16 {
+                if sector[i * 32 + 28] == 0 { result.free_slots += 1 }
+            }
+        }
+        Ok(result)
     }
 
     fn retire(inout self, slot: u64) {

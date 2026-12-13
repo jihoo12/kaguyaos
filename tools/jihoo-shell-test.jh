@@ -5,7 +5,7 @@ extern fn kaguya_main(args: *u8, count: i64) -> never
 export fn kaguya_rdtsc() -> u64 { 0 }
 
 // Drive the real init, ls and write programs. Record opens, spawnv argument bytes and stdio.
-struct Case { keys: String, calls: String, message: String }
+struct Case { keys: String, calls: String, message: String, reply: i64 }
 
 struct Shell {
     cases: Vec(Case)
@@ -108,7 +108,12 @@ impl Shell {
     }
 
     fn test(inout self, keys: str, calls: str, message: str) {
-        self.cases.push(Case { keys: String.from(keys), calls: String.from(calls), message: String.from(message) })
+        self.cases.push(Case { keys: String.from(keys), calls: String.from(calls), message: String.from(message), reply: 0 })
+    }
+
+    fn storage(inout self, name: str, reply: i64, message: str) {
+        self.test(name, if name == "df" { "usage;" } else { "sync;" }, message)
+        self.cases[self.cases.len() - 1].reply = reply
     }
 
     fn key(inout self) -> u8 {
@@ -178,6 +183,11 @@ export fn kaguya_syscall(id: i64, a: i64, b: i64, c: i64, d: i64, e: i64) -> i64
             assert((a == 1 || a == 2) && b == 0 && c == 0 && d == 0 && e == 0, "scrollback arguments")
             shell.calls += if a == 1 { "page-up;" } else { "page-down;" }
             return 0
+        }
+        if id == 52 || id == 53 {
+            assert(a == 0 && b == 0 && c == 0 && d == 0 && e == 0, "storage syscall arguments")
+            shell.calls += if id == 52 { "sync;" } else { "usage;" }
+            return shell.cases[shell.index].reply
         }
         if id == 15 {
             shell.calls += "delete("
@@ -289,6 +299,24 @@ fn main() {
     shell.test("ls", "/ls.kef()0>1;", "")
     shell.test("ls -1 src", "/ls.kef(-1\0src\0)0>1;", "")
     shell.test("pwd", "", "\n/\nkaguya> ")
+    shell.storage("df", (3 << 48) | (162 << 32) | (14255 << 16) | 16382,
+                  "usb  8508 KiB used  57020 KiB free  162/256 slots free")
+    shell.storage("df", (2 << 48) | (256 << 32) | (16382 << 16) | 16382,
+                  "nvme  0 KiB used  65528 KiB free  256/256 slots free")
+    shell.storage("df", (1 << 48) | 2037, "ram  8148 KiB used  0 KiB free  0/256 slots free")
+    shell.storage("df", (1 << 48) | (2 << 16) | 1, "df failed")
+    shell.storage("df", -3, "df failed")
+    shell.test("status", "", "\n1\n")
+    shell.storage("sync", 0, "Storage synchronized.")
+    shell.test("status", "", "\n0\n")
+    shell.storage("sync", 1, "RAM disk is temporary. Files disappear on reboot.")
+    shell.storage("sync", -3, "sync failed. Recent changes may be lost.")
+    shell.test("status", "", "\n1\n")
+    shell.test("df /", "", "Usage: df")
+    shell.test("sync extra", "", "Usage: sync")
+    shell.test("sync | cat", "", "cannot be piped")
+    shell.test("df > file", "", "cannot be piped")
+    shell.test("status", "", "\n2\n")
     shell.test("pwd x", "", "Usage: pwd")
     shell.test("cd ''", "", "Usage: cd")
     shell.test("cd a b", "", "Usage: cd")

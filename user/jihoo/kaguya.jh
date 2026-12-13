@@ -60,6 +60,32 @@ pub fn save_file(name: str, bytes: *u8, length: i64) -> i64 {
     call(45, name.ptr as i64, name.len, bytes as i64, length, 0)
 }
 
+pub fn fs_sync() -> i64 { call(52, 0, 0, 0, 0, 0) }
+
+pub struct FsUsage {
+    pub medium: str
+    pub used_kib: u64
+    pub free_kib: u64
+    pub free_slots: u64
+}
+
+pub fn fs_usage() -> Option(FsUsage) {
+    let value = call(53, 0, 0, 0, 0, 0)
+    if value < 0 { return None }
+    let bits = value as u64
+    let clusters = bits & 0xffff
+    let free = (bits >> 16) & 0xffff
+    let slots = (bits >> 32) & 0xffff
+    let medium = match bits >> 48 {
+        1 => "ram"
+        2 => "nvme"
+        3 => "usb"
+        _ => return None
+    }
+    if clusters == 0 || clusters > 16382 || free > clusters || slots > MAX_FILES as u64 { return None }
+    Some(FsUsage { medium, used_kib: (clusters - free) * 4, free_kib: free * 4, free_slots: slots })
+}
+
 pub fn print_number(value: u64) {
     var bytes: [u8; 20] = [0; 20]
     var n = value

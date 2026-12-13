@@ -337,6 +337,32 @@ fn corrupt_cases(image: [u8]) {
     attempt(corrupt.as_slice(), Operation.Whole, [65, 81, 1, 131129], 0, (0, -3, 9000, 0xcbf29ce484222325))
 }
 
+fn usage_cases(image: [u8]) {
+    var disk = Disk.new(image.to_vec())
+    var volume = unsafe { disk.mount() }
+    let stats = volume.usage().unwrap()
+    assert(stats.clusters == 16382 && stats.free_clusters == 16379, "three allocated clusters")
+    assert(stats.free_slots == 255, "single file slot")
+    assert(disk.trace.len() == 81, "usage must read at most 81 metadata sectors")
+    for i in 0..81 { assert(disk.trace[i] == i, "usage must scan metadata exactly once") }
+    for i in 1..82 {
+        disk.trace.clear()
+        disk.fail_at = i
+        assert(volume.usage().unwrap_err() == -3, "ignored metadata read failure")
+        assert(disk.trace.len() == i, "continued scanning after error")
+    }
+    assert(disk.bytes.as_slice() == image, "usage changed disk contents")
+    disk.fail_at = 0
+    disk.bytes[512 + 16383 * 2 + 1] = 1
+    assert(volume.usage().unwrap().free_clusters == 16378, "lost cluster in last FAT slot")
+    volume.mkdir("lib").unwrap()
+    volume.create("lib/empty", null, 0).unwrap()
+    let nested = volume.usage().unwrap()
+    assert(nested.free_slots == 253 && nested.free_clusters == 16378, "global slots and zero-length file")
+    disk.bytes[0] = 0
+    assert(volume.usage().unwrap_err() == -4, "usage accepted an unrecognized volume")
+}
+
 fn model_test(image: [u8]) {
     var disk = Disk.new(image.to_vec())
     var volume = unsafe { disk.mount() }
@@ -374,6 +400,7 @@ fn main() {
     populated_cases(populated.as_slice())
     empty_cases(empty.as_slice())
     corrupt_cases(populated.as_slice())
+    usage_cases(populated.as_slice())
     model_test(populated.as_slice())
     println("File data passed " + unsafe { CASES }.to_string().as_str() + " I/O cases and 500 model operations")
 }

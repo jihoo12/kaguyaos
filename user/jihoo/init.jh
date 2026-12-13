@@ -94,6 +94,8 @@ fn help() {
     os.println("  ls [-1] [dir]     List a directory (-1 prints names only)")
     os.println("  cd [dir]          Change directory (no argument goes to /)")
     os.println("  pwd               Show the current directory")
+    os.println("  df                Show storage usage and free directory slots")
+    os.println("  sync              Flush pending writes to storage")
     os.println("  mkdir <dir>       Create a directory")
     os.println("  rmdir <dir>       Remove an empty directory")
     os.println("  cat <file>        Show file contents")
@@ -281,6 +283,33 @@ fn jogak(stage: Stage) {
     }
 }
 
+fn storage_command(stage: Stage) -> i64 {
+    let name = stage.words[0]
+    if stage.word_count != 1 {
+        os.print("Usage: ")
+        os.println(name)
+        return 2
+    }
+    if name == "sync" {
+        match os.fs_sync() {
+            0 => os.println("Storage synchronized.")
+            1 => os.println("RAM disk is temporary. Files disappear on reboot.")
+            _ => { os.println("sync failed. Recent changes may be lost."); return 1 }
+        }
+        return 0
+    }
+    let Some(usage) = os.fs_usage() else { os.println("df failed to read filesystem metadata."); return 1 }
+    os.print(usage.medium)
+    os.print("  ")
+    os.print_number(usage.used_kib)
+    os.print(" KiB used  ")
+    os.print_number(usage.free_kib)
+    os.print(" KiB free  ")
+    os.print_number(usage.free_slots)
+    os.println("/256 slots free")
+    0
+}
+
 fn directory_command(stage: Stage) -> i64 {
     let name = stage.words[0]
     let path = if name == "cd" && stage.word_count == 1 { "/" } else { stage.words[1] }
@@ -362,6 +391,8 @@ fn run_builtin(stage: Stage, history: History, previous: i64, cwd: Result(str, i
         help()
     } else if name == "run" {
         return run_source(stage)
+    } else if name == "df" || name == "sync" {
+        return storage_command(stage)
     } else if name == "pwd" {
         if stage.word_count != 1 { os.println("Usage: pwd"); return 2 }
         match cwd {
@@ -562,7 +593,7 @@ fn process_command(line: str, history: History, previous: i64, cwd: Result(str, 
         let name = stages[i].words[0]
         if name == "help" || name == "jogak" || name == "history" || name == "status" ||
             name == "clear" || name == "shutdown" || name == "mkdir" || name == "rmdir" ||
-            name == "cd" || name == "pwd" || name == "run" {
+            name == "cd" || name == "pwd" || name == "run" || name == "df" || name == "sync" {
             if !simple {
                 os.print(name)
                 os.println(" cannot be piped or redirected")

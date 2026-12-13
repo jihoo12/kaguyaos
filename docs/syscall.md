@@ -60,17 +60,21 @@ Use UTF-8 paths of up to 255 bytes, including separators. File components have a
 
 | # | Name | Arguments | Return | Description |
 |---|------|-----------|--------|-------------|
-| 11 | `fs_format` | — | `i32` | Format the FAT16 filesystem |
+| 11 | `fs_format` | — | `i32` | Format KAGFAT16. The USB workspace refuses this operation with `-2` |
 | 12 | `fs_ls` | `RDI=buf_ptr, RSI=max_entries` | `count` | List the root directory |
 | 13 | `fs_write` | `RDI=name_ptr, RSI=name_len, RDX=data_ptr, R10=data_len` | `i32` | Create or replace a file with nonempty data |
 | 14 | `fs_read` | `RDI=name_ptr, RSI=name_len, RDX=buf_ptr, R10=buf_len` | `bytes_read` | Read from offset zero. A null pointer or zero buffer length queries the size |
 | 15 | `fs_rm` | `RDI=name_ptr, RSI=name_len` | `i32` | Delete a file |
-| 45 | `replace` | Same as `fs_write` | `0` or error | Stage a replacement including an empty file and flush the NVMe volume |
+| 45 | `replace` | Same as `fs_write` | `0` or error | Stage a replacement including an empty file and flush USB or NVMe storage |
 | 46 | `list_dir` | `RDI=path_ptr, RSI=path_len, RDX=buf_ptr, R10=max_entries` | `count` | List the requested directory |
 | 47 | `mkdir` | `RDI=path_ptr, RSI=path_len` | `0` or error | Create one directory |
 | 48 | `rmdir` | `RDI=path_ptr, RSI=path_len` | `0` or error | Remove an empty directory |
 | 49 | `chdir` | `RDI=path_ptr, RSI=path_len` | `0` or error | Set the current working directory |
 | 50 | `getcwd` | `RDI=buf_ptr, RSI=capacity` | `bytes` or error | Copy the absolute path without a trailing NUL. Returns `-2` if the buffer is too small |
+| 52 | `fs_sync` | — | `0`, `1` or `-3` | Flush the USB or NVMe write cache. Returns `0` on success, `1` for a temporary RAM disk and `-3` on failure |
+| 53 | `fs_usage` | — | Packed `u64` or `-3` | Count allocatable clusters and global directory slots. Returns `-3` if the metadata cannot be read |
+
+The shell uses `sync` and `df` for calls 52 and 53. The low 16 bits of `fs_usage` give the total number of 4 KiB data clusters. Bits 16–31 give the free cluster count, bits 32–47 give the free slots out of 256 across all directories, and bits 48–63 identify the storage medium (1 for RAM, 2 for NVMe, 3 for USB). RAM files still disappear on reboot. Use `shutdown` before unplugging the USB drive.
 
 Calls 12 and 46 return the total entry count and copy up to the requested capacity. Each 8-byte-aligned record occupies 64 bytes. The name starts at offset 0, its length at 47, the 64-bit size at 48 and the 16-bit first cluster at 56. Directories use `0xffff` for the first cluster.
 

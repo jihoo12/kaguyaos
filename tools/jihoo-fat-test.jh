@@ -213,6 +213,9 @@ fn filesystem_contract() {
     directory_contract(io)
     var volume = unsafe { filesystem.Volume.new(io) }
     volume.format().unwrap()
+    let initial = volume.usage().unwrap()
+    assert(initial.clusters == 2037 && initial.free_clusters == 2037 && initial.free_slots == 256,
+           "RAM usage must exclude metadata and partial clusters")
     assert(bytes[512..516] == [0xf8 as u8, 0xff, 0xff, 0xff][0..4], "reserved FAT entries")
     let id = volume.open("offset", true, false).unwrap()
     assert(volume.write_at(id, Some(0), "abc".ptr, 3).unwrap() == (0, 3), "initial write")
@@ -244,6 +247,8 @@ fn filesystem_contract() {
     volume.delete("file255").unwrap()
     let full = volume.open("full", true, false).unwrap()
     unsafe { mem_fill(&bytes[516], 0xff, io.clusters as i64 * 2) }
+    let used = volume.usage().unwrap()
+    assert(used.free_slots == 0 && used.free_clusters == 0, "full directory and data area")
     assert(volume.write_at(full, Some(0), "x".ptr, 1).unwrap_err() == -5, "all clusters used")
     bytes[516] = 0
     bytes[517] = 0
