@@ -1,26 +1,37 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")"
-source tools/jihoo-env.sh
-bash build.sh
-image="${KAGUYA_DISK_IMAGE:-nvme.img}"
-if [[ ! -e "$image" ]]; then
-    KAGUYA_USER_OUTPUT="$PWD/target/jihoo-kernel/nvme-shell/user" bash user/insert.sh
-fi
-esp=esp
-reboot_args=(-no-reboot)
-if [[ "${KAGUYA_JIHOO:-}" == system ]]; then
-    bash tools/build-kef-tool.sh
-    target/jihoo-tools/kef-tool check-large "$image"
-    bash tools/build-system-menu.sh
+if [[ "${1:-}" == --prepared-system || "${KAGUYA_JIHOO:-}" == system ]]; then
+    if [[ "${1:-}" == --prepared-system ]]; then
+        shift
+    else
+        bash tools/prepare-system.sh
+    fi
+    image="${KAGUYA_DISK_IMAGE:-target/system/nvme.img}"
+    profile_file=target/system/jogak.profile
     esp=target/system/esp
-    mkdir -p "$esp/EFI/BOOT" "$esp/EFI/KAGUYA"
-    cp target/system-menu/BOOTX64.EFI "$esp/EFI/BOOT/BOOTX64.EFI"
-    cp target/kaguya/os.efi "$esp/EFI/KAGUYA/SEED.EFI"
+    for file in "$image" "$profile_file" "$esp/EFI/BOOT/BOOTX64.EFI" "$esp/EFI/KAGUYA/SEED.EFI"; do
+        if [[ ! -f "$file" ]]; then
+            echo "Missing $file. Prepare the system with ./tools/prepare-system.sh" >&2
+            exit 1
+        fi
+    done
+    memory="${KAGUYA_MEMORY:-1024}"
     reboot_args=()
+else
+    source tools/jihoo-env.sh
+    bash build.sh
+    image="${KAGUYA_DISK_IMAGE:-nvme.img}"
+    if [[ ! -e "$image" ]]; then
+        KAGUYA_USER_OUTPUT="$PWD/target/jihoo-kernel/nvme-shell/user" bash user/insert.sh
+    fi
+    profile_file=target/kaguya/jogak.profile
+    esp=esp
+    memory="${KAGUYA_MEMORY:-256}"
+    reboot_args=(-no-reboot)
 fi
 
-mapfile -t profile < target/kaguya/jogak.profile
+mapfile -t profile < "$profile_file"
 case "${profile[0]}" in
     net=e1000)
         netdev=user,id=net0
@@ -45,7 +56,7 @@ fi
 exec qemu-system-x86_64 \
     -cpu "${KAGUYA_CPU:-qemu64,+rdrand}" \
     -smp "${KAGUYA_CPUS:-2}" \
-    -m "${KAGUYA_MEMORY:-256}" \
+    -m "$memory" \
     "${gpu_args[@]}" \
     -bios "${OVMF_BIOS}" \
     -drive "format=raw,file=fat:ro:$esp,snapshot=on" \

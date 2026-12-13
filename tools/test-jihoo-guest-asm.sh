@@ -14,7 +14,7 @@ export JIHOO_BACKEND=tinyasm
 JIHOO_LINKER=tinyasm JIHOO_ELF_BASE=0x400000000000 "$JIHOO_BIN" build \
     --no-cache --freestanding --release -I "$compiler" tools/guest-asm/main.jh -o "$work/kas"
 
-programs=(verify init ls cat write rm ping wget edit)
+programs=(verify init ls cat write rm ping wget edit rebuild)
 CC="$clang" KAGUYA_USER_OUTPUT="$work/host" bash user/build-jihoo.sh "${programs[@]}"
 "$work/kas" user/jihoo/runtime.S "$work/guest/runtime.o"
 for program in "${programs[@]}"; do
@@ -33,8 +33,9 @@ assemble_pair src/jihoo/arch.S arch
 for name in entry cpu task ap; do
     assemble_pair "src/jihoo/standalone/$name.S" "$name"
 done
-for mode in nvme-shell shell; do
-    entry="${mode//-/_}"
+for entry in nvme_shell system_shell shell; do
+    mode=nvme-shell
+    if [[ "$entry" == shell ]]; then mode=shell; fi
     KAGUYA_XHCI_INDEX=7 python3 tools/kernel-probe.py "$work/probe.S" "$mode" "$work/guest"
     assemble_pair "$work/probe.S" "$entry"
     for dir in "$work/host" "$work/guest"; do
@@ -132,4 +133,4 @@ for text in (
     if result.returncode != 1 or b'bad.S:' not in result.stderr or dst.read_bytes() != b'unchanged':
         raise SystemExit(f'expected a diagnostic and preserved output for {text!r}')
 PY
-echo 'Guest assembly matches Clang sections, nine linked KEFs and two linked EFI images.'
+echo 'Guest assembly matches Clang sections, ten linked KEFs and three linked EFI images.'

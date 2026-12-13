@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 source tools/jihoo-env.sh
 output="$PWD/target/jihoo-kef-test"
-programs=(init ls cat write rm ping wget edit verify)
+programs=(init ls cat write rm ping wget edit verify rebuild)
 KAGUYA_USER_OUTPUT="$output/reference" bash user/build-jihoo.sh "${programs[@]}"
 mkdir -p "$output/lib"
 cp "$output/reference/.jihoo/runtime.o" user/jihoo/kaguya.jh "$output/lib/"
@@ -14,4 +14,4 @@ for program in "${programs[@]}"; do
     cmp "$output/reference/$program.kef" "$output/$program.kef"
 done
 "$JIHOO_BIN" build --target kaguya -I "$output/lib" examples/native.jh -o "$output/native.kef"
-printf '%s\n' 'Jihoo KEF output matches ld.lld for all eight programs and verify.kef.'
+printf '%s\n' 'Jihoo KEF output matches ld.lld for all eight programs, verify.kef and rebuild.kef.'

@@ -27,6 +27,7 @@ target/jihoo-tools/kef-tool insert "$output/nvme.img" target/jihoo-kernel/nvme-s
 bash tools/build-hardware-test.sh
 bash tools/build-hardware-shell.sh
 bash tools/build-usb-menu.sh
+bash tools/build-system-menu.sh
 bash tools/build-jihoo-kernel.sh usb-workspace
 for mode in hardware-test hardware-shell usb-workspace; do
     printf 'net=none\ndisplay=gop\n' | cmp - "target/jihoo-kernel/$mode/jogak.profile"
@@ -46,4 +47,4 @@ if [[ "${1:-}" == --tests ]]; then
     done
 fi
 if [[ -s "$RUST_FORBIDDEN_LOG" ]]; then cat "$RUST_FORBIDDEN_LOG" >&2; exit 1; fi
-printf '%s\n' 'Rust-free build passed for the kernel, eight programs, image tool, hardware images, USB menu and workspace.'
+printf '%s\n' 'Rust-free build passed for the kernel, eight programs, image tool, hardware images, both EFI menus and USB workspace.'
