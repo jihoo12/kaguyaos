@@ -4,6 +4,5 @@ import framebuffer
 pub type Device = boot_display.Gop
 
 pub fn init(boot: boot_display.Gop, _surface: framebuffer.Framebuffer) -> Device {
-    boot_display.log("display: selected gop\n")
-    boot
+    boot.select()
 }

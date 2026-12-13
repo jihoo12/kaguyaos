@@ -140,6 +140,60 @@ static void check_desktop(unsigned w, unsigned h, unsigned columns, unsigned row
     assert(!allocations && screen[0] == 0xdeadbeef && screen[1+stride*h] == 0xdeadbeef);
     free(screen);
 }
+
+static uint32_t native(uint32_t color, unsigned format) {
+    return format ? color : (color & 0xff00ff00) | ((color & 255) << 16) | ((color >> 16) & 255);
+}
+
+static void check_scaled(unsigned w, unsigned h, unsigned format) {
+    const unsigned stride = w + 5, width = w / 2, height = h / 2;
+    const unsigned length = 2 + stride * h;
+    uint32_t *screen = malloc(length * sizeof(*screen));
+    assert(screen);
+    for (unsigned i = 0; i < length; i++) screen[i] = 0xdeadbeef;
+    screen[1] = 0x123456;
+    screen[1 + (h-2)*stride + w-2] = 0x987654;
+    uint32_t *pixels = jihoo_display_init((uintptr_t)(screen + 1), stride, w, h, format);
+    assert(pixels && !allocations);
+    expect_backend("gop");
+    expect_log("display: selected gop (2x)\n");
+    assert(pixels[0] == native(0x123456, format));
+    assert(pixels[width*height-1] == native(0x987654, format));
+    uint64_t area[4];
+    jihoo_display_desktop(area);
+    assert(area[2] == 120 * 8 && area[3] == 38 * 16);
+    assert(area[0] == (width-area[2])/2 && area[1] == (height-area[3])/2 + 18);
+    jihoo_display_present();
+    for (unsigned y = 0; y < h; y++) {
+        for (unsigned x = 0; x < stride; x++) {
+            uint32_t color = x < w ? native(pixels[(y/2)*width+x/2], format) : 0xdeadbeef;
+            assert(screen[1+y*stride+x] == color);
+            screen[1+y*stride+x] = 0xdeadbeef;
+        }
+    }
+    // Only the bounding rectangle of the two logical marks should be copied.
+    pixels[5*width+3] = 0xfe12ab34;
+    pixels[6*width+5] = 0x345678;
+    jihoo_display_mark(5, 6, 1, 1);
+    jihoo_display_mark(3, 5, 1, 1);
+    jihoo_display_mark(width, 0, UINT64_MAX, 1);
+    jihoo_display_mark(0, height, 1, UINT64_MAX);
+    jihoo_display_present();
+    pixels[width*height-1] = 0xabcdef;
+    jihoo_display_mark(width-1, height-1, UINT64_MAX, UINT64_MAX);
+    jihoo_display_present();
+    for (unsigned y = 0; y < h; y++) {
+        for (unsigned x = 0; x < stride; x++) {
+            bool dirty = (x >= 6 && x < 12 && y >= 10 && y < 14) ||
+                         (x >= w-2 && x < w && y >= h-2);
+            uint32_t color = dirty ? native(pixels[(y/2)*width+x/2], format) : 0xdeadbeef;
+            assert(screen[1+y*stride+x] == color);
+        }
+    }
+    assert(screen[0] == 0xdeadbeef && screen[length-1] == 0xdeadbeef && !allocations);
+    free(screen);
+}
+
 int main(void) {
     jihoo_display_mark(0, 0, 1, 1);
     jihoo_display_present();
@@ -175,6 +229,9 @@ int main(void) {
     check_desktop(807, 605, 92, 31, true);
     check_desktop(384, 192, 40, 6, true);
     check_desktop(320, 160, 40, 10, false);
+    check_desktop(1920, 1080, 120, 38, true);
+    check_scaled(2560, 1440, 0);
+    check_scaled(3840, 2160, 1);
 #ifdef TEST_VIRTIO_GPU
     assert(!pci_reads);
     config[0] = 0x10501af4;
@@ -190,6 +247,14 @@ int main(void) {
     assert(!jihoo_display_init((uintptr_t)(gop+1),40,41,48,1));
     assert(!jihoo_display_init((uintptr_t)(gop+1),40,32,48,2));
     assert(!jihoo_display_init((uintptr_t)(gop+1),UINT64_MAX,UINT64_MAX,UINT64_MAX,1));
+    assert(!jihoo_display_init((uintptr_t)gop,2559,2560,1440,0));
+    assert(!jihoo_display_init((uintptr_t)gop,2561,2561,1440,1));
+    assert(!jihoo_display_init((uintptr_t)gop,2560,2560,1439,1));
+    assert(!jihoo_display_init((uintptr_t)gop,4096,4096,2160,1));
+    assert(!jihoo_display_init((uintptr_t)gop,UINT64_MAX,2560,1440,1));
+    assert(!jihoo_display_init((uintptr_t)gop+1,2560,2560,1440,1));
+    // The final physical pixel would wrap past the end of address space.
+    assert(!jihoo_display_init(UINT64_MAX - 2560*1440*4 + 5,2560,2560,1440,1));
     expect_log("");
 #ifdef TEST_VIRTIO_GPU
     assert(!pci_reads);

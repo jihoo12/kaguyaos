@@ -7,6 +7,7 @@ pub struct Gop {
     base: u64
     stride: u64
     format: u32
+    pub doubled: bool
 }
 
 fn native(pixel: u32, format: u32) -> u32 {
@@ -14,14 +15,15 @@ fn native(pixel: u32, format: u32) -> u32 {
 }
 
 // Preserve the boot console before a driver takes over the display.
-pub fn capture(base: u64, stride: u64, format: u32, surface: framebuffer.Framebuffer) -> Option(Gop) {
-    if base == 0 || stride < surface.width || format > 1 || surface.height == 0 { return None }
-    if stride > (0 -% base) / 4 / surface.height { return None }
-    let gop = Gop { base, stride, format }
+pub fn capture(base: u64, stride: u64, format: u32, surface: framebuffer.Framebuffer, doubled: bool) -> Option(Gop) {
+    let scale: u64 = if doubled { 2 } else { 1 }
+    if base == 0 || base & 3 != 0 || stride / scale < surface.width || format > 1 || surface.height == 0 { return None }
+    if stride > (0 -% base) / 4 / scale / surface.height { return None }
+    let gop = Gop { base, stride, format, doubled }
     unsafe {
         for y in 0..surface.height {
             for x in 0..surface.width {
-                let pixel = read_volatile(gop.base as *u32 + (y * stride + x) as i64)
+                let pixel = read_volatile(gop.base as *u32 + ((y * stride + x) * scale) as i64)
                 surface.base[(y * surface.stride + x) as i64] = native(pixel, format)
             }
         }
@@ -32,12 +34,31 @@ pub fn capture(base: u64, stride: u64, format: u32, surface: framebuffer.Framebu
 impl Gop {
     pub fn backend(self) -> str { "gop" }
 
+    pub fn select(self) -> Gop {
+        log(if self.doubled { "display: selected gop (2x)\n" } else { "display: selected gop\n" })
+        self
+    }
+
     pub fn present(self, surface: framebuffer.Framebuffer, area: (u64, u64, u64, u64)) -> Result((), String) {
         unsafe {
             for y in area.1..area.3 {
-                for x in area.0..area.2 {
-                    let pixel = surface.base[(y * surface.stride + x) as i64]
-                    write_volatile(self.base as *u32 + (y * self.stride + x) as i64, native(pixel, self.format))
+                let row = surface.base + (y * surface.stride) as i64
+                if self.doubled {
+                    let top = self.base as *u32 + (y * 2 * self.stride) as i64
+                    let bottom = top + self.stride as i64
+                    for x in area.0..area.2 {
+                        let pixel = native(row[x as i64], self.format)
+                        let offset = (x * 2) as i64
+                        write_volatile(top + offset, pixel)
+                        write_volatile(top + offset + 1, pixel)
+                        write_volatile(bottom + offset, pixel)
+                        write_volatile(bottom + offset + 1, pixel)
+                    }
+                } else {
+                    let target = self.base as *u32 + (y * self.stride) as i64
+                    for x in area.0..area.2 {
+                        write_volatile(target + x as i64, native(row[x as i64], self.format))
+                    }
                 }
             }
         }

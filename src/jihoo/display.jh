@@ -3,7 +3,8 @@ import console
 import framebuffer
 import scanout
 
-static PIXELS: [u32; 2073600] = zeroed([u32; 2073600])
+const CAPACITY: u64 = 1920 * 1080
+static PIXELS: [u32; CAPACITY] = zeroed([u32; CAPACITY])
 static SURFACE: framebuffer.Framebuffer = zeroed(framebuffer.Framebuffer)
 static OUTPUT: Option(scanout.Device) = None
 static DIRTY: Option((u64, u64, u64, u64)) = None
@@ -14,11 +15,18 @@ pub fn backend() -> str {
     unsafe { match OUTPUT { Some(device) => device.backend(), None => "gop" } }
 }
 
-pub fn init(gop: u64, stride: u64, width: u64, height: u64, format: u32) -> Option(framebuffer.Framebuffer) {
-    if width == 0 || height == 0 || width > 2073600 / height { return None }
+pub fn init(gop: u64, stride: u64, physical_w: u64, physical_h: u64, format: u32) -> Option(framebuffer.Framebuffer) {
+    if physical_w == 0 || physical_h == 0 { return None }
+    let doubled = physical_w > CAPACITY / physical_h
+    let scale: u64 = if doubled { 2 } else { 1 }
+    let width = physical_w / scale
+    let height = physical_h / scale
+    if doubled && ((physical_w | physical_h) & 1 != 0 || width < 320 || height < 96 || width > CAPACITY / height) {
+        return None
+    }
     unsafe {
         let surface = framebuffer.Framebuffer { base: &PIXELS[0], stride: width, width, height }
-        let boot = boot_display.capture(gop, stride, format, surface)?
+        let boot = boot_display.capture(gop, stride, format, surface, doubled)?
         OUTPUT = Some(scanout.init(boot, surface))
         SURFACE = surface
         FAILED = false

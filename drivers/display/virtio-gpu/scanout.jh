@@ -8,6 +8,8 @@ pub enum Device {
 }
 
 pub fn init(boot: boot_display.Gop, surface: framebuffer.Framebuffer) -> Device {
+    // VirtIO scanout dimensions must match the backing buffer.
+    if boot.doubled { return Device.Gop(boot.select()) }
     match virtio_gpu.init(surface.base as u64, surface.width as u32, surface.height as u32) {
         Ok(gpu) => {
             boot_display.log("display: selected virtio-gpu\n")
