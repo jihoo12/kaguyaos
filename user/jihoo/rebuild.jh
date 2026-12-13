@@ -86,7 +86,7 @@ fn system(tool: str, all: bool) {
     os.println("Linking /build/os.efi")
     invoke(tool, ["build", "--no-cache", "-O2", "-mno-red-zone", "-mgeneral-regs-only",
                   "-I", "/drivers/net", "-I", "/drivers/display", "-I", "/src/runtime", "-I", "/src",
-                  "/src/standalone/nvme_shell.jh", "/build/arch.obj", "/build/entry.obj", "/build/cpu.obj",
+                  "/src/standalone/system_shell.jh", "/build/arch.obj", "/build/entry.obj", "/build/cpu.obj",
                   "/build/task.obj", "/build/ap.obj", "/build/probe.obj", "-o", "/build/os-next.efi"])
     if os.fs_sync() != 0 { fail("cannot flush the new kernel", 1) }
     if os.rename("/build/os-next.efi", "/build/os.efi") != 0 { fail("cannot install /build/os.efi", 1) }

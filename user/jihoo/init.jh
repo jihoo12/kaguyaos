@@ -52,13 +52,16 @@ impl History {
     }
 }
 
+#[derive(Eq)]
+enum Session { Boot, Rebuilt, Nested }
+
 struct Stage {
     words: [str; MAX_WORDS]
     word_count: i64
     input: Option(str)
     output: Option(str)
     append: bool
-    applet: bool
+    target: (str, i64)
 }
 
 // The parsed stages and their strings share storage for one foreground command.
@@ -76,7 +79,7 @@ fn empty_stage() -> Stage {
         input: None
         output: None
         append: false
-        applet: false
+        target: ("", 0)
     }
 }
 
@@ -230,24 +233,28 @@ fn use_busybox(name: str) -> bool {
     fd == -6
 }
 
-fn resolve(stage: Stage) -> (str, i64) {
-    if stage.applet { return ("/busybox", 0) }
+fn compiler_path(session: Session) -> str {
+    if session == Session.Rebuilt && installed("/build/jihoo3") { "/build/jihoo3" } else { "/jihoo" }
+}
+
+fn resolve(stage: Stage, session: Session) -> (str, i64) {
     let name = stage.words[0]
+    if use_busybox(name) { return ("/busybox", 0) }
     if name == "exec" { return (stage.words[1], 2) }
-    let program = match name {
-        "ls" => "/ls.kef"
-        "cat" => "/cat.kef"
-        "write" => "/write.kef"
-        "edit" => "/edit.kef"
-        "rm" => "/rm.kef"
-        "ping" => "/ping.kef"
-        "wget" => "/wget.kef"
-        "jihoo" => "/jihoo"
-        "rebuild" => "/rebuild.kef"
-        "busybox" => "/busybox"
-        _ => name
+    let (seed, built) = match name {
+        "ls" => ("/ls.kef", "/build/ls.kef")
+        "cat" => ("/cat.kef", "/build/cat.kef")
+        "write" => ("/write.kef", "/build/write.kef")
+        "edit" => ("/edit.kef", "/build/edit.kef")
+        "rm" => ("/rm.kef", "/build/rm.kef")
+        "ping" => ("/ping.kef", "/build/ping.kef")
+        "wget" => ("/wget.kef", "/build/wget.kef")
+        "rebuild" => ("/rebuild.kef", "/build/rebuild.kef")
+        "jihoo" => return (compiler_path(session), 1)
+        "busybox" => return ("/busybox", 1)
+        _ => return (name, 1)
     }
-    (program, 1)
+    if session == Session.Rebuilt && installed(built) { (built, 1) } else { (seed, 1) }
 }
 
 fn encode_args(inout buffer: [u8; MAX_ARG_BYTES], stage: Stage, first: i64) -> str {
@@ -354,7 +361,7 @@ fn directory_command(stage: Stage) -> i64 {
 }
 
 // spawnv loads both KEFs and ELFs completely before the temporary file is removed.
-fn run_source(stage: Stage) -> i64 {
+fn run_source(stage: Stage, session: Session) -> i64 {
     let native = stage.words[1] == "--kef"
     let first = if native { 2 } else { 1 }
     let source = stage.words[first]
@@ -362,7 +369,8 @@ fn run_source(stage: Stage) -> i64 {
         os.println("Usage: run [--kef] <file.jh> [args]")
         return 2
     }
-    if !installed("/jihoo") {
+    let tool = compiler_path(session)
+    if !installed(tool) {
         os.println("Error: install the Jihoo compiler with tools/install-jihoo.sh on the host")
         return 127
     }
@@ -388,7 +396,7 @@ fn run_source(stage: Stage) -> i64 {
         compiler.word_count = index + 3
         var buffer: [u8; MAX_ARG_BYTES] = [0; MAX_ARG_BYTES]
         let stdio = [os.STDIN, os.STDOUT, os.STDERR]
-        let id = os.spawnv("/jihoo", encode_args(&buffer, compiler, 0), stdio)
+        let id = os.spawnv(tool, encode_args(&buffer, compiler, 0), stdio)
         var status = if id < 0 { 126 } else { os.call(26, id, 0, 0, 0, 0) }
         if id < 0 { os.println("Error: could not start the Jihoo compiler") }
         var child = -1
@@ -406,12 +414,12 @@ fn run_source(stage: Stage) -> i64 {
     1
 }
 
-fn run_builtin(stage: Stage, history: History, previous: i64, cwd: Result(str, i64)) -> i64 {
+fn run_builtin(stage: Stage, history: History, previous: i64, cwd: Result(str, i64), session: Session) -> i64 {
     let name = stage.words[0]
     if name == "help" {
         help()
     } else if name == "run" {
-        return run_source(stage)
+        return run_source(stage, session)
     } else if name == "df" || name == "sync" || name == "reboot" {
         return storage_command(stage)
     } else if name == "pwd" {
@@ -462,7 +470,7 @@ fn run_pipeline(stages: [Stage; MAX_STAGES], count: i64) -> i64 {
     var previous: Option(i64) = None
     for i in 0..count {
         let stage = stages[i]
-        let (program, first) = resolve(stage)
+        let (program, first) = stage.target
         var args_buffer: [u8; MAX_ARG_BYTES] = [0; MAX_ARG_BYTES]
         let args = encode_args(&args_buffer, stage, first)
         var pipe: Option((i64, i64)) = None
@@ -584,7 +592,7 @@ fn cat_reads(target: str, stage: Stage, first: i64, cwd: str) -> bool {
 
 fn would_overwrite(target: str, stages: [Stage; MAX_STAGES], count: i64, cwd: str) -> bool {
     for i in 0..count {
-        let (program, first) = resolve(stages[i])
+        let (program, first) = stages[i].target
         if same_path(target, program, cwd) { return true }
         if stages[i].input.is_some() && same_path(target, stages[i].input.unwrap(), cwd) { return true }
         let name = basename(program)
@@ -598,7 +606,7 @@ fn would_overwrite(target: str, stages: [Stage; MAX_STAGES], count: i64, cwd: st
     false
 }
 
-fn process_command(line: str, history: History, previous: i64, cwd: Result(str, i64), nested: bool, inout command: Command) -> i64 {
+fn process_command(line: str, history: History, previous: i64, cwd: Result(str, i64), session: Session, inout command: Command) -> i64 {
     for i in 0..MAX_STAGES { command.stages[i] = empty_stage() }
     let count = match parse(line, &command.words, &command.stages) {
         Ok(value) => value
@@ -614,7 +622,7 @@ fn process_command(line: str, history: History, previous: i64, cwd: Result(str, 
         let name = stages[i].words[0]
         if name == "exit" {
             if !simple || stages[i].word_count != 1 { os.println("Usage: exit"); return 2 }
-            if nested { os.exit(0) }
+            if session == Session.Nested { os.exit(0) }
             os.println("Use shutdown to leave the boot shell.")
             return 1
         }
@@ -626,10 +634,10 @@ fn process_command(line: str, history: History, previous: i64, cwd: Result(str, 
                 os.println(" cannot be piped or redirected")
                 return 2
             }
-            return run_builtin(stages[i], history, previous, cwd)
+            return run_builtin(stages[i], history, previous, cwd, session)
         }
-        stages[i].applet = use_busybox(name)
-        let (program, first) = resolve(stages[i])
+        stages[i].target = resolve(stages[i], session)
+        let (program, first) = stages[i].target
         let file = basename(program)
         if file == "edit.kef" && !simple {
             os.println("edit cannot be piped or redirected")
@@ -655,7 +663,7 @@ fn process_command(line: str, history: History, previous: i64, cwd: Result(str, 
     // Resolve all stages before checking for destructive redirections.
     for i in 0..count {
         if stages[i].output.is_some() {
-            let (program, _) = resolve(stages[i])
+            let (program, _) = stages[i].target
             let target = stages[i].output.unwrap()
             let base = match cwd {
                 Ok(path) => path
@@ -861,7 +869,7 @@ fn read_line(inout line: Line, history: History, cwd: str) {
     }
 }
 
-fn shell(inout history: History, nested: bool) -> never {
+fn shell(inout history: History, session: Session) -> never {
     var line = Line { bytes: [0; MAX_CMD_LEN], length: 0 }
     var bytes: [u8; os.MAX_PATH] = [0; os.MAX_PATH]
     var status = 0
@@ -871,13 +879,13 @@ fn shell(inout history: History, nested: bool) -> never {
         read_line(&line, history, cwd.unwrap_or(""))
         if os.trim_start(line.text()).len == 0 { continue }
         history.remember(line)
-        status = unsafe { process_command(line.text(), history, status, cwd, nested, &COMMAND) }
+        status = unsafe { process_command(line.text(), history, status, cwd, session, &COMMAND) }
     }
 }
 
 export fn kaguya_main(args: *u8, count: i64) -> never {
     let mode = if count > 0 { unsafe { make_str(args, count) } } else { "" }
-    var nested = false
+    var session = Session.Boot
     os.call(9, 0, 0, 0, 0, 0)
     os.println("")
     os.println("  kaguyaOS 0.1.0    Jihoo shell")
@@ -889,6 +897,10 @@ export fn kaguya_main(args: *u8, count: i64) -> never {
         }
         os.println("  Temporary RAM disk. Files disappear on reboot.")
         os.println("  Try 'cat welcome.txt' or 'ls' to get started.")
+    } else if mode == "system" {
+        session = Session.Rebuilt
+        os.println("  Rebuilt shell. Commands use /build first. Seed programs remain in /.")
+        os.println("  Use 'reboot' and choose 1 to return to the seed kernel and shell.")
     } else if mode == "nvme" || mode == "usb" {
         if mode == "usb" {
             os.println("  USB workspace. Files persist on this drive. Internal storage is off.")
@@ -902,11 +914,11 @@ export fn kaguya_main(args: *u8, count: i64) -> never {
         else if installed("/jihoo") { os.println("  Try 'run lib/hello.jh' to compile and run the Jihoo example.") }
         if installed("/busybox") { os.println("  BusyBox is installed. Try 'ls -1 | sort' or 'date -u'.") }
     } else {
-        nested = true
+        session = Session.Nested
         os.println("  Nested shell. Type 'exit' to return.")
     }
     os.println("")
     os.println("  Type 'help' for commands. Up recalls a command. Tab completes a name.")
     os.println("")
-    unsafe { shell(&HISTORY, nested) }
+    unsafe { shell(&HISTORY, session) }
 }

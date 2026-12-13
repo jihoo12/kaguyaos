@@ -285,7 +285,7 @@ fn list(path: str, pointer: u64, capacity: u64) -> Result(u64, i32) {
     Ok(files.len() as u64)
 }
 
-pub fn shell(polled: bool, fallback: str) -> never {
+pub fn shell(polled: bool, fallback: str, rebuilt: bool) -> never {
     unsafe {
         let programs = jihoo_program_table()
         for i in 0..(if storage.temporary() { jihoo_program_count() as i64 } else { 0 }) {
@@ -300,8 +300,15 @@ pub fn shell(polled: bool, fallback: str) -> never {
         if !polled && !storage.temporary() { smp.start() }
         let files = file_table.FileTable.with_console((*storage.volume()).clone())
         let mode = if storage.temporary() { "ram" } else if storage.on_usb() { "usb" } else { "nvme" }
-        let id = if fallback.len == 0 { spawn("init.kef", mode, files) }
+        var id: u64 = 0xffffffffffffffff
+        if rebuilt && mode == "nvme" && (*storage.volume()).lock().large() {
+            id = spawn("/build/init.kef", "system", files.clone())
+            if id == 0xffffffffffffffff { runtime.output("No usable /build/init.kef. Starting the seed shell.\n") }
+        }
+        if id == 0xffffffffffffffff {
+            id = if fallback.len == 0 { spawn("init.kef", mode, files) }
                  else { spawn("init.kef", "ram " + fallback, files) }
+        }
         if id == 0xffffffffffffffff { panic("shell load failed") }
         loop {
             usb.poll()

@@ -540,7 +540,7 @@ with ExitStack() as resources, tempfile.TemporaryDirectory(prefix='kaguya-qmp-')
                     start = len(serial_text())
                     send_key('2')
                     booted = wait_output(start, 'rebuilt kernel', timeout=120)
-                    for required in ['Loading /build/os.efi from NVMe', banner,
+                    for required in ['Loading /build/os.efi from NVMe', banner, 'Rebuilt shell. Commands use /build first.',
                                      'NVMe filesystem: existing volume mounted; no automatic formatting']:
                         if required not in booted:
                             raise RuntimeError(f'Missing guest boot marker {required!r}\n{booted}')

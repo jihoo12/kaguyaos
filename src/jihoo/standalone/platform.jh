@@ -85,7 +85,11 @@ fn rsdp(table: *uefi.SystemTable) -> u64 {
     }
 }
 
-pub fn run(stage: u32) -> i32 {
+pub fn run(stage: u32) -> i32 { boot(stage, false) }
+
+pub fn rebuilt() -> i32 { boot(6, true) }
+
+fn boot(stage: u32, rebuilt_shell: bool) -> i32 {
     let cpu_test = stage > 0
     let workspace = stage == 8
     let polled = stage == 7 || workspace
@@ -189,7 +193,7 @@ pub fn run(stage: u32) -> i32 {
             if stage >= 4 { executable.init(storage.temporary()) }
             if stage == 6 { smp.prepare(acpi) }
             if stage >= 2 && !polled { ring3.check() }
-            if stage >= 5 { scheduler.shell(polled, fallback) }
+            if stage >= 5 { scheduler.shell(polled, fallback, rebuilt_shell) }
             if stage == 4 { scheduler.check() }
         }
         runtime.output("PCI/NVMe/USB/network/GPU drivers: NOT STARTED\n")
