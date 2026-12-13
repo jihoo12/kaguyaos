@@ -176,6 +176,7 @@ fn accepted(kernel: u64, base: u64, args: str, expected: [str]) {
         check_string(root, words[index + 4], "JIHOO_PATH=/lib")
         check_string(root, words[index + 5], "JIHOO_THREADS=1")
         check_string(root, words[index + 6], "JIHOO_ELF_BASE=0x400000000000")
+        check_string(root, words[index + 7], "JIHOO_LINKER=tinyasm")
         while index < 256 && words[index] != 0 { index += 1 }
         index += 1
         var aux: [u64; 32] = [0; 32]
