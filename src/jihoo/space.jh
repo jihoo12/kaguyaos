@@ -15,6 +15,7 @@ struct Shared {
     references: u64
     root: u64
     heap_end: u64
+    mmap_next: u64
     stack_bottom: u64
     linux: bool
     lock: u8
@@ -34,7 +35,7 @@ impl AddressSpace {
                 raw.jihoo_space_destroy(root)
                 return None
             }
-            *shared = Shared { references: 1, root, heap_end: HEAP_START,
+            *shared = Shared { references: 1, root, heap_end: HEAP_START, mmap_next: linux_vm.BASE,
                                stack_bottom: STACK_TOP - layout.LINUX_STACK_INITIAL, linux: false, lock: 0 }
             Some(AddressSpace { shared: shared })
         }
@@ -72,6 +73,18 @@ impl AddressSpace {
             self.shared.heap_end = end
             sync.jihoo_lock_release(&self.shared.lock, saved & 0x200 != 0)
             end
+        }
+    }
+
+    // Linux processes have a single task. Continue after the last mapping
+    // instead of walking every live compiler allocation on each mmap.
+    // anonymous() retries from the base if the tail has no suitable gap.
+    pub fn linux_mmap(self, hint: u64, length: u64, prot: u64, options: u64, offset: u64) -> i64 {
+        unsafe {
+            let start = if hint == 0 { self.shared.mmap_next } else { hint }
+            let result = linux_vm.anonymous(self.shared.root, start, length, prot, options, offset)
+            if result >= 0 { self.shared.mmap_next = (result as u64 + length + 4095) & !4095 }
+            result
         }
     }
 

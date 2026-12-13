@@ -20,7 +20,7 @@ fn memory(id: u64, a: u64, b: u64, c: u64, d: u64, f: u64) -> i64 {
     let Some(owner) = task.current_space() else { return -12 }
     let root = owner.root()
     let result = match id {
-        9 => linux_vm.anonymous(root, a, b, c, d, f)
+        9 => owner.linux_mmap(a, b, c, d, f)
         10 => linux_vm.protect(root, a, b, c)
         11 => linux_vm.unmap(root, a, b)
         _ => owner.linux_brk(a) as i64

@@ -1,4 +1,5 @@
 import linux_vm
+import user_layout as layout
 import space
 import kef
 import paging
@@ -161,6 +162,7 @@ export fn jihoo_linux_space_check(kernel: u64) {
             require(owner.linux_brk(heap + 8193) == heap + 4097, "brk changed on OOM")
             frame_budget(-1)
             require(owner.linux_brk(heap) == heap && physical_of(root, heap) == 0, "brk shrink")
+            require(owner.linux_brk(heap + 256 * 1024 * 1024 + 1) == heap, "brk exceeded its own limit")
             let base = linux_vm.BASE
             require(linux_vm.anonymous(root, 0, 4097, 3, 0x22, 0) == base as i64, "first mmap")
             require(linux_vm.anonymous(root, 0, 100, 0, 0x22, 0) == (base + 8192) as i64, "second mmap")
@@ -181,6 +183,18 @@ export fn jihoo_linux_space_check(kernel: u64) {
             require(linux_vm.anonymous(root, 0, 12288, 3, 0x22, 0) == -12, "mmap OOM")
             frame_budget(-1)
             require(before == frame_live() && physical_of(root, base) == 0, "mmap OOM rollback")
+
+            let last = base + layout.MMAP_SIZE - 4096
+            require(last >= base + 512 * 1024 * 1024, "anonymous arena too small for the compiler")
+            require(owner.linux_mmap(last - 4096, 1, 3, 0x22, 0) == (last - 4096) as i64, "high mmap hint")
+            require(owner.linux_mmap(0, layout.MMAP_SIZE + 1, 3, 0x22, 0) == -12, "oversized mmap")
+            require(owner.linux_mmap(0, 4096, 3, 0x22, 0) == last as i64, "mmap cursor after error")
+            require(owner.linux_mmap(0, 1, 3, 0x22, 0) == base as i64, "mmap cursor wrap")
+            require(other.linux_mmap(0, 1, 3, 0x22, 0) == base as i64, "mmap cursor not private")
+            require(linux_vm.unmap(root, last, 4097) == -22, "unmap past upper bound")
+            require(linux_vm.unmap(root, last, 4096) == 0, "unmap final page")
+            require(owner.linux_mmap(last, 8192, 3, 0x22, 0) == (base + 4096) as i64, "short tail fallback")
+            require(physical_of(root, last) == 0, "mapped across arena boundary")
         }
         require(frame_live() == baseline && heap_live() == 0, "Linux space leaked")
     }

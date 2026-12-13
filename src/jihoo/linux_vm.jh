@@ -13,7 +13,7 @@ const WRITABLE: u64 = 2
 const USER: u64 = 4
 const PRIVATE: u64 = 0x200
 pub const BASE: u64 = layout.MMAP_START
-const CAPACITY: u64 = layout.ARENA_SIZE
+const CAPACITY: u64 = layout.MMAP_SIZE
 const END: u64 = BASE + CAPACITY
 const HEAP: u64 = layout.HEAP_START
 
@@ -51,7 +51,7 @@ unsafe fn release(root: u64, first: u64, end: u64) {
 }
 
 pub fn brk(root: u64, old: u64, requested: u64) -> u64 {
-    if requested < HEAP || requested > HEAP + CAPACITY { return old }
+    if requested < HEAP || requested > HEAP + layout.HEAP_SIZE { return old }
     let start = round(old)
     let end = round(requested)
     if end > start && raw.jihoo_space_grow(root, start, end - start) == 0 { return old }
@@ -116,7 +116,8 @@ pub fn anonymous(root: u64, hint: u64, length: u64, prot: u64, options: u64, off
     let size = round(length)
     unsafe {
         var start: u64 = 0
-        if hint >= BASE && hint < END { start = gap(root, size, hint & !4095) }
+        let page = hint & !4095
+        if page > BASE && page <= END - size { start = gap(root, size, page) }
         if start == 0 { start = gap(root, size, BASE) }
         if start == 0 { return -12 }
         var address = start

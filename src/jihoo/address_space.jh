@@ -10,7 +10,7 @@ const NX: u64 = 0x8000000000000000
 const FRAME_MASK: u64 = 0x000ffffffffff000
 const USER_START: u64 = layout.USER_START
 const USER_END: u64 = layout.USER_END
-const HEAP_LIMIT: u64 = layout.HEAP_START + layout.ARENA_SIZE
+const HEAP_LIMIT: u64 = layout.HEAP_START + layout.HEAP_SIZE
 pub const LOW_START: u64 = layout.LOW_START
 pub const LOW_END: u64 = layout.LOW_END
 

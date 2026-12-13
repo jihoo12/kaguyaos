@@ -4,8 +4,11 @@ pub const LOW_START: u64 = 0x200000
 pub const LOW_END: u64 = 0x800000
 pub const USER_START: u64 = 0x400000000000
 pub const MMAP_START: u64 = 0x600000000000
+// Leave room for fragmentation between short-lived compiler allocations.
+// Only pages covered by a successful mapping need backing frames.
+pub const MMAP_SIZE: u64 = 4 * 1024 * 1024 * 1024
 pub const HEAP_START: u64 = 0x700000000000
-pub const ARENA_SIZE: u64 = 256 * 1024 * 1024
+pub const HEAP_SIZE: u64 = 256 * 1024 * 1024
 pub const STACK_TOP: u64 = 0x7fffffff0000
 pub const LINUX_STACK_INITIAL: u64 = 512 * 1024
 pub const LINUX_STACK_LIMIT: u64 = 8 * 1024 * 1024
