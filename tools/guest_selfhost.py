@@ -75,6 +75,36 @@ def after_system_boot(command, proof):
         raise RuntimeError('The guest-built compilers changed after reboot')
     check_native(command)
     command('cd /')
+    if 'refusing to overwrite input or program' not in command('ls > /build/ls.kef'):
+        raise RuntimeError('Shell did not resolve ls to the guest build')
+    if 'refusing to overwrite input or program' not in command('jihoo > /build/jihoo3'):
+        raise RuntimeError('Shell did not resolve jihoo to the guest build')
+    print('Repeating the entire build from the guest kernel, shell and compiler', flush=True)
+    command('cd /build')
+    if 'Task terminated with exit code 0' not in command('cat os.efi > first.efi', timeout=60):
+        raise RuntimeError('Could not save the booted kernel for comparison')
+    result = command('rebuild all ./jihoo3', timeout=2400)
+    if ('Build complete in /build' not in result or 'Task terminated with exit code 0' not in result or
+            proof_of_comparison(result) != proof):
+        raise RuntimeError(f'The rebuilt system could not reproduce its compiler and kernel\n{result}')
+    kernel = proof_of_comparison(program(command, './compare first.efi os.efi'))
+    # Only the disposable overlay is modified. Keep --command usable afterward.
+    source = '/src/standalone/system_shell.jh'
+    if 'Task terminated with exit code 0' not in command(f'cat {source} > entry.jh'):
+        raise RuntimeError('Could not preserve the kernel entry source')
+    if 'Wrote 6 bytes' not in command(f'write {source} broken'):
+        raise RuntimeError('Could not stage a compiler error')
+    failed = command('rebuild kernel ./jihoo3', timeout=1200)
+    if 'Linking /build/os.efi' not in failed or 'build stopped' not in failed or 'Build complete' in failed:
+        raise RuntimeError(f'Broken kernel build did not stop at the compiler\n{failed}')
+    if proof_of_comparison(program(command, './compare first.efi os.efi')) != kernel:
+        raise RuntimeError('A failed kernel build replaced the last good image')
+    if 'Task terminated with exit code 0' not in command(f'cat entry.jh > {source}'):
+        raise RuntimeError('Could not restore the kernel entry source')
+    command('rm entry.jh')
+    command('rm first.efi')
+    command('cd /')
+    print(f'Identical guest kernels ({kernel[0]} bytes), SHA-256 {kernel[1]}. Failed build preserved EFI.', flush=True)
 
 
 def build(command):

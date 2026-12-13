@@ -110,9 +110,9 @@ fn help() {
     }
     if installed("/rebuild.kef") {
         if installed("/src/probe.S") {
-            os.println("  rebuild compiler|user|kernel|all  Build in /build")
+            os.println("  rebuild compiler|user|kernel|all [compiler]  Build in /build")
             os.println("  reboot            Return to the system boot menu")
-        } else { os.println("  rebuild compiler|user  Build Jihoo or native programs in /build") }
+        } else { os.println("  rebuild compiler|user [compiler]  Build Jihoo or native programs in /build") }
     }
     os.println("  rm <file>         Delete a file")
     if installed("/ping.kef") { os.println("  ping <host>       Test network reachability") }
