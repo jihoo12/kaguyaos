@@ -63,7 +63,7 @@ class Session:
 
     def type(self, text):
         for char in text:
-            self.key(KEYS.get(char, char))
+            self.key('shift-' + char.lower() if 'A' <= char <= 'Z' else KEYS.get(char, char))
 
     def wait(self, marker, start=0, timeout=60):
         deadline = time.monotonic() + timeout
@@ -194,6 +194,9 @@ def workspace(tmp, out, files, large, kvm):
         vm.command('cat usb-note | cat > copied')
         vm.command('cat copied', '\n' + note)
         if compiler:
+            free = next(row for row in vm.command('df', '\nusb  ').splitlines() if row.startswith('usb  '))
+            vm.command('run main.jh Jihoo', 'Hello, Jihoo!', timeout=120)
+            vm.command('df', free)
             vm.command('jihoo build --freestanding main.jh -o hello', '[elf] exit 0', timeout=120)
             vm.command('./hello usb', 'Hello, usb!')
         if 'busybox ' in files:
@@ -201,6 +204,12 @@ def workspace(tmp, out, files, large, kvm):
             start = time.monotonic()
             vm.command('sleep 1', '[elf] exit 0', timeout=10)
             require(time.monotonic() - start >= 1.25, 'sleep returned without waiting')
+            for command in ('sleep 15', 'busybox cat'):
+                start = len(vm.text())
+                vm.command(command, marker='[elf] loaded')
+                vm.key('ctrl-c')
+                require('[elf] exit 130' in vm.wait(PROMPT, start, 8), f'Could not interrupt {command}')
+                vm.command('status', '\n130\n')
         vm.command('sync', 'Storage synchronized.')
         vm.screen('development')
         vm.shutdown(persistent=True, changed=True)
