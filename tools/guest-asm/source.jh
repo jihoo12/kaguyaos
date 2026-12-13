@@ -1,0 +1,171 @@
+// The ABI sources use comma-separated integer macro arguments with optional
+// defaults. Expand once so branch relaxation can revisit the same statements.
+pub struct Line {
+    pub number: i64
+    pub text: String
+}
+
+pub fn error(number: i64, message: str) -> String {
+    number.to_string() + ": " + message
+}
+
+pub fn constant(text: str) -> Result(i64, str) {
+    let invert = text.starts_with("~")
+    let raw = if invert { text[1..] } else { text }
+    if raw.starts_with("0x") {
+        let digits = raw[2..]
+        if digits.is_empty() || digits.len > 16 { return Err("invalid hexadecimal integer") }
+        var n: u64 = 0
+        for c in digits {
+            if !c.is_ascii_hexdigit() { return Err("invalid hexadecimal integer") }
+            let d = if c <= '9' { c - '0' } else { c.to_ascii_lowercase() - 'a' + 10 }
+            n = (n << 4) | d as u64
+        }
+        return Ok((if invert { !n } else { n }) as i64)
+    }
+    let digits = if raw.starts_with("-") || raw.starts_with("+") { raw[1..] } else { raw }
+    if digits.len > 1 && digits[0] == '0' { return Err("octal integers are unsupported") }
+    let Some(n) = raw.parse_int() else { return Err("expected integer") }
+    Ok(if invert { !n } else { n })
+}
+
+pub fn identifier(name: str) -> bool {
+    if name.is_empty() || name == "." || name[0].is_ascii_digit() { return false }
+    for c in name {
+        if !c.is_ascii_alphanumeric() && c != '_' && c != '.' { return false }
+    }
+    true
+}
+
+pub fn head(text: str) -> (str, str) {
+    for i, c in text {
+        if c.is_ascii_whitespace() { return (text[..i], text[i..].trim_start()) }
+    }
+    (text, "")
+}
+
+fn uncomment(line: str) -> str {
+    var quoted = false
+    for i, c in line {
+        if c == '"' { quoted = !quoted }
+        if c == '#' && !quoted { return line[..i].trim() }
+    }
+    line.trim()
+}
+
+struct Macro {
+    formals: String
+    body: Vec(String)
+}
+
+fn substitute(line: str, values: Map(String, String)) -> Result(String, str) {
+    var out = String.new()
+    var i = 0
+    while i < line.len {
+        if line[i] != '\\' {
+            out.push(line[i])
+            i += 1
+            continue
+        }
+        i += 1
+        let start = i
+        while i < line.len && (line[i].is_ascii_alphanumeric() || line[i] == '_') { i += 1 }
+        let token = line[start..i].to_string()
+        let Some(value) = values.get(token) else {
+            return Err("unknown macro argument")
+        }
+        out.push_str(value.as_str())
+    }
+    Ok(out)
+}
+
+fn expand(inout lines: Vec(Line), number: i64, def: Macro, args: str) -> Result((), str) {
+    let actual = args.split(",")
+    let formal = def.formals.split(",")
+    if actual.len() > formal.len() { return Err("too many macro arguments") }
+    var values = Map(String, String).new()
+    for i, item in formal {
+        let (name, fallback) = item.trim().split_once("=").unwrap_or((item.trim(), ""))
+        let value = if i < actual.len() { actual[i].trim() } else { fallback.trim() }
+        if !identifier(name) || constant(value).is_err() ||
+            values.insert(name.to_string(), value.to_string()).is_some() {
+            return Err("invalid or missing integer macro argument")
+        }
+    }
+    var conditional = false
+    var active = true
+    for line in def.body {
+        let expanded = substitute(line.as_str(), values)?
+        let (op, arg) = head(expanded.as_str())
+        if op == ".if" {
+            if conditional { return Err("nested macro condition") }
+            conditional = true
+            let negated = arg.starts_with("!")
+            active = (constant(arg.strip_prefix("!").unwrap_or(arg))? != 0) != negated
+        } else if op == ".else" || op == ".elseif" {
+            return Err("unsupported conditional branch")
+        } else if op == ".endif" {
+            if !conditional || !arg.is_empty() { return Err("unexpected .endif") }
+            conditional = false
+            active = true
+        } else if active {
+            lines.push(Line { number: number, text: expanded })
+        }
+    }
+    if conditional { return Err("missing .endif") }
+    Ok(())
+}
+
+pub fn parse(input: str) -> Result(Vec(Line), String) {
+    var lines = Vec(Line).new()
+    var macros = Map(String, Macro).new()
+    let raw = input.lines()
+    var i = 0
+    while i < raw.len() {
+        let line = raw[i].trim_start()
+        if line.starts_with("#") {
+            let (op, _) = head(line[1..].trim_start())
+            match op {
+                "include" | "define" | "undef" | "if" | "ifdef" | "ifndef" | "else" | "elif" |
+                    "endif" | "error" | "pragma" => return Err(error(
+                    i + 1,
+                    "C preprocessing is unsupported"
+                ))
+                _ => {}
+            }
+        }
+        let text = uncomment(raw[i])
+        i += 1
+        if text.is_empty() { continue }
+        let (op, arg) = head(text)
+        if op == ".macro" {
+            let (name, formals) = head(arg)
+            if !identifier(name) || macros.contains(name.to_string()) {
+                return Err(error(i, "invalid or duplicate macro"))
+            }
+            var body = Vec(String).new()
+            while i < raw.len() && uncomment(raw[i]) != ".endm" {
+                let line = uncomment(raw[i])
+                if !line.is_empty() { body.push(line.to_string()) }
+                i += 1
+            }
+            if i == raw.len() { return Err(error(i, "missing .endm")) }
+            i += 1
+            let _ = macros.insert(
+                name.to_string(),
+                Macro { formals: formals.to_string(), body: body }
+            )
+        } else {
+            let key = op.to_string()
+            let Some(def) = macros.get(key) else {
+                lines.push(Line { number: i, text: text.to_string() })
+                continue
+            }
+            match expand(&lines, i, def, arg) {
+                Ok(_) => {}
+                Err(reason) => return Err(error(i, reason))
+            }
+        }
+    }
+    Ok(lines)
+}

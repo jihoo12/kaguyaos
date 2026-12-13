@@ -1,0 +1,383 @@
+// Assemble the AT&T subset used by the kaguyaOS ABI boundaries.
+import std.env
+import std.fs
+import tinyasm.elf
+import tinyasm.coff
+import tinyasm.elf_link_input as le
+import source
+import x86
+
+const TEXT: i64 = 0
+const RDATA: i64 = 1
+const BSS: i64 = 2
+
+// COFF's third section holds the zero-initialized globals. The ABI sources
+// have no initialized writable data.
+fn part(index: i64) -> elf.Section {
+    if index == TEXT {
+        elf.Section.Text
+    } else if index == RDATA {
+        elf.Section.ReadOnly
+    } else {
+        elf.Section.Data
+    }
+}
+
+fn index(section: elf.Section) -> i64 {
+    match section { Text => TEXT, ReadOnly => RDATA, _ => BSS }
+}
+
+struct Fixup {
+    line: i64
+    section: i64
+    offset: i64
+    reference: x86.Reference
+}
+
+struct Assembly {
+    bytes: Vec(Vec(u8))
+    section: i64
+    alignment: [i64; 3]
+    mode: i64
+    end: bool
+    globals: Set(String)
+    labels: Map(String, i64)
+    counts: [i64; 10]
+    symbols: Vec(elf.ObjectSymbol)
+    fixups: Vec(Fixup)
+    relocs: Vec(elf.Relocation)
+}
+
+fn numeric(digit: u8, count: i64) -> String {
+    "$" + (digit - '0').to_string().as_str() + "." + count.to_string().as_str()
+}
+
+impl Assembly {
+    fn new() -> Assembly {
+        var bytes = Vec(Vec(u8)).new()
+        for _ in 0..3 { bytes.push(Vec(u8).new()) }
+        Assembly {
+            bytes, section: TEXT, alignment: [2, 0, 2], mode: 8, end: false,
+            globals: Set(String).new(), labels: Map(String, i64).new(), counts: [0; 10],
+            symbols: Vec(elf.ObjectSymbol).new(), fixups: Vec(Fixup).new(),
+            relocs: Vec(elf.Relocation).new()
+        }
+    }
+
+    fn position(self) -> i64 { self.bytes[self.section].len() }
+
+    fn symbol(inout self, sink name: String, binding: elf.Binding, start: i64) -> i64 {
+        let i = self.symbols.len()
+        self.labels.insert(name.clone(), i)
+        self.symbols.push(elf.ObjectSymbol {
+            symbol: elf.Symbol { name, binding, start, size: 0 }, section: part(self.section)
+        })
+        i
+    }
+
+    fn label(inout self, raw: str) -> Result((), str) {
+        let name = if raw.len == 1 && raw[0].is_ascii_digit() {
+            let i = (raw[0] - '0') as i64
+            self.counts[i] += 1
+            numeric(raw[0], self.counts[i])
+        } else {
+            if !source.identifier(raw) { return Err("invalid label") }
+            raw.to_string()
+        }
+        if self.labels.contains(name) { return Err("duplicate label") }
+        self.symbol(name, elf.Binding.Local, self.position())
+        Ok(())
+    }
+
+    fn reference(inout self, line: i64, sink r: x86.Reference) -> Result((), str) {
+        let raw = r.target.as_str()
+        let target = if raw.len == 2 && raw[0].is_ascii_digit() &&
+            (raw[1] == 'f' || raw[1] == 'b') {
+            let count = self.counts[(raw[0] - '0') as i64] + (raw[1] == 'f') as i64
+            numeric(raw[0], count)
+        } else {
+            if !source.identifier(raw) && !raw.contains("-") {
+                return Err("invalid symbol reference")
+            }
+            raw.to_string()
+        }
+        let reference = x86.Reference { target, kind: r.kind, width: r.width }
+        self.fixups.push(Fixup {
+            line, section: self.section, offset: self.position() - r.width, reference
+        })
+        Ok(())
+    }
+
+    fn values(inout self, line: i64, args: str, width: i64) -> Result((), str) {
+        for item in args.split(",") {
+            let text = item.trim()
+            match source.constant(text) {
+                Ok(n) => {
+                    if !x86.fits(n, width, false) { return Err("constant out of range") }
+                    if self.section == BSS && n != 0 { return Err("expected zero in .bss") }
+                    le.append(&self.bytes[self.section], n as u64, width)
+                }
+                Err(reason) => {
+                    if width != 8 || self.section == BSS { return Err(reason) }
+                    le.append(&self.bytes[self.section], 0, width)
+                    self.reference(line, x86.Reference {
+                        target: text.to_string(), width, kind: x86.Kind.Value
+                    })?
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn directive(inout self, line: i64, op: str, arg: str, windows: bool) -> Result((), str) {
+        match (op, arg) {
+            (".text", "") => self.section = TEXT
+            (".bss", "") => {
+                if !windows { return Err("only COFF .bss is supported") }
+                self.section = BSS
+            }
+            (".section", _) => {
+                let Some((name, attrs)) = arg.split_once(",") else {
+                    return Err("expected section flags")
+                }
+                match (name.trim(), attrs.trim(), windows) {
+                    (".rdata", "\"dr\"", true) => self.section = RDATA
+                    (".note.GNU-stack", "\"\",@progbits", false) => self.end = true
+                    _ => return Err("unsupported section or flags")
+                }
+            }
+            (".code16", "") => self.mode = 2
+            (".code32", "") => self.mode = 4
+            (".code64", "") => self.mode = 8
+            (".globl", _) => {
+                if !source.identifier(arg) { return Err("invalid global name") }
+                let _ = self.globals.insert(arg.to_string())
+            }
+            (".type", _) => {
+                let Some((name, ty)) = arg.split_once(",") else { return Err("invalid .type") }
+                if windows || !source.identifier(name.trim()) || ty.trim() != "@function" {
+                    return Err("expected ELF function type")
+                }
+            }
+            (".size", _) => {
+                let Some((name, expr)) = arg.split_once(",") else { return Err("invalid .size") }
+                let key = name.trim().to_string()
+                let Some(id) = self.labels.get(key) else { return Err("unknown .size label") }
+                if windows || expr.trim() != ".-" + key.as_str() ||
+                    self.section != index(self.symbols[id].section) {
+                    return Err("invalid ELF function size")
+                }
+                self.symbols[id].symbol.size = self.position() - self.symbols[id].symbol.start
+            }
+            (".p2align", _) => {
+                let power = source.constant(arg)?
+                if power < 0 || power > 4 || self.section == TEXT {
+                    return Err("unsupported alignment")
+                }
+                let boundary = 1 << power
+                let size = (self.position() + boundary - 1) & -boundary
+                self.bytes[self.section].resize(size, 0)
+                self.alignment[self.section] = max(self.alignment[self.section], power)
+            }
+            (".org", _) => {
+                let Some((name, extra)) = arg.split_once("+") else {
+                    return Err("expected .org label+offset")
+                }
+                let key = name.trim().to_string()
+                let Some(id) = self.labels.get(key) else { return Err("unknown .org label") }
+                let offset = source.constant(extra.trim())?
+                if self.section != RDATA || index(self.symbols[id].section) != self.section ||
+                    offset < 0 || offset > 8 * 1024 * 1024 {
+                    return Err("invalid .org anchor or offset")
+                }
+                let size = self.symbols[id].symbol.start + offset
+                if size < self.position() { return Err("backwards .org") }
+                self.bytes[self.section].resize(size, 0)
+            }
+            (".word", _) => self.values(line, arg, 2)?
+            (".long", _) => self.values(line, arg, 4)?
+            (".quad", _) => self.values(line, arg, 8)?
+            (".asciz" | ".incbin", _) => {
+                if self.section != RDATA || arg.len < 2 || arg[0] != '"' ||
+                    arg[arg.len - 1] != '"' {
+                    return Err("expected quoted string in .rdata")
+                }
+                let value = arg[1..arg.len - 1]
+                if value.contains("\"") || value.contains("\\") {
+                    return Err("unsupported string escape")
+                }
+                if op == ".asciz" {
+                    self.bytes[RDATA].extend_from_slice(value.as_bytes())
+                    self.bytes[RDATA].push(0)
+                } else {
+                    let Ok(data) = fs.read_bytes(value) else {
+                        return Err("cannot read .incbin file")
+                    }
+                    self.bytes[RDATA].extend_from_slice(data.as_slice())
+                }
+            }
+            _ => return Err("unsupported assembly directive")
+        }
+        Ok(())
+    }
+
+    fn emit(inout self, line: i64, text: str, wide: bool, windows: bool) -> Result((), str) {
+        if self.end { return Err("expected end of source after GNU-stack") }
+        if text.ends_with(":") { return self.label(text[..text.len - 1]) }
+        let (op, args) = source.head(text)
+        if op.starts_with(".") { return self.directive(line, op, args, windows) }
+        if self.section == BSS { return Err("instruction in .bss") }
+        let reference = x86.encode(&self.bytes[self.section], self.mode, wide, op, args)?
+        match reference {
+            Some(r) => self.reference(line, r)
+            None => Ok(())
+        }
+    }
+
+    fn resolve(inout self, fix: Fixup) -> Result(bool, str) {
+        let r = fix.reference
+        let name = r.target
+        let value = match r.kind { Value => true, _ => false }
+        if value && name.contains("-") {
+            let Some((left, right)) = name.split_once("-") else {
+                return Err("expected difference")
+            }
+            let a = left.trim().to_string()
+            let b = right.trim().to_string()
+            let Some(x) = self.labels.get(a) else { return Err("unknown label in difference") }
+            let Some(y) = self.labels.get(b) else { return Err("unknown label in difference") }
+            let first = self.symbols[x]
+            let second = self.symbols[y]
+            match (first.symbol.binding, second.symbol.binding) {
+                (External, _) | (_, External) => return Err("external symbol in difference")
+                _ => {}
+            }
+            if index(first.section) != index(second.section) {
+                return Err("cross-section difference")
+            }
+            let n = first.symbol.start - second.symbol.start
+            if !x86.fits(n, r.width, true) { return Err("difference out of range") }
+            le.patch(&self.bytes[fix.section], fix.offset, n as u64, r.width)
+            return Ok(false)
+        }
+        let id = match self.labels.get(name) {
+            Some(i) => i.clone()
+            None => {
+                if !source.identifier(name.as_str()) { return Err("unresolved local label") }
+                self.symbol(name.clone(), elf.Binding.External, 0)
+            }
+        }
+        let sym = self.symbols[id]
+        let defined = match sym.symbol.binding { External => false, _ => true }
+        if !value && defined && index(sym.section) == fix.section {
+            let delta = sym.symbol.start - fix.offset - r.width
+            if !x86.fits(delta, r.width, true) {
+                if r.width == 1 { return Ok(true) }
+                return Err("branch target out of range")
+            }
+            le.patch(&self.bytes[fix.section], fix.offset, delta as u64, r.width)
+            return Ok(false)
+        }
+        if r.width == 1 { return Ok(true) }
+        if value && r.width != 8 { return Err("expected label difference") }
+        let kind = match r.kind {
+            Value => elf.RelocKind.Absolute
+            Call => elf.RelocKind.Call
+            Relative => elf.RelocKind.Address
+        }
+        self.relocs.push(elf.Relocation {
+            section: part(fix.section), offset: fix.offset, symbol: id, kind
+        })
+        Ok(false)
+    }
+
+    fn object(self, windows: bool) -> Result(Vec(u8), String) {
+        let code = self.bytes[TEXT].as_slice()
+        let rodata = self.bytes[RDATA].as_slice()
+        let zeros = self.bytes[BSS].as_slice()
+        let symbols = self.symbols.as_slice()
+        let relocs = self.relocs.as_slice()
+        if !windows {
+            return elf.object_sections(code, rodata, [], symbols, relocs)
+        }
+        var out = coff.object(elf.Machine.X86_64, code, rodata, zeros, symbols, relocs, [])?
+        // tinyasm writes 16-byte-aligned compiler sections. Use the assembler
+        // alignments and mark the all-zero third section as virtual storage.
+        for i in 0..3 {
+            let h = 20 + i * 40
+            let flags = le.read(out.as_slice(), h + 36, 4)
+            let align = ((self.alignment[i] + 1) as u64) << 20
+            le.patch(&out, h + 36, (flags & 0xff0fffff) | align, 4)
+        }
+        if zeros.len != 0 {
+            let h = 20 + BSS * 40
+            le.patch(&out, h, 0x7373622e, 8) // .bss
+            le.patch(&out, h + 20, 0, 4)
+            le.patch(&out, h + 36, 0xc0000080 | (((self.alignment[BSS] + 1) as u64) << 20), 4)
+        }
+        Ok(out)
+    }
+}
+
+fn assemble(lines: [source.Line], windows: bool) -> Result(Vec(u8), String) {
+    // Branches start short. Widening one may push another target out of
+    // range, so repeat until the section offsets have stabilized.
+    var wide = Vec(bool).filled(lines.len, false)
+    loop {
+        var asm = Assembly.new()
+        for i, line in lines {
+            match asm.emit(i, line.text.as_str(), wide[i], windows) {
+                Ok(_) => {}
+                Err(reason) => return Err(
+                    source.error(line.number, reason) + ": " + line.text.as_str()
+                )
+            }
+        }
+        for name in asm.globals {
+            let Some(id) = asm.labels.get(name) else {
+                return Err("unknown global " + name.as_str())
+            }
+            asm.symbols[id].symbol.binding = elf.Binding.Global
+        }
+        let fixes = asm.fixups.split_off(0)
+        var repeat = false
+        for fix in fixes {
+            match asm.resolve(fix) {
+                Ok(widen) => if widen {
+                    wide[fix.line] = true
+                    repeat = true
+                }
+                Err(reason) => return Err(source.error(lines[fix.line].number, reason))
+            }
+        }
+        if !repeat { return asm.object(windows) }
+    }
+}
+
+fn run(input: str, output: str) -> Result((), String) {
+    let windows = output.ends_with(".obj")
+    if (!windows && !output.ends_with(".o")) || input == output {
+        return Err("expected a separate .o or .obj output".to_string())
+    }
+    let Ok(text) = fs.read_file(input) else { return Err("cannot read source".to_string()) }
+    if text.contains("\0") { return Err("unexpected NUL in source".to_string()) }
+    let lines = source.parse(text.as_str())?
+    let data = assemble(lines.as_slice(), windows)?
+    if fs.write_bytes(output, data.as_slice()).is_err() { return Err("cannot write " + output) }
+    Ok(())
+}
+
+fn main() -> i32 {
+    let args = env.args()
+    if args.len() != 3 {
+        eprintln("usage: kas input.S output.o|output.obj")
+        return 2
+    }
+    match run(args[1], args[2]) {
+        Ok(_) => 0
+        Err(message) => {
+            eprintln(args[1] + ":" + message.as_str())
+            1
+        }
+    }
+}

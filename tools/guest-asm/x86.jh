@@ -1,0 +1,375 @@
+// x86 AT&T forms used by the ABI boundaries. Mode and width are in bytes.
+import tinyasm.elf_link_input as le
+import source
+
+pub enum Kind { Relative, Call, Value }
+
+pub struct Reference {
+    pub kind: Kind
+    pub target: String
+    pub width: i64
+}
+
+fn reserve(inout out: Vec(u8), kind: Kind, target: str, width: i64) -> Option(Reference) {
+    out.resize(out.len() + width, 0)
+    Some(Reference { kind: kind, target: target.to_string(), width: width })
+}
+
+pub fn fits(n: i64, width: i64, signed: bool) -> bool {
+    if width == 8 { return true }
+    let sign = 1 << (width * 8 - 1)
+    n >= -sign && n < (if signed { sign } else { 2 * sign })
+}
+
+fn reg(name: str, width: i64, mode: i64) -> Result(i64, str) {
+    let names = match width {
+        1 => ["%al", "%cl", "%dl", "%bl", "%spl", "%bpl", "%sil", "%dil",
+            "%r8b", "%r9b", "%r10b", "%r11b", "%r12b", "%r13b", "%r14b", "%r15b"]
+        2 => ["%ax", "%cx", "%dx", "%bx", "%sp", "%bp", "%si", "%di",
+            "%r8w", "%r9w", "%r10w", "%r11w", "%r12w", "%r13w", "%r14w", "%r15w"]
+        4 => ["%eax", "%ecx", "%edx", "%ebx", "%esp", "%ebp", "%esi", "%edi",
+            "%r8d", "%r9d", "%r10d", "%r11d", "%r12d", "%r13d", "%r14d", "%r15d"]
+        8 => ["%rax", "%rcx", "%rdx", "%rbx", "%rsp", "%rbp", "%rsi", "%rdi",
+            "%r8", "%r9", "%r10", "%r11", "%r12", "%r13", "%r14", "%r15"]
+        _ => return Err("invalid register width")
+    }
+    for i, r in names {
+        if name == r && (mode == 8 || (width < 8 && i < 8 && (width > 1 || i < 4))) {
+            return Ok(i)
+        }
+    }
+    Err("invalid register or register width")
+}
+
+fn segment(name: str) -> i64 {
+    match name { "%es" => 0, "%cs" => 1, "%ss" => 2, "%ds" => 3, "%fs" => 4, "%gs" => 5, _ => -1 }
+}
+
+fn control(name: str) -> i64 {
+    match name { "%cr0" => 0, "%cr2" => 2, "%cr3" => 3, "%cr4" => 4, _ => -1 }
+}
+
+fn opcode(inout out: Vec(u8), code: i64) {
+    if code > 0xffff { out.push((code >> 16) as u8) }
+    if code > 0xff { out.push((code >> 8) as u8) }
+    out.push(code as u8)
+}
+
+fn prefix(
+    inout out: Vec(u8),
+    mode: i64,
+    width: i64,
+    field: i64,
+    base: i64,
+    index: i64,
+    byte_reg: bool
+) {
+    if (mode == 2 && width == 4) || (mode != 2 && width == 2) { out.push(0x66) }
+    var rex = 0x40
+    if width == 8 { rex |= 8 }
+    if field >= 8 { rex |= 4 }
+    if index >= 8 { rex |= 2 }
+    if base >= 8 { rex |= 1 }
+    if mode == 8 && (rex != 0x40 || byte_reg) { out.push(rex as u8) }
+}
+
+fn register_operand(s: str) -> bool { s.starts_with("%") && !s.contains(":") }
+
+// A register or displacement(base,index,scale). The only absolute forms
+// here are the real-mode trampoline and the per-CPU GS slots.
+fn modrm(
+    inout out: Vec(u8), mode: i64, width: i64, code: i64, field: i64, operand: str
+) -> Result(Option(Reference), str) {
+    let middle = (field & 7) << 3
+    if register_operand(operand) {
+        let r = reg(operand, width, mode)?
+        prefix(&out, mode, width, field, r, 0, width == 1 && (r >= 4 || field >= 4))
+        opcode(&out, code)
+        out.push((0xc0 | middle | (r & 7)) as u8)
+        return Ok(None)
+    }
+    if operand.starts_with("%gs:") || mode == 2 {
+        let gs = operand.starts_with("%gs:")
+        if gs != (mode == 8) { return Err("invalid absolute address") }
+        let addr = source.constant(operand.strip_prefix("%gs:").unwrap_or(operand))?
+        let size = if gs { 4 } else { 2 }
+        if !fits(addr, size, gs) { return Err("absolute address out of range") }
+        if gs { out.push(0x65) }
+        prefix(&out, mode, width, field, 0, 0, width == 1 && field >= 4)
+        opcode(&out, code)
+        out.push((middle | (if gs { 4 } else { 6 })) as u8)
+        if gs { out.push(0x25) }
+        le.append(&out, addr as u64, size)
+        return Ok(None)
+    }
+    let Some((disp, rest)) = operand.split_once("(") else { return Err("expected memory operand") }
+    let Some(address) = rest.strip_suffix(")") else { return Err("invalid memory operand") }
+    if address == "%rip" {
+        if mode != 8 || disp.is_empty() { return Err("expected symbol(%rip)") }
+        prefix(&out, mode, width, field, 0, 0, width == 1 && field >= 4)
+        opcode(&out, code)
+        out.push((middle | 5) as u8)
+        return Ok(reserve(&out, Kind.Relative, disp, 4))
+    }
+    let parts = address.split(",")
+    if parts.len() > 3 { return Err("too many address components") }
+    let base = reg(parts[0].trim(), mode, mode)?
+    var index = 4
+    if parts.len() >= 2 {
+        index = reg(parts[1].trim(), mode, mode)?
+        if index == 4 { return Err("stack pointer cannot be an index") }
+    }
+    let scale = if parts.len() < 3 { 0 } else {
+        match parts[2].trim() {
+            "1" => 0, "2" => 1, "4" => 2, "8" => 3, _ => return Err("invalid index scale")
+        }
+    }
+    let delta = if disp.is_empty() { 0 } else { source.constant(disp)? }
+    if !fits(delta, 4, mode == 8) { return Err("address displacement out of range") }
+    let size = if delta == 0 && base & 7 != 5 { 0 } else if fits(delta, 1, true) { 1 } else { 4 }
+    prefix(&out, mode, width, field, base, index, width == 1 && field >= 4)
+    opcode(&out, code)
+    let bits = match size { 0 => 0, 1 => 0x40, _ => 0x80 }
+    if parts.len() > 1 || base & 7 == 4 {
+        out.push((bits | middle | 4) as u8)
+        out.push(((scale << 6) | ((index & 7) << 3) | (base & 7)) as u8)
+    } else {
+        out.push((bits | middle | (base & 7)) as u8)
+    }
+    le.append(&out, delta as u64, size)
+    Ok(None)
+}
+
+fn fixed(op: str) -> i64 {
+    match op {
+        "cli" => 0xfa, "sti" => 0xfb, "cld" => 0xfc, "std" => 0xfd
+        "hlt" => 0xf4, "pause" => 0xf390, "mfence" => 0x0faef0, "fninit" => 0xdbe3
+        "int3" => 0xcc, "ud2" => 0x0f0b, "ret" => 0xc3, "pushfq" => 0x9c
+        "lretq" => 0x48cb, "iretq" => 0x48cf, "syscall" => 0x0f05, "sysretq" => 0x480f07
+        "cpuid" => 0x0fa2, "rdtsc" => 0x0f31, "rdmsr" => 0x0f32, "wrmsr" => 0x0f30
+        "swapgs" => 0x0f01f8
+        _ => -1
+    }
+}
+
+fn pair(args: str) -> Result((str, str), str) {
+    var depth = 0
+    for i, c in args {
+        if c == '(' { depth += 1 }
+        if c == ')' { depth -= 1 }
+        if c == ',' && depth == 0 {
+            let a = args[..i].trim_end()
+            let b = args[i + 1..].trim_start()
+            if a.is_empty() || b.is_empty() { break }
+            return Ok((a, b))
+        }
+    }
+    Err("expected two operands")
+}
+
+fn immediate(
+    inout out: Vec(u8), mode: i64, op: str, width: i64, raw: str, dst: str
+) -> Result(Option(Reference), str) {
+    if dst.ends_with("(%rip)") { return Err("unsupported immediate with RIP-relative address") }
+    if op == "mov" && width == 8 && raw.starts_with("(") && raw.ends_with(")") {
+        let _ = modrm(&out, mode, width, 0xc7, 0, dst)?
+        return Ok(reserve(&out, Kind.Value, raw[1..raw.len - 1], 4))
+    }
+    let n = source.constant(raw)?
+    var size = min(width, 4)
+    if op == "shl" || op == "shr" {
+        if n < 0 || n > 255 { return Err("shift count out of range") }
+        let code = if n == 1 { 0xd0 } else { 0xc0 }
+        let _ = modrm(
+            &out,
+            mode,
+            width,
+            code + (width != 1) as i64,
+            if op == "shl" { 4 } else { 5 },
+            dst
+        )?
+        if n != 1 { out.push(n as u8) }
+        return Ok(None)
+    }
+    if !fits(n, size, width == 8) { return Err("immediate out of range") }
+    if op == "mov" && register_operand(dst) && width < 8 {
+        let r = reg(dst, width, mode)?
+        prefix(&out, mode, width, 0, r, 0, width == 1 && r >= 4)
+        out.push(((if width == 1 { 0xb0 } else { 0xb8 }) + (r & 7)) as u8)
+    } else if op == "mov" || op == "test" {
+        let code = if op == "mov" { 0xc6 } else { 0xf6 }
+        let _ = modrm(&out, mode, width, code + (width != 1) as i64, 0, dst)?
+    } else {
+        let group = match op {
+            "add" => 0, "or" => 1, "and" => 4, "sub" => 5, "xor" => 6, "cmp" => 7
+            _ => return Err("unsupported immediate instruction")
+        }
+        if width > 1 && fits(n, 1, true) {
+            size = 1
+            let _ = modrm(&out, mode, width, 0x83, group, dst)?
+        } else if register_operand(dst) && reg(dst, width, mode)? == 0 {
+            prefix(&out, mode, width, 0, 0, 0, false)
+            out.push(((group << 3) + 4 + (width != 1) as i64) as u8)
+        } else {
+            let _ = modrm(&out, mode, width, 0x80 + (width != 1) as i64, group, dst)?
+        }
+    }
+    le.append(&out, n as u64, size)
+    Ok(None)
+}
+
+fn binary(
+    inout out: Vec(u8), mode: i64, name: str, src: str, dst: str
+) -> Result(Option(Reference), str) {
+    let width = match name[name.len - 1] {
+        'b' => 1, 'w' => 2, 'l' => 4, 'q' => 8, _ => return Err("unknown instruction or size")
+    }
+    if mode != 8 && width == 8 { return Err("expected 64-bit mode") }
+    let op = name[..name.len - 1]
+    if src.starts_with("$") { return immediate(&out, mode, op, width, src[1..], dst) }
+    if op == "in" || op == "out" {
+        let (port, acc) = if op == "in" { (src, dst) } else { (dst, src) }
+        if port != "%dx" || width == 8 || reg(acc, width, mode)? != 0 {
+            return Err("expected DX port and accumulator")
+        }
+        prefix(&out, mode, width, 0, 0, 0, false)
+        out.push((0xec + 2 * (op == "out") as i64 + (width != 1) as i64) as u8)
+        return Ok(None)
+    }
+    if op == "mov" && (segment(src) >= 0 || segment(dst) >= 0) {
+        let load = segment(dst) >= 0
+        let (seg, general) = if load { (segment(dst), src) } else { (segment(src), dst) }
+        if width != 2 || (load && seg == 1) { return Err("invalid segment register move") }
+        let r = reg(general, width, mode)?
+        prefix(&out, mode, if load { 0 } else { width }, 0, r, 0, false)
+        out.push(if load { 0x8e } else { 0x8c })
+        out.push((0xc0 | (seg << 3) | (r & 7)) as u8)
+        return Ok(None)
+    }
+    if op == "mov" && (control(src) >= 0 || control(dst) >= 0) {
+        let load = control(dst) >= 0
+        let (cr, general) = if load { (control(dst), src) } else { (control(src), dst) }
+        if width != max(mode, 4) { return Err("invalid control register width") }
+        let r = reg(general, width, mode)?
+        prefix(&out, mode, 0, 0, r, 0, false)
+        opcode(&out, if load { 0x0f22 } else { 0x0f20 })
+        out.push((0xc0 | (cr << 3) | (r & 7)) as u8)
+        return Ok(None)
+    }
+    if op == "movzw" && width == 4 {
+        let r = reg(dst, 4, mode)?
+        let s = reg(src, 2, mode)?
+        prefix(&out, mode, 4, r, s, 0, false)
+        opcode(&out, 0x0fb7)
+        out.push((0xc0 | ((r & 7) << 3) | (s & 7)) as u8)
+        return Ok(None)
+    }
+    if op == "lea" || (op == "mov" && !register_operand(src)) {
+        if op == "lea" && (width == 1 || register_operand(src)) { return Err("expected address") }
+        let code = if op == "lea" { 0x8d } else if width == 1 { 0x8a } else { 0x8b }
+        return modrm(&out, mode, width, code, reg(dst, width, mode)?, src)
+    }
+    let code = match op {
+        "mov" => 0x89, "test" => 0x85, "add" => 0x01, "or" => 0x09, "and" => 0x21
+        "sub" => 0x29, "xor" => 0x31, "cmp" => 0x39, "xchg" => 0x87, "cmpxchg" => 0x0fb1
+        _ => return Err("unsupported instruction")
+    }
+    modrm(&out, mode, width, code - (width == 1) as i64, reg(src, width, mode)?, dst)
+}
+
+pub fn encode(
+    inout out: Vec(u8), mode: i64, wide: bool, op: str, args: str
+) -> Result(Option(Reference), str) {
+    let code = fixed(op)
+    if code >= 0 {
+        if !args.is_empty() { return Err("unexpected operands") }
+        if mode != 8 && (op.ends_with("q") || op == "swapgs") { return Err("expected 64-bit mode") }
+        opcode(&out, code)
+        return Ok(None)
+    }
+    if op == "rep" {
+        opcode(&out, match args {
+            "movsb" => 0xf3a4, "stosb" => 0xf3aa, _ => return Err("unsupported repeat instruction")
+        })
+        return Ok(None)
+    }
+    if op == "lock" {
+        let (name, rest) = source.head(args)
+        let (a, b) = pair(rest)?
+        if name != "cmpxchgq" || register_operand(b) {
+            return Err("expected locked memory compare-exchange")
+        }
+        out.push(0xf0)
+        return binary(&out, mode, name, a, b)
+    }
+    if op == "ljmpl" {
+        if mode == 8 || !args.starts_with("*") || register_operand(args[1..]) {
+            return Err("expected far indirect jump through memory")
+        }
+        return modrm(&out, mode, 4, 0xff, 5, args[1..])
+    }
+    if op == "lgdtw" || op == "lgdt" || op == "lidt" {
+        if register_operand(args) || (op == "lgdtw") != (mode == 2) {
+            return Err("invalid descriptor table operand")
+        }
+        return modrm(&out, mode, 0, 0x0f01, if op == "lidt" { 3 } else { 2 }, args)
+    }
+    if op == "ltr" {
+        let r = reg(args, 2, mode)?
+        prefix(&out, mode, 0, 0, r, 0, false)
+        opcode(&out, 0x0f00)
+        out.push((0xd8 | (r & 7)) as u8)
+        return Ok(None)
+    }
+    if mode != 8 {
+        let (a, b) = pair(args)?
+        return binary(&out, mode, op, a, b)
+    }
+    if op == "pushq" || op == "popq" {
+        if op == "pushq" && args.starts_with("$") {
+            let n = source.constant(args[1..])?
+            if !fits(n, 4, true) { return Err("push immediate out of range") }
+            let short = fits(n, 1, true)
+            out.push(if short { 0x6a } else { 0x68 })
+            le.append(&out, n as u64, if short { 1 } else { 4 })
+        } else {
+            let r = reg(args, 8, mode)?
+            if r >= 8 { out.push(0x41) }
+            out.push(((if op == "pushq" { 0x50 } else { 0x58 }) + (r & 7)) as u8)
+        }
+        return Ok(None)
+    }
+    if op == "fxsave64" || op == "fxrstor64" {
+        if register_operand(args) { return Err("expected FPU state memory operand") }
+        return modrm(&out, mode, 8, 0x0fae, (op == "fxrstor64") as i64, args)
+    }
+    if op == "decl" || op == "decq" {
+        return modrm(&out, mode, if op == "decl" { 4 } else { 8 }, 0xff, 1, args)
+    }
+    if op == "rdrand" {
+        if !register_operand(args) { return Err("expected register") }
+        return modrm(&out, mode, 8, 0x0fc7, 6, args)
+    }
+    if op == "call" {
+        if args.starts_with("*") {
+            let r = reg(args[1..], 8, mode)?
+            prefix(&out, mode, 0, 0, r, 0, false)
+            out.push(0xff)
+            out.push((0xd0 | (r & 7)) as u8)
+            return Ok(None)
+        }
+        out.push(0xe8)
+        return Ok(reserve(&out, Kind.Call, args, 4))
+    }
+    if op.starts_with("j") {
+        let short = match op {
+            "jmp" => 0xeb, "jc" => 0x72, "jz" => 0x74, "jnz" => 0x75, "jbe" => 0x76, "ja" => 0x77
+            _ => return Err("unsupported branch")
+        }
+        let near = if op == "jmp" { 0xe9 } else { 0x0f80 | (short & 15) }
+        opcode(&out, if wide { near } else { short })
+        return Ok(reserve(&out, Kind.Relative, args, if wide { 4 } else { 1 }))
+    }
+    let (a, b) = pair(args)?
+    binary(&out, mode, op, a, b)
+}
