@@ -170,6 +170,19 @@ def read_files(fd, directory, extract):
     subprocess.run([TOOL, *command], stdin=fd, check=True)
 
 
+def refresh(path, medium):
+    # Partition events alone can leave an old whole-disk ISO label in udev.
+    # Rescan only after exclusive close, without a second desktop prompt.
+    try:
+        require(identify(path, False) == medium, 'USB changed after verification')
+        subprocess.run(['gdbus', 'call', '--system', '--dest', 'org.freedesktop.UDisks2',
+                        '--object-path', '/org/freedesktop/UDisks2/block_devices/' + medium.node.name,
+                        '--method', BLOCK + '.Rescan', "{'auth.no_user_interaction': <true>}"],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=True, timeout=15)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        print('USB verified. Reconnect the drive if Linux still shows an old label.', file=sys.stderr)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('device', type=Path, help='whole disk link under /dev/disk/by-id/usb-*')
@@ -206,6 +219,8 @@ def main():
                 if args.erase:
                     print('Replacing USB partitions and verifying the result. Keep the drive connected.', flush=True)
                 transfer(image.fileno(), fd, ranges, expected, args.erase, saved)
+    if args.erase:
+        refresh(args.device, medium)
 
 
 if __name__ == '__main__':

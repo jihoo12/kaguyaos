@@ -33,6 +33,17 @@ def main():
         refused(validate, {**drive, **invalid})
     for invalid in ['/dev/nvme0n1', '/dev/sda', '/dev/disk/by-id/nvme-a', '/tmp/usb-test']:
         refused(installer['identify'], Path(invalid))
+    refresh = installer['refresh']
+    medium = installer['Medium'](Path('/dev/sdz'), 44, 10, 2048, 'test')
+    with patch.dict(refresh.__globals__, identify=lambda *_: medium), patch('subprocess.run') as rescan:
+        refresh(Path('usb-test'), medium)
+        command = rescan.call_args.args[0]
+        if not any(arg.endswith('/sdz') for arg in command) or 'auth.no_user_interaction' not in command[-1]:
+            raise RuntimeError('Unexpected rescan target or flags')
+        rescan.reset_mock()
+        changed = installer['Medium'](medium.node, 44, 11, 2048, 'test')
+        refresh(Path('usb-test'), changed)
+        rescan.assert_not_called()
 
     image = installer['ROOT'] / 'target/usb-workspace/kaguya-usb.img'
     size = image.stat().st_size
