@@ -53,6 +53,25 @@ with tempfile.TemporaryDirectory() as directory:
     run('extract', image, 'legacy', saved)
     assert saved.read_bytes() == source.read_bytes()
 
+    # Early 1 GiB images advertised all physical clusters. The original
+    # 64-sector FAT remains the allocation limit, regardless of this field.
+    old = work / 'historical.img'
+    with old.open('xb') as stream:
+        stream.truncate(1 << 30)
+        stream.write(pack('<QH7I', LEGACY, 512, 8, 1, 64, 65, 16, 81, (2097152 - 81) // 8))
+        stream.seek(512)
+        stream.write(b'\xf8' + b'\xff' * (64 * 512 - 1))
+        stream.seek(81 * 512 - 32)
+        stream.write(pack('<22sHIB3x', b'welcome', 2, 6, 1))
+        stream.write(b'legacy')
+    original = header(old)
+    run('check', old)
+    run('check-large', old, fail=True)
+    run('extract', old, 'welcome', saved)
+    assert saved.read_bytes() == b'legacy'
+    run('insert', old, source, 'overflow', fail=True)
+    assert header(old) == original
+
     with image.open('r+b') as stream:
         stream.truncate(MINIMUM)
     run('format-large', image, 'invalid', fail=True)
