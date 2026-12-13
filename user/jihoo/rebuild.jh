@@ -1,0 +1,78 @@
+#![freestanding]
+
+import kaguya as os
+
+fn fail(message: str, code: i64) -> never {
+    os.write_fd(os.STDERR, "rebuild: ")
+    os.write_fd(os.STDERR, message)
+    os.write_fd(os.STDERR, "\n")
+    os.exit(code)
+}
+
+// A KEF can launch the compiler directly, including a compiler it just built.
+fn invoke(program: str, words: [str]) {
+    var bytes: [u8; 2048] = [0; 2048]
+    var used = 0
+    for word in words {
+        if word.len >= bytes.len - used { fail("too many argument bytes", 2) }
+        for byte in word { bytes[used] = byte; used += 1 }
+        used += 1
+    }
+    let args = unsafe { make_str(&bytes[0], used) }
+    let child = os.spawnv(program, args, [os.STDIN, os.STDOUT, os.STDERR])
+    if child < 0 {
+        os.report_path_error("rebuild", program, "could not start program")
+        os.exit(126)
+    }
+    let status = os.call(26, child, 0, 0, 0, 0)
+    if status != 0 {
+        os.report_path_error("rebuild", program, "build stopped")
+        os.exit(if status > 0 && status < 256 { status } else { 1 })
+    }
+}
+
+fn compiler() {
+    for (tool, output) in [("/jihoo", "/build/jihoo2"), ("/build/jihoo2", "/build/jihoo3")] {
+        os.print("Building ")
+        os.println(output)
+        invoke(tool, ["build", "--no-cache", "--freestanding", "--release", "/compiler/main.jh", "-o", output])
+    }
+    invoke("/build/jihoo3", ["build", "--freestanding", "/lib/compare.jh", "-o", "/build/compare"])
+    invoke("/build/compare", ["/build/jihoo2", "/build/jihoo3"])
+}
+
+fn userspace(tool: str) {
+    for (source, output) in [
+        ("/user/ls.jh", "/build/ls.kef"),
+        ("/user/cat.jh", "/build/cat.kef"),
+        ("/user/write.jh", "/build/write.kef"),
+        ("/user/rm.jh", "/build/rm.kef"),
+        ("/user/edit.jh", "/build/edit.kef"),
+        ("/user/ping.jh", "/build/ping.kef"),
+        ("/user/wget.jh", "/build/wget.kef"),
+        ("/user/init.jh", "/build/init.kef"),
+        ("/user/rebuild.jh", "/build/rebuild.kef")
+    ] {
+        os.print("Building ")
+        os.println(output)
+        invoke(tool, ["build", "--no-cache", "--target", "kaguya", source, "/lib/runtime.o", "-o", output])
+    }
+}
+
+export fn kaguya_main(args: *u8, count: i64) -> never {
+    let text = if count == 0 { "" } else { unsafe { make_str(args, count) } }
+    var end = 0
+    while end < text.len && text[end] != ' ' { end += 1 }
+    let job = text[0..end]
+    let path = os.trim_start(text[end..text.len])
+    if job != "user" && (job != "compiler" || path.len != 0) {
+        fail("usage: rebuild compiler | rebuild user [compiler]", 2)
+    }
+    let result = os.mkdir("/build")
+    if result != 0 && result != -18 { fail("cannot create /build", 1) }
+    if job == "compiler" { compiler() }
+    else { userspace(if path.len == 0 { "/jihoo" } else { path }) }
+    if os.fs_sync() != 0 { fail("cannot flush /build", 1) }
+    os.println("Build complete in /build")
+    os.exit(0)
+}

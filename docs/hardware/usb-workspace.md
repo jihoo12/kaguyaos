@@ -70,7 +70,7 @@ KAGUYA_JIHOO=selfhost ./tools/build-usb-workspace.sh
 python3 tools/usb-workspace-smoke.py --selfhost
 ```
 
-The test compares the files in the guest, checks the size and SHA-256 of each executable on the host, then verifies them again after a cold boot. Screenshots and logs are in `target/selfhost/smoke/`. Add `--kvm` when available.
+The test compares the files in the guest, checks the size and SHA-256 of each compiler executable on the host, then verifies them again after a cold boot. It also rebuilds the native KEFs, compares the installed offline programs and tries the rebuilt shell. The new `ping` and `wget` are in `/build`, but the USB kernel still has no networking. Screenshots and logs are in `target/selfhost/smoke/`. Add `--kvm` when available.
 
 For an interactive session, run the following command, choose **3** and enter the same build commands in the guest. The launcher gives the VM 1 GiB of RAM and keeps changes in `target/selfhost/session.img`, separate from the ordinary USB workspace. Leave off `--session` to discard changes on exit.
 

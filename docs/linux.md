@@ -54,7 +54,19 @@ On first boot the host creates `target/selfhost/nvme.img` with the seed compiler
 
 The default for this build is 1 GiB of guest RAM. With access to `/dev/kvm`, use `KAGUYA_JIHOO=selfhost KAGUYA_CPU=host ./run.sh -accel kvm` to speed up compilation. The default 256 MiB for an ordinary boot is too small for the compiler to rebuild itself.
 
-At the guest prompt, start in `/` and use fresh output names. The seed builds `jihoo2`, then `jihoo2` builds `jihoo3` from the same sources. Both commands disable the compiler cache.
+For a complete compiler and userspace rebuild, run the [native build tool](../user/jihoo/rebuild.jh).
+
+```text
+rebuild compiler
+rebuild user /build/jihoo3
+/build/ls.kef -1 /build
+/build/init.kef
+exit
+```
+
+The tool creates `/build`, replaces its own outputs there and synchronizes the disk on success. It leaves the original compiler, commands and boot shell available. The first step compares both compiler builds in the guest. The second compiles the eight native programs and the tool itself from `/user`. For a quick userspace rebuild with the installed compiler, use `rebuild user`.
+
+To do the compiler steps by hand, start in `/` and use fresh output names. The seed builds `jihoo2`, then `jihoo2` builds `jihoo3` from the same sources. Both commands disable the compiler cache.
 
 ```text
 jihoo build --no-cache --freestanding --release compiler/main.jh -o jihoo2
@@ -177,4 +189,4 @@ KAGUYA_JIHOO=selfhost ./user/insert.sh
 python3 tools/gpu-smoke.py --selfhost --shutdown
 ```
 
-Add `--kvm` for hardware acceleration or `--disk-image PATH` to test another prepared disk. The test needs an unused `/qa-selfhost` directory name. It builds both compilers there, checks that the comparison detects a different executable, resets the VM and verifies the original size, digest and greeting. The base image stays unchanged.
+Add `--kvm` for hardware acceleration or `--disk-image PATH` to test another prepared disk. Use a fresh install with an unused `/qa-selfhost` directory name. The test builds both compilers there, checks that the comparison detects a different executable, rebuilds the native programs and compares them with the installed KEFs. It starts the new shell, returns to the original, resets the VM and checks the compiler digest, greeting and rebuilt file viewer. The base image stays unchanged.

@@ -1,4 +1,4 @@
-"""Build the Jihoo compiler twice through the guest shell, then check the saved files."""
+"""Rebuild Jihoo and native programs through the guest shell and check persistence."""
 import re
 
 
@@ -23,6 +23,30 @@ def compare(command):
     return int(match[1]), match[2]
 
 
+def native_programs(command):
+    print('Building native programs with the guest-built compiler', flush=True)
+    output = command('rebuild user ./jihoo3', timeout=600)
+    names = ['ls', 'cat', 'write', 'rm', 'edit', 'ping', 'wget', 'init', 'rebuild']
+    if ('Build complete in /build' not in output or 'Task terminated with exit code 0' not in output or
+            re.findall(r'\[elf\] exit (\d+)', output) != ['0'] * len(names)):
+        raise RuntimeError(f'Guest failed to build its native programs. Prepare a fresh selfhost image.\n{output}')
+    listing = command('/build/ls.kef -1 /build')
+    if any(f'{name}.kef' not in listing.splitlines() for name in names):
+        raise RuntimeError(f'Rebuilt ls did not find all the KEFs\n{listing}')
+    # USB ships the offline set. Its new ping and wget stay in /build.
+    installed = command('ls -1 /').splitlines()
+    for name in names:
+        if name in ('ping', 'wget') and f'{name}.kef' not in installed:
+            continue
+        if 'Identical files' not in program(command, f'./compare /{name}.kef /build/{name}.kef'):
+            raise RuntimeError(f'Rebuilt {name} differs from the installed version')
+    shell = command('/build/init.kef')
+    if 'Nested shell.' not in shell or '[kef] loaded ' not in shell:
+        raise RuntimeError(f'Could not start the rebuilt shell\n{shell}')
+    if 'Task terminated with exit code 0' not in command('exit'):
+        raise RuntimeError('Could not return to the original shell')
+
+
 def build(command):
     command('mkdir /qa-selfhost')
     if '\n0\n' not in command('status'):
@@ -39,6 +63,7 @@ def build(command):
         raise RuntimeError('Guest comparison accepted different files')
     if '\nHello, kaguyaOS!\n' not in program(command, './hello kaguyaOS'):
         raise RuntimeError('The rebuilt compiler produced an invalid greeting')
+    native_programs(command)
     if 'Storage synchronized.' not in command('sync'):
         raise RuntimeError('Could not flush the guest-built compilers')
     print(f'Identical guest compilers ({proof[0]} bytes), SHA-256 {proof[1]}', flush=True)
@@ -53,5 +78,7 @@ def after_reboot(command, proof):
         raise RuntimeError('Could not start the saved compiler')
     if '\nHello, again!\n' not in program(command, './hello again'):
         raise RuntimeError('The compiled greeting did not survive reboot')
+    if 'export fn kaguya_main' not in command('/build/cat.kef /lib/native.jh'):
+        raise RuntimeError('Rebuilt native file viewer failed after reboot')
     command('cd /')
-    print('Rebuilt compiler, byte comparison and greeting passed after reboot', flush=True)
+    print('Rebuilt compiler, native KEFs, comparison and greeting passed after reboot', flush=True)

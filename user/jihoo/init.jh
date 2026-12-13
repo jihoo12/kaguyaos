@@ -105,6 +105,7 @@ fn help() {
         os.println("  run <file.jh> [args] Compile and run a Jihoo program")
         if installed("/lib/runtime.o") { os.println("  run --kef <file.jh> [args] Build and run a native KEF") }
     }
+    if installed("/rebuild.kef") { os.println("  rebuild compiler|user  Build Jihoo or native programs in /build") }
     os.println("  rm <file>         Delete a file")
     if installed("/ping.kef") { os.println("  ping <host>       Test network reachability") }
     if installed("/wget.kef") { os.println("  wget <url>        Download an http:// URL to stdout") }
@@ -237,6 +238,7 @@ fn resolve(stage: Stage) -> (str, i64) {
         "ping" => "/ping.kef"
         "wget" => "/wget.kef"
         "jihoo" => "/jihoo"
+        "rebuild" => "/rebuild.kef"
         "busybox" => "/busybox"
         _ => name
     }
@@ -884,7 +886,8 @@ export fn kaguya_main(args: *u8, count: i64) -> never {
             os.println("  Read 'cat welcome.txt' for examples. Ctrl-K toggles Korean in the editor.")
         } else { os.println("  NVMe storage. Use 'shutdown' when you are done.") }
         if installed("/edit.kef") { os.println("  Try 'edit notes.txt' to create a note. Ctrl-S saves, Ctrl-Q quits.") }
-        if installed("/jihoo") { os.println("  Try 'run lib/hello.jh' to compile and run the Jihoo example.") }
+        if installed("/rebuild.kef") { os.println("  Try 'rebuild user' to build the native programs in /build.") }
+        else if installed("/jihoo") { os.println("  Try 'run lib/hello.jh' to compile and run the Jihoo example.") }
         if installed("/busybox") { os.println("  BusyBox is installed. Try 'ls -1 | sort' or 'date -u'.") }
     } else {
         nested = true

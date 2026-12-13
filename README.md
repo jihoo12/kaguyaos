@@ -45,14 +45,14 @@ Type `shutdown` to power off. Use `./run.sh` for later boots. It rebuilds the ke
 Use a Jihoo checkout supporting `JIHOO_ELF_BASE` and `--target kaguya`. Run `KAGUYA_JIHOO=selfhost ./run.sh` for each boot. It gives QEMU 1 GiB of RAM and prepares the separate disk on first use. At the guest prompt, build Jihoo from source and use the resulting compiler to repeat the build.
 
 ```text
-jihoo build --no-cache --freestanding --release compiler/main.jh -o jihoo2
-./jihoo2 build --no-cache --freestanding --release compiler/main.jh -o jihoo3
-./jihoo3 --version
-./jihoo3 build --target kaguya user/cat.jh -o mycat.kef
-./mycat.kef lib/native.jh
+rebuild compiler
+rebuild user /build/jihoo3
+/build/cat.kef /lib/native.jh
+/build/init.kef
+exit
 ```
 
-The [guest guide](docs/linux.md#build-a-native-program) shows how to build and try a new shell, compare both compilers byte for byte and verify the saved files after reboot.
+`rebuild compiler` compares the two builds byte for byte. `rebuild user` builds all eight native programs and the build tool in `/build`. Try the new shell and type `exit` to return to the original. The [guest guide](docs/linux.md#rebuild-jihoo-inside-kaguyaos) shows the individual commands and how to verify the files after reboot.
 
 ## Work inside kaguyaOS
 

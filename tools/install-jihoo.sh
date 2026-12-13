@@ -57,5 +57,8 @@ if [[ "${KAGUYA_JIHOO:-}" == selfhost ]]; then
     for file in user/jihoo/*.jh user/jihoo/runtime.S; do
         "$tool" insert "$image" "$file" "/user/${file##*/}"
     done
+    JIHOO_PATH="$source_dir/lib" target/guest-jihoo/jihoo build --no-cache --target kaguya \
+        user/jihoo/rebuild.jh target/guest-jihoo/runtime.o -o target/guest-jihoo/rebuild.kef
+    "$tool" insert "$image" target/guest-jihoo/rebuild.kef /rebuild.kef
 fi
 echo "Installed the Jihoo compiler and library in $image"
