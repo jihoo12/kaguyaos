@@ -305,6 +305,21 @@ pub fn file_write(layout: Layout, file: *FileData, offset: u64, input: *u8, leng
         if reached > offset {
             *written = reached - offset
             file.size = maximum(size, reached) as u32
+        } else if status == -5 && reached > (size + 4095) / 4096 * 4096 {
+            // The disk filled while zeroing a hole, before any caller data.
+            // Detach the gap so the chain still matches the original size.
+            var last: u16 = 0
+            var gap: u16 = 0
+            let context = io as *u8
+            let found = walk_chain(layout, file.first, (size + 4095) / 4096, &last, &gap, context, read_sector)
+            if found != 0 { return found }
+            if last == 0 { file.first = 0 }
+            else {
+                let detached = write_link(layout, last, 0xffff, context, read_sector, write_sector)
+                if detached != 0 { return detached }
+            }
+            let released = free_chain(layout, gap, context, read_sector, write_sector)
+            if released != 0 { return released }
         }
         status
     }
