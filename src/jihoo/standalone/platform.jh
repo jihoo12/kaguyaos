@@ -1,4 +1,7 @@
 import std.uefi
+import uefi_image
+import usb_boot
+import polled_clock
 import heap
 import runtime
 import runtime_check
@@ -84,7 +87,10 @@ fn rsdp(table: *uefi.SystemTable) -> u64 {
 
 pub fn run(stage: u32) -> i32 {
     let cpu_test = stage > 0
-    runtime.serial(if stage == 6 { "kaguyaOS Jihoo UEFI entry\n" } else { "kaguyaOS jihoo-only diagnostic entry\n" })
+    let workspace = stage == 8
+    let polled = stage == 7 || workspace
+    let desktop = stage == 6 || workspace
+    runtime.serial(if desktop { "kaguyaOS Jihoo UEFI entry\n" } else { "kaguyaOS jihoo-only diagnostic entry\n" })
     let table = uefi.system_table()
     uefi.disable_watchdog()
     var guid = uefi.Guid { a: 0x9042a9de, b: 0x23dc, c: 0x4a38,
@@ -108,11 +114,17 @@ pub fn run(stage: u32) -> i32 {
             stride < width || format > 1 || required > 0x3fffffffffffffff ||
             required * 4 > framebuffer_size || framebuffer_size > 0xffffffffffffffff - framebuffer { return 3 }
         let acpi = rsdp(table)
-        if stage == 6 {
-            entropy.init()
-            linux_time.init()
-            smp.reserve(services)
+        var boot: Option([u8; 16]) = None
+        if workspace {
+            let path = uefi_image.path(uefi_image.device(uefi.image()))
+            boot = usb_boot.esp_guid(path, 4096)
+            if !polled_clock.init() {
+                uefi.output(table.con_out, "USB workspace clock calibration failed.\n")
+                return 3
+            }
         }
+        if desktop { entropy.init(); linux_time.init() }
+        if stage == 6 { smp.reserve(services) }
         var map_size: u64 = 262144
         var key: u64 = 0
         var descriptor_size: u64 = 0
@@ -132,7 +144,10 @@ pub fn run(stage: u32) -> i32 {
         if descriptor_size < 40 || map_size % descriptor_size != 0 { panic("invalid memory map") }
         heap.jihoo_heap_init(&HEAP[0] as u64, size_of([u64; HEAP_WORDS]) as u64)
         runtime.init_console(framebuffer as *u32, stride as u64, width as u64, height as u64, format)
-        runtime.output(if stage == 6 { "kaguyaOS - jihoo NVMe boot\n" } else if cpu_test { "kaguyaOS - CPU TEST (storage writes disabled)\n" } else { "kaguyaOS - HARDWARE TEST (storage writes disabled)\n" })
+        if workspace { runtime.output("kaguyaOS - USB workspace (internal storage disabled)\n") }
+        else if stage == 6 { runtime.output("kaguyaOS - jihoo NVMe boot\n") }
+        else if cpu_test { runtime.output("kaguyaOS - CPU TEST (storage writes disabled)\n") }
+        else { runtime.output("kaguyaOS - HARDWARE TEST (storage writes disabled)\n") }
         println("UEFI ExitBootServices: OK")
         println("GOP: " + width.to_string().as_str() + " x " + height.to_string().as_str())
         println("Memory map: " + (map_size / descriptor_size).to_string().as_str() + " entries")
@@ -144,21 +159,22 @@ pub fn run(stage: u32) -> i32 {
         runtime.output("jihoo shared ownership and interrupt-safe guards passed\n")
         if cpu_test {
             cpu.init()
-            if stage == 6 { frame.reserve(address_space.LOW_START, address_space.LOW_END) }
+            if desktop { frame.reserve(address_space.LOW_START, address_space.LOW_END) }
             memory.init(map as *u8, map_size, descriptor_size, framebuffer, framebuffer_size)
-            if stage == 6 { runtime.init_display(framebuffer, stride as u64, width as u64, height as u64, format) }
-            if stage >= 5 { usb.init(jihoo_xhci_index()) }
-            if stage == 7 { cpu.check_polled() } else { cpu.check() }
-            if stage == 6 { network.init() }
-            if stage == 6 { storage.init_nvme() }
-            else if stage >= 3 {
-                storage.init_ram()
+            if desktop { runtime.init_display(framebuffer, stride as u64, width as u64, height as u64, format) }
+            if stage >= 5 { usb.init(jihoo_xhci_index(), workspace && boot.is_some()) }
+            if polled { cpu.check_polled() } else { cpu.check() }
+            if stage == 6 {
+                network.init()
+                storage.init_nvme()
+            } else if stage >= 3 && (!workspace || !storage.init_usb(boot)) {
+                storage.init_ram(workspace)
                 storage.check()
             }
-            if stage >= 4 { executable.init(stage != 6) }
+            if stage >= 4 { executable.init(storage.temporary()) }
             if stage == 6 { smp.prepare(acpi) }
-            if stage >= 2 && stage != 7 { ring3.check() }
-            if stage >= 5 { scheduler.shell(stage == 7) }
+            if stage >= 2 && !polled { ring3.check() }
+            if stage >= 5 { scheduler.shell(polled) }
             if stage == 4 { scheduler.check() }
         }
         runtime.output("PCI/NVMe/USB/network/GPU drivers: NOT STARTED\n")

@@ -84,6 +84,7 @@ pub fn dispatch(id: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> u64 {
         var byte: u8 = 0
         return if usb.available(&byte, 1) == 0 { 0 } else { byte as u64 }
     }
+    if id == 11 && storage.on_usb() { return (-2 as i64) as u64 }
     if id == 11 { return unsafe { match (*storage.volume()).lock().deref_mut().format() { Ok(()) => 0, Err(error) => error as u64 } } }
     if id == 18 { loop { network.poll(); task.schedule(); unsafe { jihoo_wait_interrupt() } } }
     if id == 21 || id == 22 {
@@ -103,9 +104,9 @@ pub fn dispatch(id: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> u64 {
     }
     if id == 7 {
         smp.shutdown()
+        storage.shutdown()
         usb.shutdown()
         network.shutdown()
-        storage.shutdown()
         runtime.output("Shutdown: requesting UEFI power off\n")
         uefi.reset(2, 0)
     }
@@ -265,9 +266,9 @@ pub fn shell(polled: bool) -> never {
         if polled { task.polled() }
         task.init()
         task.enter_idle()
-        if !storage.temporary() { smp.start() }
+        if !polled && !storage.temporary() { smp.start() }
         let files = file_table.FileTable.with_console((*storage.volume()).clone())
-        let mode = if storage.temporary() { "ram" } else { "nvme" }
+        let mode = if storage.temporary() { "ram" } else if storage.on_usb() { "usb" } else { "nvme" }
         if spawn("init.kef", mode, files) == 0xffffffffffffffff { panic("shell load failed") }
         loop {
             usb.poll()

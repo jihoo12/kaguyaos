@@ -7,11 +7,20 @@ import memory
 import runtime
 import shared
 import nvme
+import usb
+import usb_volume
+import usb_cache
+import usb_fs_check
 
 const RAM_BASE: u64 = 0xffffb00000000000
 static RAM: ramdisk.RamDisk = zeroed(ramdisk.RamDisk)
 static VOLUME: *shared.Shared(kernel_sync.Spinlock(filesystem.Volume)) = null
 static TEMPORARY: bool = false
+static USB: bool = false
+static PARTITION: usb_volume.Partition = zeroed(usb_volume.Partition)
+static CACHE: usb_cache.Cache = zeroed(usb_cache.Cache)
+
+pub fn on_usb() -> bool { unsafe { USB } }
 
 pub fn temporary() -> bool { unsafe { TEMPORARY } }
 
@@ -30,17 +39,54 @@ pub fn init_nvme() {
     runtime.output("NVMe filesystem: existing volume mounted; no automatic formatting\n")
 }
 
-pub fn flush() -> bool { temporary() || nvme.flush() }
+fn usb_read(context: *u8, lba: u64, count: u32, output: *u8) -> i32 { usb.transfer(false, lba, count, output) }
+fn usb_write(context: *u8, lba: u64, count: u32, input: *u8) -> i32 { usb.transfer(true, lba, count, input) }
+
+pub fn init_usb(boot: Option([u8; 16])) -> bool {
+    let Some(guid) = boot else { runtime.output("USB: no direct GPT boot path\n"); return false }
+    let disk = fat.DataIo { context: null, read: usb_read, write: usb_write, clusters: 0 }
+    let Some(partition) = usb_volume.open(disk, usb.sectors(), &guid[0]) else {
+        runtime.output("USB: no matching, valid KAGUYA partition on boot drive\n")
+        return false
+    }
+    unsafe {
+        PARTITION = partition
+        let io = usb_cache.attach(&CACHE, usb_volume.io(&PARTITION))
+        match usb_fs_check.verify(io) {
+            Ok(()) => {}
+            Err(reason) => { runtime.output("USB: " + reason + "\n"); return false }
+        }
+        let volume = filesystem.Volume.new(io)
+        let Ok(info) = volume.stat("/init.kef") else { runtime.output("USB: missing shell\n"); return false }
+        if info.2 || info.1 == 0 { runtime.output("USB: invalid shell\n"); return false }
+        let pointer = mem.alloc(shared.Shared(kernel_sync.Spinlock(filesystem.Volume)), 1)
+        write(pointer, shared.Shared.new(kernel_sync.Spinlock.new(volume)))
+        VOLUME = pointer
+        USB = true
+    }
+    runtime.output("USB: mounted boot drive KAGUYA partition at LBA " + partition.first.to_string().as_str() + "\n")
+    true
+}
+
+pub fn flush() -> bool {
+    if on_usb() { return usb.flush() }
+    temporary() || nvme.flush()
+}
 
 pub fn shutdown() {
     if temporary() { return }
+    if on_usb() {
+        if flush() { runtime.output("USB: cache synchronized before shutdown\n") }
+        else { runtime.output("USB: flush failed. Recent changes may be lost.\n") }
+        return
+    }
     if !flush() { runtime.output("NVMe flush failed before shutdown\n") }
     nvme.shutdown()
 }
 
 pub fn volume() -> *shared.Shared(kernel_sync.Spinlock(filesystem.Volume)) { unsafe { VOLUME } }
 
-pub fn init_ram() {
+pub fn init_ram(fallback: bool) {
     // All kernel top-level slots must exist before the first process is made.
     for i in 0..(ramdisk.RAM_BYTES / 4096) as i64 {
         if memory.map_fresh(RAM_BASE + i as u64 * 4096, 0x8000000000000002) == 0 { panic("RAM disk mapping OOM") }
@@ -58,7 +104,8 @@ pub fn init_ram() {
         let welcome = "kaguyaOS diskless shell\nChanges disappear on reboot.\n"
         guard.deref_mut().create("welcome.txt", welcome.ptr, welcome.len as u64).unwrap()
     }
-    runtime.output("RAM filesystem: new temporary 8 MiB volume initialized; no disk devices accessed\n")
+    if fallback { runtime.output("USB: using temporary 8 MiB RAM filesystem. USB files were left unchanged.\n") }
+    else { runtime.output("RAM filesystem: new temporary 8 MiB volume initialized; no disk devices accessed\n") }
 }
 
 pub fn check() {

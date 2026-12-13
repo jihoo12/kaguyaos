@@ -825,8 +825,11 @@ export fn kaguya_main(args: *u8, count: i64) -> never {
     if mode == "ram" {
         os.println("  Temporary RAM disk. Files disappear on reboot.")
         os.println("  Try 'cat welcome.txt' or 'ls' to get started.")
-    } else if mode == "nvme" {
-        os.println("  NVMe storage. Use 'shutdown' when you are done.")
+    } else if mode == "nvme" || mode == "usb" {
+        if mode == "usb" {
+            os.println("  USB workspace. Files persist on this drive. Internal storage is off.")
+            os.println("  Use 'shutdown' before unplugging. Read 'cat welcome.txt' for examples.")
+        } else { os.println("  NVMe storage. Use 'shutdown' when you are done.") }
         if installed("/edit.kef") { os.println("  Try 'edit notes.txt' to create a note. Ctrl-S saves, Ctrl-Q quits.") }
         if installed("/jihoo") { os.println("  Try 'run lib/hello.jh' to compile and run the Jihoo example.") }
         if installed("/busybox") { os.println("  BusyBox is installed. Try 'ls -1 | sort' or 'date -u'.") }

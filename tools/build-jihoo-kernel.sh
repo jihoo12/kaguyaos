@@ -11,7 +11,8 @@ case "$mode" in
     shell) entry=shell ;;
     nvme-shell) entry=nvme_shell ;;
     hardware-shell) entry=hardware_shell ;;
-    *) echo 'Build mode must be hardware-test, cpu-test, ring3-test, filesystem-test, scheduler-test, shell, hardware-shell or nvme-shell' >&2; exit 2 ;;
+    usb-workspace) entry=usb_workspace ;;
+    *) echo 'Build mode must be hardware-test, cpu-test, ring3-test, filesystem-test, scheduler-test, shell, hardware-shell, usb-workspace or nvme-shell' >&2; exit 2 ;;
 esac
 source tools/jihoo-env.sh
 net=none
@@ -30,7 +31,7 @@ fi
 output="$PWD/target/jihoo-kernel/$mode"
 mkdir -p "$output/esp/EFI/BOOT"
 compiler="${CC:-clang}"
-if [[ "$mode" == shell || "$mode" == nvme-shell || "$mode" == hardware-shell ]]; then
+if [[ "$mode" == shell || "$mode" == nvme-shell || "$mode" == hardware-shell || "$mode" == usb-workspace ]]; then
     JIHOO_BIN="$JIHOO_BIN" KAGUYA_USER_OUTPUT="$output/user" bash user/build-jihoo.sh verify init ls cat write rm ping wget edit
 elif [[ "$mode" == ring3-test || "$mode" == filesystem-test || "$mode" == scheduler-test ]]; then
     JIHOO_BIN="$JIHOO_BIN" KAGUYA_USER_OUTPUT="$output/user" bash user/build-jihoo.sh verify
@@ -62,6 +63,8 @@ jihoo_probe_size:
 probe_start:
 ''' + data + 'probe_end:\n')
 names = ['init', 'ls', 'cat', 'write', 'rm', 'ping', 'wget'] if sys.argv[2] == 'shell' else (['init', 'ls', 'cat', 'write', 'rm'] if sys.argv[2] == 'hardware-shell' else [])
+if sys.argv[2] == 'usb-workspace':
+    names = ['init', 'ls', 'cat', 'write', 'rm', 'edit']
 with (output / 'probe.S').open('a') as source:
     source.write(f'.text\n.globl jihoo_xhci_index\njihoo_xhci_index:\n    movq ${xhci_index}, %rax\n    ret\n')
     source.write('''

@@ -10,10 +10,31 @@ static ENABLED: bool = false
 
 export fn kaguya_xhci_log(bytes: *u8, length: u64) { unsafe { runtime.output(make_str(bytes, length as i64)) } }
 
-pub fn init(index: u64) {
-    xhci.init(index)
+pub fn init(index: u64, workspace: bool) {
+    if workspace { xhci.init_storage(index) } else { xhci.init(index) }
     unsafe { ENABLED = true }
     println("USB: controller #" + index.to_string().as_str() + ": " + xhci.keyboard_count().to_string().as_str() + " boot keyboard(s) ready")
+}
+
+pub fn sectors() -> u64 { xhci.storage_sectors() }
+
+// BOT commands and keyboard polling consume the same controller event ring.
+pub fn transfer(writing: bool, lba: u64, count: u32, bytes: *u8) -> i32 {
+    unsafe {
+        let flags = sync.jihoo_lock_acquire(&LOCK)
+        let status = xhci.storage_transfer(writing, lba, count, bytes)
+        sync.jihoo_lock_release(&LOCK, flags & 0x200 != 0)
+        status
+    }
+}
+
+pub fn flush() -> bool {
+    unsafe {
+        let flags = sync.jihoo_lock_acquire(&LOCK)
+        let done = xhci.storage_flush()
+        sync.jihoo_lock_release(&LOCK, flags & 0x200 != 0)
+        done
+    }
 }
 
 pub fn available(output: *u8, length: u64) -> u64 {

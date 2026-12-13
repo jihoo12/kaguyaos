@@ -71,11 +71,23 @@ static CURRENT: [u64; 64] = [NONE; 64]
 static HANDOFF: [u64; 64] = [0; 64]
 static RETIRED: [u64; 64] = [0; 64]
 static USER_FLAGS: u64 = 0x202
+static POLLED_CLOCK: *u8 = null
+
+pub fn use_polled_clock(source: fnptr() -> u64) {
+    if ready() { panic("scheduler already initialized") }
+    unsafe { POLLED_CLOCK = source as *u8 }
+}
 
 pub fn polled() { if ready() { panic("scheduler already initialized") }; unsafe { USER_FLAGS = 2 } }
 
 pub fn ready() -> bool { unsafe { atomic_load(&READY) } }
-pub fn clock() -> u64 { unsafe { atomic_load(&TICKS) } }
+pub fn clock() -> u64 {
+    unsafe {
+        if POLLED_CLOCK == null { return atomic_load(&TICKS) }
+        let ticks = POLLED_CLOCK as fnptr() -> u64
+        ticks()
+    }
+}
 pub fn switches() -> u64 { unsafe { atomic_load(&SWITCHES) } }
 pub fn cpu_switches(index: u64) -> u64 { unsafe { if index < 64 { atomic_load(&CPU_SWITCHES[index as i64]) } else { 0 } } }
 

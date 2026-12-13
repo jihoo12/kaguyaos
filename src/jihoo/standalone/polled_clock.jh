@@ -1,0 +1,31 @@
+import std.uefi
+import task
+
+extern fn jihoo_read_tsc() -> u64
+
+static START: u64 = 0
+static PERIOD: u64 = 0
+
+fn ticks() -> u64 {
+    unsafe { (jihoo_read_tsc() -% START) / PERIOD }
+}
+
+// Calibrate the boot CPU against firmware while Boot Services still exist.
+// The USB workspace never starts the PIT or enables external interrupts.
+pub fn init() -> bool {
+    unsafe {
+        var best: u64 = 0xffffffffffffffff
+        for _ in 0..3 {
+            let before = jihoo_read_tsc()
+            if uefi.boot_services().stall(10000) != 0 { return false }
+            let after = jihoo_read_tsc()
+            if after <= before { return false }
+            best = min(best, after - before)
+        }
+        if best == 0 { return false }
+        PERIOD = best
+        START = jihoo_read_tsc()
+        task.use_polled_clock(ticks)
+    }
+    true
+}
