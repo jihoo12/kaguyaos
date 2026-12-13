@@ -1,0 +1,101 @@
+import std.env
+import std.os
+import fat
+import usb_volume
+
+extern fn pread(fd: i32, buffer: *u8, count: u64, offset: i64) -> i64
+extern fn lseek(fd: i32, offset: i64, origin: i32) -> i64
+
+struct Disk {
+    fd: i32
+    sectors: u64
+    reads: i64
+    fail: i64
+    writes: i64
+    lba: u64
+    count: u32
+}
+
+fn read_blocks(context: *u8, lba: u64, count: u32, output: *u8) -> i32 {
+    unsafe {
+        let disk = context as *Disk
+        assert(lba < disk.sectors && count as u64 <= disk.sectors - lba, "read outside disk")
+        disk.reads += 1
+        disk.lba = lba
+        disk.count = count
+        if disk.reads == disk.fail { return -42 }
+        let bytes = count as u64 * 512
+        if pread(disk.fd, output, bytes, (lba * 512) as i64) != bytes as i64 { return -4 }
+    }
+    0
+}
+
+// Record attempted writes. The image descriptor itself is read-only.
+fn write_blocks(context: *u8, lba: u64, count: u32, input: *u8) -> i32 {
+    unsafe {
+        let disk = context as *Disk
+        disk.writes += 1
+        disk.lba = lba
+        disk.count = count
+    }
+    -43
+}
+
+fn main() {
+    let args = env.args()
+    let file = os.File.open_with(args[1], 0, 0).unwrap()
+    let bytes = unsafe { lseek(file.fd(), 0, 2) }
+    assert(bytes > 0, "empty test fixture")
+    let sectors = bytes as u64 / 512
+    var disk = Disk { fd: file.fd(), sectors, reads: 0, fail: 0, writes: 0, lba: 0, count: 0 }
+    let raw = fat.DataIo { context: &disk as *u8, read: read_blocks, write: write_blocks, clusters: 0 }
+    let boot: [u8; 16] = [0x33, 0x22, 0x11, 0, 0x55, 0x44, 0x77, 0x66,
+                          0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]
+    let found = usb_volume.open(raw, sectors, &boot[0])
+    assert(disk.writes == 0, "probe wrote to disk")
+    if args[2] == "reject" {
+        assert(found.is_none(), "accepted invalid layout")
+        return
+    }
+    var partition = found.unwrap()
+    let first: u64 = 133120
+    let length: u64 = if args[2] == "small" { 131072 } else { 262144 }
+    assert(partition.first == first && partition.sectors == length, "partition extent")
+    let reads = disk.reads
+    for n in 1..reads + 1 {
+        disk.reads = 0
+        disk.fail = n
+        assert(usb_volume.open(raw, sectors, &boot[0]).is_none(), "ignored probe failure")
+    }
+    disk.fail = 0
+    let zero: [u8; 16] = [0; 16]
+    assert(usb_volume.open(raw, sectors, null).is_none(), "missing boot identity")
+    assert(usb_volume.open(raw, sectors, &zero[0]).is_none(), "zero boot identity")
+    let missing = unsafe { zeroed(fat.DataIo) }
+    assert(usb_volume.open(missing, sectors, &boot[0]).is_none(), "missing disk")
+    for size in [0 as u64, 1, 34, 131072, 0xffffffffffffffff] {
+        assert(usb_volume.open(raw, size, &boot[0]).is_none(), "invalid disk size")
+    }
+    assert(disk.writes == 0, "failed probe attempted repair")
+    let io = unsafe { usb_volume.io(&partition) }
+    assert(io.clusters == (if args[2] == "small" { 16373 } else { 16382 }), "cluster limit")
+    let limit = 81 + io.clusters as u64 * 8
+    var block: [u8; 4096] = [0; 4096]
+    unsafe {
+        assert(io.read(io.context, 0, 1, &block[0]) == 0 && disk.lba == first, "relative boot sector")
+        assert(io.read(io.context, limit - 8, 8, &block[0]) == 0, "last cluster")
+        assert(disk.lba == first + limit - 8 && disk.count == 8, "read translation")
+        assert(io.write(io.context, limit - 8, 8, &block[0]) == -43, "write failure propagation")
+        assert(disk.lba == first + limit - 8 && disk.count == 8 && disk.writes == 1, "write translation")
+        disk.fail = disk.reads + 1
+        assert(io.read(io.context, 1, 1, &block[0]) == -42, "read failure propagation")
+        let before = disk.reads
+        for (lba, count) in [(limit, 1 as u32), (limit - 1, 2), (0, 0), (0, 0xffffffff),
+                             (length, 1), (0xffffffffffffffff, 1), (0xfffffffffffffffe, 8)] {
+            assert(io.write(io.context, lba, count, &block[0]) == -2, "invalid write")
+            assert(io.read(io.context, lba, count, &block[0]) == -2, "invalid read")
+        }
+        assert(io.write(io.context, 0, 1, null) == -2 && io.read(io.context, 0, 1, null) == -2, "null block")
+        assert(disk.reads == before && disk.writes == 1, "invalid request reached disk")
+    }
+}
