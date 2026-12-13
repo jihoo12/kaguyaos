@@ -5,6 +5,8 @@ pkgs.mkShell {
     qemu
     OVMF
     python3
+    mtools
+    util-linux
     binutils
     llvmPackages_21.clang
     llvmPackages_21.lld

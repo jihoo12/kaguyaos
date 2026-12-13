@@ -1,0 +1,20 @@
+Welcome to your kaguyaOS USB workspace.
+
+Files live on the KAGUYA partition. The internal drive and network are off.
+Leave the USB drive connected until the computer powers off.
+
+  cd work
+  ls
+  edit notes.txt
+  cat notes.txt
+
+Ctrl-S saves, Ctrl-Q exits the editor. Use ASCII text up to 16 KiB.
+If the Jihoo compiler is installed, try these in the work directory.
+
+  edit main.jh
+  run main.jh Jihoo
+  jihoo build --freestanding main.jh -o hello
+  ./hello Jihoo > greeting
+  cat greeting
+
+Use help for commands and shutdown when you are done.
