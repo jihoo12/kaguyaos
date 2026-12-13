@@ -2,7 +2,7 @@
 
 kaguyaOS is an experimental x86_64 UEFI operating system written in [Jihoo 2](https://github.com/jihoo-language/jihoo2). Boot it in QEMU to edit source files, compile Jihoo programs and keep your work on a virtual NVMe disk.
 
-The separate [USB workspace](docs/hardware/usb-workspace.md) boots from a removable drive. It includes firmware diagnostics, a temporary keyboard test shell and a persistent offline environment for programming and notes. You can test the complete image in QEMU before installing it.
+The separate [USB workspace](docs/hardware/usb-workspace.md) boots from a removable drive. It includes firmware diagnostics, a temporary keyboard test shell and a persistent offline environment for programming and notes. To try it on Linux in the development shell, run `./tools/build-usb-workspace.sh`, then `python3 tools/usb_vm.py --session` and choose **3**. The VM keeps changes in its own image. [한국어 USB 사용 안내](docs/hardware/usb-quickstart.ko.md)
 
 The kernel, shell, editor and drivers use Jihoo. A [Linux compatibility layer](docs/linux.md) lets the same shell run selected static Linux programs, including the Jihoo compiler and BusyBox. Native and Linux programs can share files and pipes. The long-term goal is to replace more of the external tools with native Jihoo programs.
 

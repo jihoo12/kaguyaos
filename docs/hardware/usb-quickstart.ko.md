@@ -14,6 +14,8 @@ python3 tools/usb_vm.py --session --kvm
 
 ## 부팅 장치 선택
 
+Fedora에서 USB와 키보드를 연결한 채 프로젝트 디렉터리에서 `python3 tools/usb-ports.py`를 실행하면 연결 위치를 확인할 수 있습니다. `Workspace 3  PASS on xHCI #0`은 기본 설정에서 연결 조건이 맞는다는 뜻입니다. 디스크 내용과 실제 부팅 여부는 확인하지 않습니다. 무선 마우스 수신기도 키보드로 표시될 수 있습니다.
+
 1. 작업을 저장하고 컴퓨터를 종료합니다. USB와 유선 키보드를 허브 없이 같은 USB 컨트롤러에 연결합니다. 첫 부팅 때는 다른 USB 저장 장치와 무선 마우스 수신기를 분리하면 키보드를 구별하기 쉽습니다.
 2. 컴퓨터를 켜고 일회성 부팅 메뉴에서 USB의 UEFI 항목을 선택합니다. ASUS TUF GAMING B650-E WIFI에서는 시작할 때 [Del 또는 F2로 UEFI에 들어가고](https://dlcdnets.asus.com/pub/ASUS/mb/SocketAM5/TUF_GAMING_B650-E_WIFI/E22583_TUF_GAMING_B650-E_WIFI_UM_WEB.pdf#page=28) [F8로 Boot Menu를 열 수 있습니다](https://www.asus.com/kr/support/faq/1013017/). 기본 부팅 순서는 그대로 두세요.
 3. [kaguyaOS 메뉴](../screenshots/usb-menu.png)가 나타나면 아래 순서로 확인합니다. 부팅할 때마다 같은 USB를 다시 선택하세요.
@@ -56,6 +58,13 @@ shutdown
 - 이 환경은 내장 디스크, 네트워크, 보조 CPU를 사용하지 않습니다. USB 데이터 영역의 전체 용량은 약 64MiB이며 파일과 디렉터리를 합해 256개까지 저장합니다. 나머지 미할당 공간에 파티션을 추가하면 현재 커널이 저장을 거부합니다.
 
 ## Fedora에서 메모 꺼내기
+
+위의 가상 머신에서 작업했다면 `shutdown`으로 종료하고 아래 명령을 실행하세요. 저장한 세션 파일에서 메모를 꺼냅니다.
+
+```sh
+target/jihoo-tools/kef-tool list-usb target/usb-workspace/session.img work
+target/jihoo-tools/kef-tool extract-usb target/usb-workspace/session.img work/notes.txt vm-notes.txt
+```
 
 kaguyaOS를 종료한 뒤 Fedora로 돌아와 USB를 연결합니다. 파일 관리자가 USB를 자동으로 열었다면 먼저 마운트를 해제하세요. 프로젝트 디렉터리에서 `ls -l /dev/disk/by-id/usb-*`로 해당 USB를 찾아 아래 경로를 바꿉니다. `-part1`이나 `-part2`가 붙지 않은 전체 장치 링크를 사용합니다.
 

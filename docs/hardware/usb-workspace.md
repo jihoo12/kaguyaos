@@ -8,6 +8,8 @@ The workspace is an experimental offline environment for notes and Jihoo develop
 
 Use one direct USB 2.0 mass storage drive and a boot-protocol USB keyboard. Connect both to root ports of the same xHCI controller before starting the machine. Disconnect other USB storage devices. The temporary shell stops at the first boot keyboard, so use the wired keyboard alone for that test if a wireless receiver also advertises a keyboard. The workspace accepts input from multiple boot keyboards on the selected controller.
 
+From Linux, run `python3 tools/usb-ports.py` to check the currently connected devices. Optionally add a whole USB disk link to check a specific drive, or `--controller 1` if you built for that controller. The tool checks active interfaces in sysfs without opening a disk. A pass only describes the port layout visible to Linux. Firmware boot, keyboard input and files on the drive still need testing.
+
 | Key | What happens | How to exit |
 | --- | --- | --- |
 | Enter or 1 | The [firmware diagnostic](README.md#1-check-the-firmware-handoff) reports GOP and memory information and stops before driver initialization. | Reset or power off at `HARDWARE TEST READY`. |
@@ -44,6 +46,7 @@ Set up [Jihoo 2 and the build tools](../tools.md#build-environment). The image b
 ```sh
 ./tools/build-usb-workspace.sh
 python3 tools/test-usb-install.py
+python3 tools/test-usb-ports.py
 python3 tools/usb-menu/smoke.py
 python3 tools/usb-workspace-smoke.py
 ```
@@ -80,7 +83,7 @@ python3 tools/usb-workspace-smoke.py --image target/usb-readback.img --output ta
 
 The installer requires a writable removable USB disk with 512-byte sectors. It checks the kernel device number, disk sequence and capacity again after exclusive open. If direct access is unavailable, it requests [UDisks OpenDevice](https://storaged.org/udisks/docs/gdbus-org.freedesktop.UDisks2.Block.html) through Python's PyGObject bindings and the desktop authentication agent. The optional readback destination must be new. It contains the verified installed regions from the USB, with a sparse gap. Use `--verify` to compare a freshly installed disk to its exact image. Editing files or rebuilding generates differences. Reinstalling destroys saved work.
 
-## Update the workspace kernel on a matching drive
+## Update the kernel on a matching drive
 
 Keep the verified installation readback as your baseline. This maintenance operation requires an exact match for the GPTs, boot area and both partitions, including all files in KAGUYA. Any edits since installation will stop the update before it writes. Keep the drive unmounted and the old image available. A power failure during a FAT update can leave the workspace unable to boot.
 
@@ -100,6 +103,8 @@ Use the updated SHA256 printed by the preview command. It covers the installed r
 python3 tools/install-usb.py "$drive" --image target/usb-readback.img --update-workspace-efi "$kernel" \
     --expect-updated-sha256 REPLACE_WITH_PREVIEW_HASH --readback target/usb-updated.img
 ```
+
+To update the temporary shell in the same operation, run `./tools/build-hardware-shell.sh` first. Include `--update-shell-efi target/hardware-shell/esp/EFI/BOOT/BOOTX64.EFI` in **both** installer commands. Test that combined preview and use its hash. This also updates `EFI/KAGUYA/SHELL.EFI`. It leaves the menu and diagnostic untouched.
 
 ## Storage and recovery
 
