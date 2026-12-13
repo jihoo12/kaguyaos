@@ -1,0 +1,251 @@
+#![uefi]
+import std.uefi
+import uefi_image
+import fat
+import filesystem
+import usb_fs_check
+
+const SEED = "\\EFI\\KAGUYA\\SEED.EFI"
+const GUEST = "/build/os.efi"
+const FILE_LIMIT: u64 = 32 * 1024 * 1024
+const IMAGE_LIMIT = 64 * 1024 * 1024
+
+// Prefixes of EFI_BLOCK_IO_MEDIA and EFI_BLOCK_IO_PROTOCOL. Only ReadBlocks
+// is available to this menu. The kernel initializes its own driver later.
+struct Media {
+    id: u32
+    removable: bool
+    present: bool
+    partition: bool
+    read_only: bool
+    write_caching: bool
+    block_size: u32
+    io_align: u32
+    last: u64
+}
+
+struct BlockIo {
+    revision: u64
+    media: *Media
+    reset: *u8
+    read: fnptr(*BlockIo, u32, u64, u64, *u8) -> uefi.Status
+}
+
+struct Disk {
+    block: *BlockIo
+    media_id: u32
+    sectors: u64
+    page: *u8
+}
+
+fn read_blocks(context: *u8, lba: u64, count: u32, output: *u8) -> i32 {
+    unsafe {
+        let disk = context as *Disk
+        if output == null || count == 0 || count > 8 || lba >= disk.sectors ||
+            count as u64 > disk.sectors - lba { return -2 }
+        let bytes = count as u64 * 512
+        let block = disk.block
+        if block.read(block, disk.media_id, lba, bytes, disk.page) != 0 { return -3 }
+        mem_copy(output, disk.page, bytes as i64)
+    }
+    0
+}
+
+fn read_only(context: *u8, lba: u64, count: u32, input: *u8) -> i32 { -3 }
+
+fn word(data: [u8], at: i64) -> i64 {
+    data[at] as i64 | (data[at + 1] as i64 << 8)
+}
+
+fn dword(data: [u8], at: i64) -> i64 {
+    word(data, at) | (word(data, at + 2) << 16)
+}
+
+// Accept a whole namespace only. A partition has an additional media node.
+fn namespace(handle: uefi.Handle) -> i64 {
+    let path = uefi_image.path(handle)
+    if path == null { return 0 }
+    unsafe {
+        var pos = 0
+        while pos + 4 <= 4096 {
+            let size = path[pos + 2] as i64 | (path[pos + 3] as i64 << 8)
+            if size < 4 || pos + size > 4096 || path[pos] == 0x7f || path[pos] == 4 { break }
+            if path[pos] == 3 && path[pos + 1] == 0x17 {
+                if size != 16 || pos + 20 > 4096 { break }
+                let node = make_slice(path + pos, 20)
+                if word(node, 16) != 0xff7f || word(node, 18) != 4 { break }
+                return dword(node, 4)
+            }
+            pos += size
+        }
+    }
+    0
+}
+
+fn nvme() -> Result(*BlockIo, str) {
+    var guid = uefi.Guid { a: 0x964e5b21, b: 0x6459, c: 0x11d2,
+        d: [0x8e, 0x39, 0, 0xa0, 0xc9, 0x69, 0x72, 0x3b] }
+    unsafe {
+        let services = uefi.boot_services()
+        let locate = services.locate_handle_buffer as fnptr(u32, *uefi.Guid, *u8, *u64, **uefi.Handle) -> uefi.Status
+        var count: u64 = 0
+        var handles: *uefi.Handle = null
+        if locate(2, &guid, null, &count, &handles) != 0 || handles == null { return Err("No block devices.") }
+        var found: uefi.Handle = null
+        var id = 0
+        for i in 0..count as i64 {
+            let ns = namespace(handles[i])
+            if ns == 0 { continue }
+            if found != null {
+                services.free_pool(handles as *u8)
+                return Err("More than one NVMe namespace.")
+            }
+            found = handles[i]
+            id = ns
+        }
+        services.free_pool(handles as *u8)
+        if found == null { return Err("No NVMe namespace.") }
+        // The QEMU kernel uses namespace 1.
+        if id != 1 { return Err("Expected NVMe namespace 1.") }
+        let block = uefi_image.protocol(found, guid) as *BlockIo
+        if block == null || block.media == null || block.read as u64 == 0 { return Err("No NVMe Block I/O.") }
+        let media = block.media
+        if !media.present || media.partition || media.block_size != 512 || media.io_align > 4096 ||
+            (media.io_align > 1 && media.io_align & (media.io_align - 1) != 0) {
+            return Err("Unsupported NVMe media.")
+        }
+        Ok(block)
+    }
+}
+
+// Bound the file and the mapped image before asking firmware to load it.
+// Accept only x86-64 PE32+ applications with an entry in executable file data.
+fn application(data: [u8]) -> bool {
+    if data.len < 64 || word(data, 0) != 0x5a4d { return false }
+    let pe = dword(data, 60)
+    if pe < 64 || pe + 24 > data.len || dword(data, pe) != 0x4550 || word(data, pe + 4) != 0x8664 { return false }
+    let count = word(data, pe + 6)
+    let optional = pe + 24
+    let table = optional + word(data, pe + 20)
+    if count == 0 || count > 96 || table < optional + 112 || table + count * 40 > data.len ||
+        word(data, optional) != 0x20b || word(data, optional + 68) != 10 ||
+        optional + 112 + dword(data, optional + 108) * 8 > table { return false }
+    let entry = dword(data, optional + 16)
+    let alignment = dword(data, optional + 32)
+    let image = dword(data, optional + 56)
+    let headers = dword(data, optional + 60)
+    if alignment == 0 || alignment > image || alignment & (alignment - 1) != 0 ||
+        image > IMAGE_LIMIT || image % alignment != 0 || headers < table + count * 40 ||
+        headers > data.len || headers >= image { return false }
+    var executable = false
+    var end = headers
+    for i in 0..count {
+        let section = table + i * 40
+        let size = dword(data, section + 8)
+        let rva = dword(data, section + 12)
+        let length = dword(data, section + 16)
+        let offset = dword(data, section + 20)
+        if rva < end || rva % alignment != 0 || rva + size > image ||
+            (length > 0 && (offset < headers || offset + length > data.len)) {
+            return false
+        }
+        end = rva + size
+        if entry >= rva && entry < end && entry < rva + length &&
+            dword(data, section + 36) & 0x20000000 != 0 { executable = true }
+    }
+    executable
+}
+
+fn load_guest(sink io: fat.DataIo, sink sectors: u64) -> Result(uefi.Handle, str) {
+    let Ok(volume) = unsafe { filesystem.Volume.mount_disk(io, sectors) } else { return Err("Invalid KAGFATLG volume.") }
+    if !volume.large() { return Err("Expected a KAGFATLG volume.") }
+    if usb_fs_check.verify_large(io).is_err() { return Err("Invalid KAGFATLG metadata.") }
+    let Ok((_, size)) = volume.lookup(GUEST) else { return Err("Missing /build/os.efi.") }
+    if size == 0 || size > FILE_LIMIT { return Err("Invalid /build/os.efi size.") }
+    unsafe {
+        let services = uefi.boot_services()
+        var bytes: *u8 = null
+        if services.allocate_pool(uefi.LOADER_DATA, size, &bytes) != 0 { return Err("Not enough memory for /build/os.efi.") }
+        let read = volume.read_into(GUEST, bytes, size)
+        let result = match read {
+            Ok(n) if n == size && application(make_slice(bytes, n as i64)) => uefi_image.load_buffer(bytes, n)
+            _ => Err(uefi.LOAD_ERROR)
+        }
+        services.free_pool(bytes)
+        match result {
+            Ok(child) => Ok(child)
+            Err(_) => Err("Cannot load /build/os.efi as an x86-64 UEFI application.")
+        }
+    }
+}
+
+fn guest() -> Result(uefi.Handle, str) {
+    let block = nvme()?
+    let layout = fat.Layout.Large
+    let sectors = layout.data_start() + layout.max_clusters() * 8
+    unsafe {
+        if block.media.last < sectors - 1 { return Err("NVMe disk is too small for KAGFATLG.") }
+        let services = uefi.boot_services()
+        var page: u64 = 0
+        if services.allocate_pages(0, uefi.LOADER_DATA, 1, &page) != 0 { return Err("No memory for Block I/O.") }
+        var disk = Disk { block, media_id: block.media.id, sectors, page: page as *u8 }
+        let io = fat.DataIo { context: &disk as *u8, read: read_blocks, write: read_only,
+                              clusters: layout.max_clusters() as u32 }
+        let result = load_guest(io, sectors)
+        services.free_pages(page, 1)
+        result
+    }
+}
+
+fn show_menu(out: *uefi.TextOutput) {
+    unsafe {
+        out.set_attribute(out, 7)
+        out.clear_screen(out)
+        out.set_attribute(out, 11)
+        println("\n  kaguyaOS    QEMU development menu\n")
+        out.set_attribute(out, 15)
+        println("  1   Seed kernel on the boot volume    [Enter]")
+        println("  2   Guest kernel on NVMe    /build/os.efi\n")
+        out.set_attribute(out, 7)
+        println("  Choose 1 or 2. Press Esc to return to firmware.")
+    }
+}
+
+fn main() -> i32 {
+    let table = uefi.system_table()
+    let out = unsafe { table.con_out }
+    if unsafe { table.con_in == null || out == null } { return 3 }
+    uefi.disable_watchdog()
+    show_menu(out)
+    loop {
+        let key = uefi.read_key()
+        if key.scan_code == 0x17 || key.unicode_char == 27 {
+            println("\n  Returning to firmware.")
+            return 0
+        }
+        let status = match key.unicode_char {
+            13 | '1' => {
+                println("\n  Loading " + SEED)
+                uefi_image.launch(SEED)
+            }
+            '2' => match guest() {
+                Ok(child) => {
+                    println("\n  Loading /build/os.efi from NVMe")
+                    uefi_image.start(child)
+                }
+                Err(message) => {
+                    show_menu(out)
+                    println("\n  " + message)
+                    continue
+                }
+            }
+            _ => continue
+        }
+        show_menu(out)
+        if key.unicode_char != '2' && status == uefi.NOT_FOUND {
+            println("\n  Missing " + SEED)
+        } else {
+            println("\n  Kernel returned UEFI status " + (status & !uefi.ERROR).to_string().as_str())
+        }
+    }
+}
