@@ -4,7 +4,7 @@ kaguyaOS is an experimental x86_64 UEFI operating system written in [Jihoo 2](ht
 
 The separate [USB workspace](docs/hardware/usb-workspace.md) boots from a removable drive. It includes firmware diagnostics, a temporary keyboard test shell and a persistent offline environment for programming and notes. To try it on Linux in the development shell, run `./tools/build-usb-workspace.sh`, then `python3 tools/usb_vm.py --session` and choose **3**. The VM keeps changes in its own image. [한국어 USB 사용 안내](docs/hardware/usb-quickstart.ko.md)
 
-The kernel, shell, editor and drivers use Jihoo. A [Linux compatibility layer](docs/linux.md) lets the same shell run selected static Linux programs, including the Jihoo compiler and BusyBox. Native and Linux programs can share files and pipes. The long-term goal is to replace more of the external tools with native Jihoo programs.
+The kernel, shell, editor and drivers use Jihoo. A [Linux compatibility layer](docs/linux.md) lets the same shell run selected static Linux programs, including the Jihoo compiler and BusyBox. Native and Linux programs can share files and pipes. In the [system development image](docs/selfhosting.md), kaguyaOS can rebuild its compiler, assembler, native programs and EFI kernel, then boot the result.
 
 ![kaguyaOS running the Jihoo compiler, a compiled greeting and a BusyBox pipeline in QEMU](docs/screenshots/shell.png)
 
@@ -34,11 +34,25 @@ Type `shutdown` to power off. Use `./run.sh` for later boots. It rebuilds the ke
 | `./build_insert_run.sh` | Eight native KEFs including the shell, editor, file utilities, ping and wget |
 | `KAGUYA_JIHOO=1 ./build_insert_run.sh` | Native programs plus the compiler, library, KEF runtime and examples from the local checkouts |
 | `KAGUYA_JIHOO=selfhost ./run.sh` | A separate `target/selfhost/nvme.img` with native programs, their sources, compiler sources, library and examples |
+| `KAGUYA_JIHOO=system ./run.sh` | A separate `target/system/nvme.img` with the full build sources and a choice of seed or guest kernel |
 | `KAGUYA_JIHOO=1 KAGUYA_BUSYBOX=/path/to/busybox ./build_insert_run.sh` | Native programs, the compiler, library, example and a static x86_64 Linux BusyBox supplied by you |
 
 `KAGUYA_JIHOO` and `KAGUYA_BUSYBOX` work independently. To use another compiler checkout, set `JIHOO_SOURCE`. The scripts never download BusyBox. See [host tools and QEMU settings](docs/tools.md) for a manual setup, separate build steps and disk image commands.
 
-**Disk safety.** The installer creates a sparse 1 GiB `nvme.img` if missing. It refuses unrecognized images. Stop QEMU before changing the image from the host. Use `./run.sh -snapshot` to discard guest writes when the VM exits. The custom [KAGFAT16 layout](docs/tools.md#disk-image-tool) currently provides about 64 MiB of data space and 256 entries across all directories. Keep backups of important files.
+**Disk safety.** The installer creates a sparse 1 GiB `nvme.img` if missing. It refuses unrecognized images. Stop QEMU before changing the image from the host. Use `-snapshot` to discard guest writes when the VM exits. The standard [KAGFAT16 layout](docs/tools.md#disk-image-tool) provides about 64 MiB of data space and 256 entries across all directories. The system profile has about 255 MiB and 1,024 entries. Keep backups of important files.
+
+## Rebuild and boot the whole system
+
+Use a matching Jihoo 2 checkout with KEF and mixed COFF linking support. From the development shell, run `KAGUYA_JIHOO=system ./run.sh`. Choose **1** for the seed kernel and type the following at the guest prompt.
+
+```text
+rebuild all
+reboot
+```
+
+Wait for `Build complete in /build` before rebooting. Choose **2** for the new EFI kernel and shell. The shell prefers the new programs in `/build`. Choose **1** on a later boot to return to the originals. Once prepared, `./run.sh --prepared-system` starts QEMU without rebuilding anything on the host.
+
+See [self-hosting](docs/selfhosting.md) for faster KVM boots, individual build steps, recovery and the test that edits the kernel and builds it again after reboot. [한국어 빠른 시작](docs/selfhosting.ko.md)
 
 ## Build the compiler inside kaguyaOS
 

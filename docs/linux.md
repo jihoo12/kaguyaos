@@ -43,6 +43,8 @@ Use `exit` to return from the nested shell. The boot shell stays active until sh
 
 ## Rebuild Jihoo inside kaguyaOS
 
+For a complete system rebuild including the kernel and a boot menu, follow the [system image guide](selfhosting.md). The smaller profile below works on both virtual NVMe and the USB workspace.
+
 Start in the [development shell](../README.md#build-and-run) with a Jihoo checkout whose built-in linker supports `JIHOO_ELF_BASE`. Use the same checkout for the host compiler and the guest sources. Leave `KAGUYA_DISK_IMAGE` unset to keep this work separate from other projects.
 
 ```sh

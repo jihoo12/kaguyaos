@@ -10,6 +10,8 @@ The public artifact is `target/kaguya/os.efi`; `esp/EFI/BOOT/BOOTX64.EFI` is the
 
 `standalone/platform.jh` owns the firmware handoff and initialization. Its normal path connects owned collections, memory/page tables, per-CPU interrupt/syscall entry, ACPI/APIC/SMP, task queues, file tables, NVMe/KAGFAT16, xHCI keyboard input, display/virtio-gpu and E1000/IPv4/UDP/DNS/TCP. Jogak selects the `net_link` and `scanout` modules from [drivers](../../drivers/). Isolated boot modes select the offline network link and GOP unconditionally.
 
+The [system development profile](../../docs/selfhosting.md) builds `standalone/system_shell.jh` inside the guest. It uses the same NVMe boot path and tries `/build/init.kef` on a large development volume. The seed entry `standalone/nvme_shell.jh` always starts the original shell. `fat_check.jh` checks the metadata of USB workspaces and large development volumes before use.
+
 `task.jh` uses stable boxed task records, per-CPU queues and an assembly handoff acknowledgement. A task cannot run elsewhere before its outgoing stack pointer is saved. Waiters observe termination after the retired stack and address-space reference are reclaimed. Shared/weak owners protect descriptor and socket lifetimes; locks disable interrupts. New kernel top-level mappings are established before creating user address spaces.
 
 The kernel `std.sys` adapter selects the Jihoo heap and console after ExitBootServices. Its unsupported host-style file and process interfaces return ENOSYS. The kernel and native KEFs use `-mno-red-zone -mgeneral-regs-only`. Task switches preserve x87/SSE state and user FS/GS bases.

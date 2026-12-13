@@ -34,6 +34,10 @@ Required: Jihoo 2 (`JIHOO_BIN`, `../jihoo2/out/dev-jihoo` or PATH), Clang, LLVM 
 
 # Rebuild the kernel and boot the existing programs on the disk
 ./run.sh
+
+# Prepare a separate system development image and boot its EFI menu
+./tools/prepare-system.sh
+./run.sh --prepared-system
 ```
 
 ## Testing
@@ -46,6 +50,8 @@ python3 tools/gpu-smoke.py --backend gop --output /tmp/kaguya-gop-smoke
 ```
 
 These boot disposable QEMU snapshots, exercise shell input and capture screenshots/serial logs.
+See [system self-hosting](docs/selfhosting.md) for the isolated NVMe image and
+`python3 tools/gpu-smoke.py --system --shutdown` for the guest kernel rebuild and reboot test.
 See [the Linux compatibility checks](docs/linux.md#verify-in-snapshots) for the guest compiler, BusyBox, editor and ABI tests. For a manual check, follow these steps.
 
 1. Run `./build_insert_run.sh`
@@ -100,13 +106,13 @@ Never restore automatic formatting of unrecognized disks during boot.
 | Memory | `heap.jh`, `frame.jh`, `paging.jh`, `space.jh`, `standalone/memory.jh` | Kernel heap/frame pool and owned per-process page tables |
 | CPUs | `acpi.jh`, `standalone/{cpu,processor,smp}.jh`, `standalone/ap.S` | GDT/TSS/IDT, GS state, LAPIC/IOAPIC, AP startup |
 | Tasks | `task.jh`, `standalone/task.S` | Per-CPU queues, cooperative/preemptive scheduling, retirement acknowledgement |
-| Syscalls | `standalone/{ring3,scheduler,linux}.jh`, `standalone/entry.S` | Native IDs 0..51 and a separate Linux syscall table |
+| Syscalls | `standalone/{ring3,scheduler,linux}.jh`, `standalone/entry.S` | Native IDs 0..55 and a separate Linux syscall table |
 | Programs | `standalone/executable.jh`, `kef.jh`, `elf_header.jh`, `elf.jh` | Native KEFs and static x86_64 Linux ELF loading |
 | Drivers | `pci.jh`, `nvme.jh`, `xhci.jh`, `drivers/net/`, `drivers/display/` | PCI devices and DMA |
 | Network | `net_{base,wire,udp,dns,tcp}.jh` | IRQ receive, IPv4, ICMP, UDP/DNS and client TCP |
 | Files | `filesystem.jh`, `fat.jh`, `file_table.jh`, `pipe_owner.jh` | KAGFAT16, descriptor/shared ownership, blocking pipes |
 | Console | `console.jh`, `font/basic.jh`, `display.jh` | GOP/virtio desktop and text |
-| Userspace | `user/jihoo/` | Eight native programs, syscall wrappers, `runtime.S` |
+| Userspace | `user/jihoo/` | Eight default native programs, optional `rebuild`, syscall wrappers, `runtime.S` |
 | Host tools | `tools/kef-tool/main.jh`, `tools/jogak/main.jh` | Jihoo image manipulation and driver selection |
 
 ## Common Tasks
