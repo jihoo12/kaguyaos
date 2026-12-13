@@ -23,4 +23,6 @@ The separate hardware shell embeds the Jihoo shell and four file utilities in a 
 python3 tools/gpu-smoke.py --hardware-shell --shell-io --shutdown
 ```
 
+The [USB workspace](../../docs/hardware/usb-workspace.md) includes the editor, a persistent `work` directory and an optional compiler. Check the active medium and free space with `df`, then use `sync` and `shutdown` before disconnecting. In `edit`, Ctrl-K switches between English and Korean two-set input. The editor accepts ASCII and modern Hangul text up to 16 KiB. Use ASCII filenames.
+
 See the [root README](../../README.md) for normal NVMe/network checks and physical-hardware limitations, and the [migration history](../../docs/jihoo-full-port.md) for the compiler fixes used during the port.

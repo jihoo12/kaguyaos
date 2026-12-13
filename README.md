@@ -2,6 +2,8 @@
 
 kaguyaOS is an experimental x86_64 UEFI operating system written in [Jihoo 2](https://github.com/jihoo-language/jihoo2). Boot it in QEMU to edit source files, compile Jihoo programs and keep your work on a virtual NVMe disk.
 
+The separate [USB workspace](docs/hardware/usb-workspace.md) boots from a removable drive. It includes firmware diagnostics, a temporary keyboard test shell and a persistent offline environment for programming and notes. You can test the complete image in QEMU before installing it.
+
 The kernel, shell, editor and drivers use Jihoo. A [Linux compatibility layer](docs/linux.md) lets the same shell run selected static Linux programs, including the Jihoo compiler and BusyBox. Native and Linux programs can share files and pipes. The long-term goal is to replace more of the external tools with native Jihoo programs.
 
 ![kaguyaOS running the Jihoo compiler, a compiled greeting and a BusyBox pipeline in QEMU](docs/screenshots/shell.png)
@@ -46,7 +48,7 @@ cat /lib/hello.jh > main.jh
 edit main.jh
 ```
 
-Change the greeting, press **Ctrl-S** to save and **Ctrl-Q** to quit. The editor handles ASCII files up to 16 KiB. Use `run` for a temporary build or `jihoo build` to keep the executable.
+Change the greeting, press **Ctrl-S** to save and **Ctrl-Q** to quit. **Ctrl-K** switches between English and a Korean two-set keyboard in the editor. It accepts ASCII and modern Hangul in UTF-8 files up to 16 KiB. Use `run` for a temporary build or `jihoo build` to keep the executable.
 
 ```text
 run main.jh Jihoo
@@ -71,8 +73,8 @@ The shell supports quoted arguments, up to eight pipeline stages, and `<`, `>` a
 ## Features
 
 - **Kernel** — UEFI handoff, per-process page tables, ring 3, a preemptive SMP scheduler, blocking pipes and shared-address-space native threads. Assembly handles CPU entry, context switches and syscall boundaries.
-- **Storage and input** — NVMe, KAGFAT16 directories, staged whole-file replacement and an xHCI boot-protocol USB keyboard.
-- **Display** — A software desktop and terminal with VirtIO GPU 2D output and UEFI GOP fallback.
+- **Storage and input** — NVMe or USB mass storage in separate images, KAGFAT16 directories, staged whole-file replacement, `df`, `sync` and an xHCI boot-protocol USB keyboard.
+- **Display** — A software desktop and terminal with VirtIO GPU 2D output, UEFI GOP fallback, 2× scaling at 1440p and 2160p, and Hangul text.
 - **Networking** — Intel E1000, IPv4, ICMP, DNS A records, UDP and client TCP. Native `wget` supports streaming HTTP and redirects. HTTPS is unavailable.
 - **Linux programs** — Selected single-threaded static x86_64 ELF binaries and self-relocating static PIEs. Dynamic libraries, `fork`, `execve` and graphical Linux applications remain unsupported. See the [compatibility table](docs/linux.md#compatibility-boundaries).
 
@@ -102,7 +104,7 @@ Use `--backend gop` to exercise the firmware display. The [guest development tes
 
 ## Physical hardware milestones
 
-Use the [isolated hardware images](docs/hardware/README.md) for hardware bring-up. Start with the firmware diagnostic, then try the diskless shell with its temporary 8 MiB RAM filesystem. Both leave physical storage untouched. The Jihoo images have been tested in QEMU. Physical NVMe, GPU, networking and SMP still need verification.
+Start with the [firmware diagnostic and diskless shell](docs/hardware/README.md). Both leave storage untouched. The third [USB workspace](docs/hardware/usb-workspace.md) can write files to its own KAGUYA partition. Internal storage, networking and secondary CPUs stay off. These builds have been tested in QEMU. Booting them on a physical computer still needs verification.
 
 ## Source map
 

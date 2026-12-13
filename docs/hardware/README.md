@@ -1,6 +1,6 @@
 # Hardware bring-up
 
-The [normal QEMU build](../../README.md#build-and-run) starts NVMe, networking and multiple CPUs. The two images here limit which parts of the machine kaguyaOS can touch. Both have been tested in QEMU. Physical validation of the Jihoo builds is still pending.
+The [normal QEMU build](../../README.md#build-and-run) starts NVMe, networking and multiple CPUs. The following images limit which parts of the machine kaguyaOS can touch. All three have been tested in QEMU. Physical boot validation of the Jihoo builds is still pending.
 
 ## 1. Check the firmware handoff
 
@@ -30,6 +30,10 @@ This image is `target/hardware-shell/esp/EFI/BOOT/BOOTX64.EFI`. It sets up CPU t
 Connect a boot-protocol USB keyboard directly before boot. The shell polls one xHCI controller with external interrupts disabled, which can keep one CPU busy. To select controller 1, run `KAGUYA_XHCI_INDEX=1 ./tools/build-hardware-shell.sh`. Enumeration stops at the first usable keyboard. Hubs, hotplug, NKRO-only keyboards and endpoint recovery are unsupported.
 
 For either milestone, copy the selected EFI file to `EFI/BOOT/BOOTX64.EFI` on a prepared FAT32 UEFI USB drive. The firmware must allow an unsigned image. The build scripts leave physical USB drives untouched.
+
+## 3. Work from USB
+
+The [USB workspace guide](usb-workspace.md) covers building, testing, installing and extracting files. Its UEFI menu can also launch the two isolated images above from the same drive. Only option 3 enables the USB storage driver. Choose it after checking the diagnostic and keyboard. Keep the flash drive connected through `shutdown`.
 
 ## September 2026 hardware photos
 

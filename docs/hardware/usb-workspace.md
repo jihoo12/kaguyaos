@@ -1,0 +1,98 @@
+# kaguyaOS USB workspace
+
+The workspace is an experimental offline environment for notes and Jihoo development. A single USB drive holds a UEFI menu, three EFI applications, native tools and your files. The firmware must allow unsigned x86_64 EFI applications. Boot through the one-time UEFI menu. No firmware entry or internal disk installation is required.
+
+## First boot
+
+Use one direct USB 2.0 mass storage drive and a boot-protocol USB keyboard. Connect both to root ports of the same xHCI controller before starting the machine. Disconnect other USB storage devices. If a wireless receiver also advertises a keyboard, use the wired keyboard alone for the first test.
+
+| Key | What happens | How to exit |
+| --- | --- | --- |
+| Enter or 1 | The [firmware diagnostic](README.md#1-check-the-firmware-handoff) reports GOP and memory information and stops before driver initialization. | Reset or power off at `HARDWARE TEST READY`. |
+| 2 | The [diskless shell](README.md#2-try-the-diskless-shell) tests keyboard input in a temporary 8 MiB filesystem. Try `ls` and `cat welcome.txt`. | Type `shutdown`. |
+| 3 | The workspace tries to mount the boot drive's KAGUYA partition and starts a ring-3 shell. | Type `sync`, check the response and type `shutdown`. Leave the drive connected until power-off. |
+| Esc | Return to the firmware. | Choose another boot option. |
+
+Start with options 1 and 2. In option 3, check for **USB workspace** and run `df`. The first word should be `usb`. If it is `ram`, the session is temporary and files disappear on shutdown.
+
+## Use the workspace
+
+```text
+df
+cat welcome.txt
+cd work
+edit notes.txt
+cat notes.txt
+run main.jh Jihoo
+jihoo build --freestanding main.jh -o hello
+./hello Jihoo > greeting
+cat greeting
+sync
+shutdown
+```
+
+The editor starts in English. Press **Ctrl-K** for Korean two-set input. Typing `gksrmf` produces 한글. Press Ctrl-K again to return to English. Ctrl-S saves and Ctrl-Q quits. The editor supports ASCII, modern Hangul syllables and compatibility jamo in UTF-8, up to 16 KiB per file. Use ASCII names. The shell command line uses the US layout. After a cold boot, try `cat work/notes.txt` and `work/hello again`.
+
+The compiler and optional BusyBox run using the [static Linux ELF compatibility layer](../linux.md). Try `ls -1 | sort` with BusyBox. The USB profile has no networking, NVMe driver initialization, timer interrupts or secondary CPUs. The scheduler polls the USB controller and reads a calibrated timestamp counter. One core can stay busy. A program that never yields can monopolize the CPU. Ctrl-C during a blocking terminal read or sleep can still interrupt a Linux program. Use trusted programs and keep copies of important work.
+
+## Build and test without a device
+
+Set up [Jihoo 2 and the build tools](../tools.md#build-environment). The image builder also needs mtools and util-linux including `sfdisk`. The default sparse image is 256 MiB and works in QEMU.
+
+```sh
+./tools/build-usb-workspace.sh
+python3 tools/test-usb-install.py
+python3 tools/usb-menu/smoke.py
+python3 tools/usb-workspace-smoke.py
+```
+
+The image is `target/usb-workspace/kaguya-usb.img`. Each build replaces this file with a fresh one. The default build includes the compiler and library from `../jihoo2` and `work/main.jh`. Set `KAGUYA_JIHOO=0` to omit them, or `KAGUYA_BUSYBOX=/path/to/static/busybox` to add your own x86_64 Linux executable. Set `KAGUYA_XHCI_INDEX=1` at build time to select the second PCI xHCI controller instead of the first.
+
+The smoke test uses a private sparse copy and separate QEMU processes. It exercises the menu, Korean text, pipes, power-off, reading saved files after a cold boot with reversed ports, and the compiler and BusyBox if present. It checks block write counts, a second disk, a keyboard on another controller, damaged files and metadata, and compares boot regions. Screenshots and serial logs are under `target/usb-workspace/smoke/`.
+
+## Install a fresh drive from Linux
+
+**The explicit erase step replaces every partition on the selected USB disk.** Preserve anything you need first. Use the exact whole-disk link, with no partition suffix. Unmount all its filesystems before installing. The size must match the full device because the backup GPT belongs at its last sector.
+
+```sh
+lsblk -o NAME,MODEL,SIZE,TRAN,RM,LOG-SEC,LABEL,MOUNTPOINTS
+ls -l /dev/disk/by-id/usb-*
+drive=/dev/disk/by-id/usb-REPLACE_WITH_THE_EXACT_WHOLE_DISK_ID
+sectors=$(cat "/sys/class/block/$(basename "$(readlink -e "$drive")")/size")
+./tools/build-usb-workspace.sh "$sectors"
+python3 tools/install-usb.py "$drive"
+```
+
+The last command only checks the target and image. Review the model and sector count. To replace the selected USB and verify the installed bytes, use the following command once.
+
+```sh
+python3 tools/install-usb.py "$drive" --erase --readback target/usb-readback.img
+python3 tools/usb-workspace-smoke.py --image target/usb-readback.img --output target/usb-readback-test
+```
+
+The installer requires a writable removable USB disk with 512-byte sectors. It checks the kernel device number, disk sequence and capacity again after exclusive open. If direct access is unavailable, it requests [UDisks OpenDevice](https://storaged.org/udisks/docs/gdbus-org.freedesktop.UDisks2.Block.html) through Python's PyGObject bindings and the desktop authentication agent. The optional readback destination must be new. It contains the verified installed regions from the USB, with a sparse gap. Use `--verify` to compare a freshly installed disk to its exact image. Editing files or rebuilding generates differences. Reinstalling destroys saved work.
+
+## Storage and recovery
+
+The disk has a protective MBR, two GPT copies, a 128 MiB FAT32 EFI partition labeled KAGUYABOOT and a 65 MiB KAGUYA data partition. KAGFAT16 exposes 16,382 data clusters of 4 KiB and 256 slots shared by files and directories. `df` reports free space and free slots. All remaining space stays unallocated. Installation writes both GPT copies, the initial boot area and both partitions. Bytes in the unallocated gap are left alone. The operation does not securely sanitize a drive.
+
+The loader uses the [UEFI loaded image's device handle](https://uefi.org/specs/UEFI/2.11/09_Protocols_EFI_Loaded_Image.html) and [device path nodes](https://github.com/tianocore/edk2/blob/master/MdePkg/Include/Protocol/DevicePath.h) to bind the session to the boot ESP's partition GUID. The kernel checks both GPT headers, partition arrays and CRCs, KAGFAT16 geometry, parent directories, cluster chains and the shell header before enabling the workspace. It restricts filesystem I/O to the data partition and refuses formatting. The cache writes through to the device. There is no journal.
+
+- **USB workspace unavailable** means the kernel found an unsupported boot path, an ambiguous or unusable disk, damaged metadata or an invalid shell. The message explains the failure. An embedded shell and editor run from a new RAM filesystem. No automatic repair runs.
+- **No boot keyboard** means the selected controller has no working boot keyboard. Turn the machine off and check the root ports. Hubs, hotplug, native SuperSpeed storage and UAS are unsupported. The driver uses USB bulk-only SCSI, LUN 0, 512-byte sectors and 32-bit LBAs.
+- **Sync failed** means the device did not confirm the flush. Keep the disk connected through shutdown. Verify the files before relying on them.
+
+## Extract files on the host
+
+After shutting down the guest, use a whole USB image or a readable, inactive whole device as the source. The custom filesystem needs the Jihoo host tool. Use a new destination for extraction.
+
+```sh
+bash tools/build-kef-tool.sh
+tool=target/jihoo-tools/kef-tool
+source_disk=target/usb-readback.img
+"$tool" check-usb "$source_disk"
+"$tool" list-usb "$source_disk" work
+"$tool" extract-usb "$source_disk" work/main.jh recovered-main.jh
+```
+
+A readback from installation only contains the original files. To recover later edits, select the current USB device with read access instead. The USB inspection commands open the source read-only. The regular image mutation commands refuse block devices.

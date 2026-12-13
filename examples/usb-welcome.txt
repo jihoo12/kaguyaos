@@ -1,14 +1,18 @@
 Welcome to your kaguyaOS USB workspace.
+한글 입력은 편집기에서 Ctrl-K 로 전환합니다.
 
-Files live on the KAGUYA partition. The internal drive and network are off.
-Leave the USB drive connected until the computer powers off.
+Files live on KAGUYA. Internal storage and networking are off.
+Type df for free space and sync to flush your work.
+Leave the USB drive connected until shutdown powers off the computer.
 
   cd work
   ls
   edit notes.txt
   cat notes.txt
 
-Ctrl-S saves, Ctrl-Q exits the editor. Use ASCII text up to 16 KiB.
+Ctrl-K toggles English and Korean (두벌식). Ctrl-S saves and Ctrl-Q quits.
+Use ASCII file names. Notes can contain ASCII and Hangul up to 16 KiB.
+
 If the Jihoo compiler is installed, try these in the work directory.
 
   edit main.jh

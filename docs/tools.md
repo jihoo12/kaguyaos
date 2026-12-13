@@ -15,6 +15,9 @@ The tested compiler is Jihoo 0.6.0 with tinyasm. Scripts use `JIHOO_BIN` when se
 | `./build.sh` | Build the EFI image in `target/kaguya/os.efi` and copy it to `esp/EFI/BOOT/BOOTX64.EFI`. |
 | `./run.sh` | Rebuild the kernel, prepare native programs if the disk is missing, then start QEMU. Existing disks keep their installed programs. |
 | `./build_insert_run.sh` | Rebuild and install the programs, then run the normal kernel build and boot. |
+| `./tools/build-usb-workspace.sh [SECTORS]` | Create a new [USB workspace image](hardware/usb-workspace.md) as a sparse file with an EFI menu and two GPT partitions. Requires mtools and util-linux. |
+| `python3 tools/usb-workspace-smoke.py` | Test the image in disposable QEMU processes with a USB keyboard, a boot drive and an unused NVMe disk. |
+| `python3 tools/install-usb.py /dev/disk/by-id/usb-…` | Check a selected Linux removable device and image. Only the explicit `--erase` option replaces partitions. |
 
 ## QEMU settings
 
