@@ -10,6 +10,20 @@ pub struct Gop {
     pub doubled: bool
 }
 
+// Two bits per logical pixel distinguish known black and white from all
+// other colors. The screen lock serializes access to the single scanout.
+pub const CAPACITY: u64 = 1920 * 1080
+static MONO: [u8; CAPACITY / 4] = zeroed([u8; CAPACITY / 4])
+
+unsafe fn unchanged(index: i64, pixel: u32) -> bool {
+    let state: u8 = if pixel == 0 { 1 } else if pixel == 0xffffff { 2 } else { 0 }
+    let shift = (index & 3) * 2
+    let old = MONO[index >> 2]
+    if state != 0 && (old >> shift) & 3 == state { return true }
+    MONO[index >> 2] = (old & !(3 << shift)) | (state << shift)
+    false
+}
+
 fn native(pixel: u32, format: u32) -> u32 {
     if format == 0 { (pixel & 0xff00ff00) | ((pixel & 0xff) << 16) | ((pixel >> 16) & 0xff) } else { pixel }
 }
@@ -18,9 +32,11 @@ fn native(pixel: u32, format: u32) -> u32 {
 pub fn capture(base: u64, stride: u64, format: u32, surface: framebuffer.Framebuffer, doubled: bool) -> Option(Gop) {
     let scale: u64 = if doubled { 2 } else { 1 }
     if base == 0 || base & 3 != 0 || stride / scale < surface.width || format > 1 || surface.height == 0 { return None }
+    if surface.width > CAPACITY / surface.height { return None }
     if stride > (0 -% base) / 4 / scale / surface.height { return None }
     let gop = Gop { base, stride, format, doubled }
     unsafe {
+        mem_fill(&MONO[0], 0, ((surface.width * surface.height + 3) / 4) as i64)
         for y in 0..surface.height {
             for x in 0..surface.width {
                 let pixel = read_volatile(gop.base as *u32 + ((y * stride + x) * scale) as i64)
@@ -43,10 +59,12 @@ impl Gop {
         unsafe {
             for y in area.1..area.3 {
                 let row = surface.base + (y * surface.stride) as i64
+                let start = (y * surface.width) as i64
                 if self.doubled {
                     let top = self.base as *u32 + (y * 2 * self.stride) as i64
                     let bottom = top + self.stride as i64
                     for x in area.0..area.2 {
+                        if unchanged(start + x as i64, row[x as i64]) { continue }
                         let pixel = native(row[x as i64], self.format)
                         let offset = (x * 2) as i64
                         write_volatile(top + offset, pixel)
@@ -57,6 +75,7 @@ impl Gop {
                 } else {
                     let target = self.base as *u32 + (y * self.stride) as i64
                     for x in area.0..area.2 {
+                        if unchanged(start + x as i64, row[x as i64]) { continue }
                         write_volatile(target + x as i64, native(row[x as i64], self.format))
                     }
                 }

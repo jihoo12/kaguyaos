@@ -161,7 +161,9 @@ pub fn run(stage: u32) -> i32 {
             cpu.init()
             if desktop { frame.reserve(address_space.LOW_START, address_space.LOW_END) }
             memory.init(map as *u8, map_size, descriptor_size, framebuffer, framebuffer_size)
-            if desktop { runtime.init_display(framebuffer, stride as u64, width as u64, height as u64, format) }
+            // The diskless shell also uses the GOP backbuffer. Scrolling by
+            // reading an uncached hardware framebuffer can stall USB polling.
+            if desktop || stage == 7 { runtime.init_display(framebuffer, stride as u64, width as u64, height as u64, format) }
             if stage >= 5 { usb.init(jihoo_xhci_index(), workspace && boot.is_some()) }
             if polled { cpu.check_polled() } else { cpu.check() }
             if workspace && !usb.keyboard_ready() {

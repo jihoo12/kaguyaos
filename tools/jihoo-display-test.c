@@ -145,6 +145,35 @@ static uint32_t native(uint32_t color, unsigned format) {
     return format ? color : (color & 0xff00ff00) | ((color & 255) << 16) | ((color >> 16) & 255);
 }
 
+static void check_scroll_pixels(void) {
+    // Odd widths put four independently changing pixel states across rows.
+    enum { width = 53, height = 37, stride = width + 3 };
+    uint32_t screen[stride * height];
+    const uint32_t colors[] = {0, 0xffffff, 0, 0xffffff, 0x2941df, 0, 0x9da103, 0xffffff};
+    for (int pass = 0; pass < 2; pass++) {
+        for (int i = 0; i < stride * height; i++) screen[i] = 0xdeadbeef;
+        uint32_t *pixels = jihoo_display_init((uintptr_t)screen, stride, width, height, pass);
+        assert(pixels);
+#ifdef TEST_VIRTIO_GPU
+        expect_log("display: selected gop (virtio-gpu fallback: no virtio GPU)\n");
+        pci_reads = 0;
+#else
+        expect_log("display: selected gop\n");
+#endif
+        memset(pixels, 0, width * height * sizeof(*pixels));
+        jihoo_display_present();
+        for (int frame = 0; frame < 140; frame++) {
+            memmove(pixels, pixels + width, (height-1) * width * sizeof(*pixels));
+            for (int x = 0; x < width; x++)
+                pixels[(height-1)*width+x] = colors[(x * 5 + frame + frame/5) % 8];
+            jihoo_display_mark(0, 0, width, height);
+            jihoo_display_present();
+            for (int y = 0; y < height; y++) for (int x = 0; x < stride; x++)
+                assert(screen[y*stride+x] == (x < width ? native(pixels[y*width+x], pass) : 0xdeadbeef));
+        }
+    }
+}
+
 static void check_scaled(unsigned w, unsigned h, unsigned format) {
     const unsigned stride = w + 5, width = w / 2, height = h / 2;
     const unsigned length = 2 + stride * h;
@@ -230,6 +259,7 @@ int main(void) {
     check_desktop(384, 192, 40, 6, true);
     check_desktop(320, 160, 40, 10, false);
     check_desktop(1920, 1080, 120, 38, true);
+    check_scroll_pixels();
     check_scaled(2560, 1440, 0);
     check_scaled(3840, 2160, 1);
 #ifdef TEST_VIRTIO_GPU

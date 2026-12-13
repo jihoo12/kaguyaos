@@ -3,7 +3,7 @@ import console
 import framebuffer
 import scanout
 
-const CAPACITY: u64 = 1920 * 1080
+const CAPACITY: u64 = boot_display.CAPACITY
 static PIXELS: [u32; CAPACITY] = zeroed([u32; CAPACITY])
 static SURFACE: framebuffer.Framebuffer = zeroed(framebuffer.Framebuffer)
 static OUTPUT: Option(scanout.Device) = None
